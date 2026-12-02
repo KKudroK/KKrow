@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rr-agent"
+version = "0.1.0"
+description = "Local, evidence-grounded conversational front end for rrudrok"
+requires-python = ">=3.11"
+dependencies = ["prompt-toolkit>=3.0,<4", "langgraph>=1,<2", "mcp>=1.20,<2", "reportlab>=4,<5", "jinja2>=3.1,<4"]
+
+[project.optional-dependencies]
+test = ["pypdf>=5"]
+
+[project.scripts]
+rr-agent = "cli:main"
+rr-agent-mcp = "mcp_server.server:main"
+
+[tool.setuptools]
+py-modules = ["cli"]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["agent*", "mcp_server*", "sandbox*"]
+
+[tool.setuptools.package-data]
+mcp_server = ["templates/*.j2"]
+

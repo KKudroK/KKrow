@@ -1,0 +1,30 @@
+{
+  "scope": "Historical local packaging snapshot before the EC2 deployment and later fixes; these artifact hashes and availability flags describe that earlier build only.",
+  "current_validation": "../VALIDATION.md and ec2-live-20261124.json",
+  "date": "2026-11-24",
+  "tests": {
+    "passed": 66,
+    "skipped": 0
+  },
+  "dependencies": {
+    "mcp": "1.30.0",
+    "langgraph": "1.2.24",
+    "reportlab": "4.5.1",
+    "pypdf": "7.1.1"
+  },
+  "artifacts": {
+    "rr_agent-0.1.0-py3-none-any.whl": {
+      "size": 51468,
+      "sha256": "92ea3d462de4843ab7f22f55744419531446b4602182892291ff54eb87144c15"
+    },
+    "rr-agent-0.1.0-source.zip": {
+      "size": 80889,
+      "sha256": "2569d60a9c6abde8d54713f8dffb09f7140d3977df429ef405c67ae388d76385"
+    }
+  },
+  "mcp_installed_cli": "passed",
+  "qwen_live": "not_available",
+  "docker_live": "not_available",
+  "external_ioc": "not_executed",
+  "remote_analysis": "not_executed"
+}

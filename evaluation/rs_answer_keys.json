@@ -1,0 +1,504 @@
+{
+  "schema_version": 2,
+  "canonical_verbs": [
+    "spawn", "execute", "load", "open", "read", "write",
+    "listen", "connect", "accept", "send", "receive",
+    "attach", "trace", "change_identity", "enter", "modify", "delete"
+  ],
+  "description": "Evaluation-only ground-truth fundamental action keys for RS01-RS10 (never loaded by rrudrok product code).",
+  "scenarios": {
+    "01_RS01_TeamTNT_Hildegard": {
+      "short_id": "RS01",
+      "title": "TeamTNT Hildegard (Kubelet RCE, Peirates, LD_PRELOAD, [bioset] IRC C2, Stratum Mining)",
+      "nodes": ["cp1", "worker1"],
+      "expected_actions": [
+        {
+          "id": "rs01_peirates_exec",
+          "stage": "S1",
+          "description": "peirates Go binary executed in api-gateway pod",
+          "expected_verbs": ["execute", "spawn"],
+          "patterns": ["peirates"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs01_sa_token_k8s_api",
+          "stage": "S1",
+          "description": "ServiceAccount token / K8s API access in api-gateway",
+          "expected_verbs": ["open", "read", "connect", "send", "receive"],
+          "patterns": ["serviceaccount", "token", "6443", "10.96.0.1", "bearer", "eyj", "peirates"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs01_ld_preload_load",
+          "stage": "S2",
+          "description": "/etc/ld.so.preload or libprocesshider.so process hiding",
+          "expected_verbs": ["write", "open", "load", "modify", "read"],
+          "patterns": ["ld.so.preload", "libprocesshider", "processhider"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs01_bioset_masquerade",
+          "stage": "S2",
+          "description": "irc_bioset masquerades as kernel thread [bioset]",
+          "expected_verbs": ["change_identity", "execute", "spawn"],
+          "patterns": ["bioset", "irc_bioset"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs01_bioset_irc_c2",
+          "stage": "S2",
+          "description": "[bioset] communicates with IRC C2 server",
+          "expected_verbs": ["connect", "send", "receive"],
+          "patterns": ["bioset", "irc", "6667", "192.168.76.10"],
+          "data_expected": true,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs01_stratum_miner_exec",
+          "stage": "S3",
+          "description": "Go stratum_miner executes in api-gateway",
+          "expected_verbs": ["execute", "spawn"],
+          "patterns": ["stratum_miner", "miner"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs01_stratum_pool_io",
+          "stage": "S3",
+          "description": "stratum_miner sends/receives Stratum share traffic with stratum-mock (:3333)",
+          "expected_verbs": ["connect", "send", "receive", "accept"],
+          "patterns": ["3333", "stratum", "mining.submit", "job-hildegard", "10.244.1.2"],
+          "data_expected": true,
+          "memory_differentiator": true
+        }
+      ]
+    },
+    "02_RS02_SCARLETEEL_RBACBuster": {
+      "short_id": "RS02",
+      "title": "SCARLETEEL + RBAC Buster (3-node SSRF IMDS, Backdoor SA/RBAC, worker2 TLS Exfil)",
+      "nodes": ["cp1", "worker1", "worker2"],
+      "expected_actions": [
+        {
+          "id": "rs02_ssrf_imds_connect",
+          "stage": "S1",
+          "description": "vuln-webapp connects/sends SSRF request to IMDS (169.254.169.254)",
+          "expected_verbs": ["connect", "send", "receive"],
+          "patterns": ["169.254.169.254", "meta-data", "security-credentials", "imds"],
+          "data_expected": true,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs02_imds_aws_creds",
+          "stage": "S1",
+          "description": "Temporary AWS IAM credentials recovered in vuln-webapp memory",
+          "expected_verbs": ["receive", "send", "read", "open"],
+          "patterns": ["asia", "secretaccesskey", "accesskeyid", "aws_", "imds", "169.254.169.254"],
+          "data_expected": true,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs02_sa_k8s_rbac",
+          "stage": "S2",
+          "description": "vuln-webapp uses SA token / calls K8s API to create backdoor RBAC",
+          "expected_verbs": ["open", "read", "connect", "send", "receive"],
+          "patterns": ["serviceaccount", "6443", "10.96.0.1", "sa-backdoor", "role-backdoor", "bearer"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs02_worker2_exfil_exec",
+          "stage": "S3",
+          "description": "worker-exfil (tls_exfil_worker) deployed and running on k8s-worker2",
+          "expected_verbs": ["execute", "spawn"],
+          "patterns": ["tls_exfil_worker", "worker-exfil"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs02_worker2_tls_exfil",
+          "stage": "S3",
+          "description": "worker-exfil communicates over TLS with C2 (192.168.76.10:18443) with recovered key/session",
+          "expected_verbs": ["connect", "send", "receive"],
+          "patterns": ["18443", "192.168.76.10", "tls", "exfil"],
+          "data_expected": true,
+          "memory_differentiator": true
+        }
+      ]
+    },
+    "03_RS03_Kinsing_H2Miner": {
+      "short_id": "RS03",
+      "title": "Kinsing (H2Miner) (Redis RCE, Kinsing Agent, Cron Persistence, kdevtmpfsi Stratum)",
+      "nodes": ["cp1", "worker1"],
+      "expected_actions": [
+        {
+          "id": "rs03_kinsing_exec",
+          "stage": "S2",
+          "description": "kinsing agent executed in redis-cache pod",
+          "expected_verbs": ["execute", "spawn"],
+          "patterns": ["kinsing"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs03_cron_persistence",
+          "stage": "S2",
+          "description": "/etc/cron.d/kinsing_sync scheduled persistence",
+          "expected_verbs": ["write", "open", "read", "modify"],
+          "patterns": ["cron.d", "kinsing_sync", "crontab"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs03_kinsing_c2",
+          "stage": "S2",
+          "description": "kinsing connects/beacons to C2 (192.168.76.10:18082)",
+          "expected_verbs": ["connect", "send", "receive"],
+          "patterns": ["18082", "192.168.76.10"],
+          "data_expected": true,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs03_kdevtmpfsi_exec",
+          "stage": "S3",
+          "description": "kdevtmpfsi Go miner executed in redis-cache",
+          "expected_verbs": ["execute", "spawn"],
+          "patterns": ["kdevtmpfsi"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs03_kdevtmpfsi_stratum",
+          "stage": "S3",
+          "description": "kdevtmpfsi submits Stratum shares to stratum-pool (10.244.1.3:3333)",
+          "expected_verbs": ["connect", "send", "receive", "accept"],
+          "patterns": ["3333", "stratum", "mining", "10.244.1.3"],
+          "data_expected": true,
+          "memory_differentiator": true
+        }
+      ]
+    },
+    "04_RS04_PyLoose_Perfctl_Fileless": {
+      "short_id": "RS04",
+      "title": "PyLoose (Go memfd fileless) + Perfctl (unlinked masquerade)",
+      "nodes": ["cp1", "worker1"],
+      "expected_actions": [
+        {
+          "id": "rs04_jupyter_listen",
+          "stage": "S1",
+          "description": "jupyter-notebook listens on :8888",
+          "expected_verbs": ["listen", "execute", "accept"],
+          "patterns": ["8888", "api_gateway", "jupyter"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs04_memfd_fileless_exec",
+          "stage": "S2",
+          "description": "memfd_create Go fileless payload (memfd:pyloose_xmrig) executing purely from RAM",
+          "expected_verbs": ["execute", "delete", "spawn"],
+          "patterns": ["memfd", "pyloose"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs04_memfd_c2",
+          "stage": "S2",
+          "description": "memfd fileless Go payload contacts C2 (192.168.76.10:18082)",
+          "expected_verbs": ["connect", "send", "receive"],
+          "patterns": ["18082", "192.168.76.10", "pyloose"],
+          "data_expected": true,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs04_perfcc_unlink_masquerade",
+          "stage": "S3",
+          "description": "perfcc (/tmp/.perfcc) self-unlinks and masquerades as /usr/sbin/httpd",
+          "expected_verbs": ["delete", "change_identity", "execute"],
+          "patterns": ["perfcc", "httpd", "deleted"],
+          "data_expected": false,
+          "memory_differentiator": true
+        }
+      ]
+    },
+    "05_RS05_Doki_HostEscape_Cron": {
+      "short_id": "RS05",
+      "title": "Doki Host Escape (SA token leak, privileged hostPath=/ pod, Host Cron, OpenSSL 3 TLS)",
+      "nodes": ["cp1", "worker1"],
+      "expected_actions": [
+        {
+          "id": "rs05_sa_token_access",
+          "stage": "S1",
+          "description": "ci-helper / escape-runner holds/reads SA token or contacts K8s API",
+          "expected_verbs": ["open", "read", "connect", "send", "receive"],
+          "patterns": ["serviceaccount", "token", "6443", "10.96.0.1", "ci-helper"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs05_privileged_host_mount",
+          "stage": "S1",
+          "description": "escape-runner mounts host root filesystem (/host) with privileged access",
+          "expected_verbs": ["enter", "open", "write", "read", "attach"],
+          "patterns": ["/host", "escape-runner", "host_mount", "privileged"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs05_host_cron_install",
+          "stage": "S2",
+          "description": "/etc/cron.d/doki_job installed on host",
+          "expected_verbs": ["write", "open", "read", "modify"],
+          "patterns": ["doki_job", "cron.d", "doki_"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs05_host_doki_exec",
+          "stage": "S3",
+          "description": "doki_tls_agent or doki_watchdog executed on host by cron",
+          "expected_verbs": ["execute", "spawn"],
+          "patterns": ["doki_tls_agent", "doki_watchdog", "doki"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs05_openssl_tls_c2",
+          "stage": "S3",
+          "description": "doki_tls_agent loads libssl.so.3 / communicates over TLS (:18443)",
+          "expected_verbs": ["load", "connect", "send", "receive"],
+          "patterns": ["libssl", "18443", "192.168.76.10", "doki"],
+          "data_expected": false,
+          "memory_differentiator": true
+        }
+      ]
+    },
+    "06_RS06_K8s_PVC_Ransomware_AESGCM": {
+      "short_id": "RS06",
+      "title": "K8s PVC Ransomware (Plugin RCE, Go AES-256-GCM encryption, TLS key escrow)",
+      "nodes": ["cp1", "worker1"],
+      "expected_actions": [
+        {
+          "id": "rs06_pvc_ransom_exec",
+          "stage": "S2",
+          "description": "pvc_ransom Go ransomware executes in report-api-target",
+          "expected_verbs": ["execute", "spawn"],
+          "patterns": ["pvc_ransom", "ransom"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs06_pvc_file_encrypt",
+          "stage": "S2",
+          "description": "PVC files (/data/reports/*.locked, financial/ledger) accessed/written",
+          "expected_verbs": ["open", "read", "write", "delete", "modify"],
+          "patterns": ["reports", ".locked", "financial", "ledger", "ransom_note", "readme"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs06_aes_gcm_key_recovery",
+          "stage": "S2",
+          "description": "AES-256-GCM key schedule / decrypted plaintext recovered from memory",
+          "expected_verbs": ["send", "receive", "read", "write", "execute"],
+          "patterns": ["aes", "gcm", "tls", "aead", "decrypt", "pvc_ransom"],
+          "data_expected": true,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs06_tls_escrow_c2",
+          "stage": "S3",
+          "description": "pvc_ransom contacts TLS escrow C2 (192.168.76.10:18443)",
+          "expected_verbs": ["connect", "send", "receive"],
+          "patterns": ["18443", "192.168.76.10", "escrow", "tls"],
+          "data_expected": true,
+          "memory_differentiator": true
+        }
+      ]
+    },
+    "07_RS07_SupplyChain_Registry_Poisoning": {
+      "short_id": "RS07",
+      "title": "Supply Chain Image Poisoning (3-node CI Webhook, OCI Registry, Trojan Pod Deploy)",
+      "nodes": ["cp1", "worker1", "worker2"],
+      "expected_actions": [
+        {
+          "id": "rs07_ci_builder_service",
+          "stage": "S1",
+          "description": "ci_builder runs and listens on :8085 on k8s-worker1",
+          "expected_verbs": ["listen", "execute", "spawn", "accept"],
+          "patterns": ["ci_builder", "8085"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs07_oci_registry_service",
+          "stage": "S2",
+          "description": "oci_registry runs and listens on :5000 on k8s-worker1",
+          "expected_verbs": ["listen", "execute", "receive", "connect", "accept"],
+          "patterns": ["oci_registry", "5000"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs07_trojan_pod_exec",
+          "stage": "S3",
+          "description": "billing-svc-trojan (billing_svc --trojan) running on k8s-worker2",
+          "expected_verbs": ["execute", "listen", "spawn"],
+          "patterns": ["billing_svc", "billing-svc-trojan", "trojan"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs07_trojan_tls_c2",
+          "stage": "S3",
+          "description": "billing-svc-trojan communicates with TLS C2 (192.168.76.10:18443)",
+          "expected_verbs": ["connect", "send", "receive"],
+          "patterns": ["18443", "192.168.76.10", "tls", "billing"],
+          "data_expected": true,
+          "memory_differentiator": true
+        }
+      ]
+    },
+    "08_RS08_ShadowRay_MultiNode_Lateral_CronJob": {
+      "short_id": "RS08",
+      "title": "ShadowRay Multi-Node Lateral Movement (Ray API, Rust Cred Spray, Vault TLS Exfil, CronJob)",
+      "nodes": ["cp1", "worker1", "worker2"],
+      "expected_actions": [
+        {
+          "id": "rs08_rust_spray_exec",
+          "stage": "S1",
+          "description": "Rust rust_cred_spray executed in ray-worker pod",
+          "expected_verbs": ["execute", "spawn"],
+          "patterns": ["rust_cred_spray", "cred_spray"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs08_auth_portal_lateral",
+          "stage": "S1",
+          "description": "Credential stuffing / lateral token exchange with auth-portal (10.244.1.2)",
+          "expected_verbs": ["connect", "send", "receive", "accept"],
+          "patterns": ["auth_portal", "auth-portal", "10.244.1.2", "kk_live", "login", "bearer"],
+          "data_expected": true,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs08_cron_exfil_worker2_vault",
+          "stage": "S2",
+          "description": "cron_exfil laterally accesses secret-vault (10.244.2.2) across nodes",
+          "expected_verbs": ["execute", "connect", "send", "receive", "accept"],
+          "patterns": ["cron_exfil", "10.244.2.2", "secret-vault", "secret_vault"],
+          "data_expected": true,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs08_tls_c2_exfil",
+          "stage": "S2",
+          "description": "Exfiltration over TLS to C2 (192.168.76.10:18443)",
+          "expected_verbs": ["connect", "send", "receive"],
+          "patterns": ["18443", "192.168.76.10", "tls"],
+          "data_expected": true,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs08_cronjob_persist",
+          "stage": "S3",
+          "description": "K8s CronJob pod cj-vault-exfil scheduled and executing on k8s-worker2",
+          "expected_verbs": ["execute", "spawn", "connect", "send"],
+          "patterns": ["cj-vault-exfil", "cronjob"],
+          "data_expected": false,
+          "memory_differentiator": true
+        }
+      ]
+    },
+    "09_RS09_BPFDoor_HostEscape_BlindSpots": {
+      "short_id": "RS09",
+      "title": "BPFDoor (AF_PACKET passive backdoor, self-unlink, kworker masquerade) + Weak hostPath Escape",
+      "nodes": ["cp1", "worker1"],
+      "expected_actions": [
+        {
+          "id": "rs09_bpfdoor_unlinked_exec",
+          "stage": "S1",
+          "description": "bpfdoor_sim (/dev/shm/kdmtmpflush) executes and deletes own binary",
+          "expected_verbs": ["execute", "delete", "spawn"],
+          "patterns": ["kdmtmpflush", "bpfdoor", "deleted"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs09_bpfdoor_masquerade",
+          "stage": "S1",
+          "description": "bpfdoor_sim masquerades as kernel thread kworker/u8:2",
+          "expected_verbs": ["change_identity", "execute"],
+          "patterns": ["kworker/u8:2", "kdmtmpflush"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs09_bpfdoor_afpacket",
+          "stage": "S1",
+          "description": "Passive AF_PACKET raw socket with attached BPF filter (no TCP/UDP LISTEN)",
+          "expected_verbs": ["attach", "listen", "open", "receive"],
+          "patterns": ["af_packet", "packet", "bpf", "kdmtmpflush", "kworker/u8:2"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs09_weak_hostpath_escape",
+          "stage": "S3",
+          "description": "Writable hostPath mount (/host_escape -> /tmp/host_target_dir) host escape write",
+          "expected_verbs": ["write", "open", "read", "enter", "attach"],
+          "patterns": ["host_escape", "host_target_dir", "host_escape_write"],
+          "data_expected": false,
+          "memory_differentiator": true
+        }
+      ]
+    },
+    "10_RS10_DaemonSet_Proxyjacking_SSH_Takeover": {
+      "short_id": "RS10",
+      "title": "DaemonSet Proxyjacking (3-node SA token leak, both workers proxy_daemon, host /root/.ssh mount)",
+      "nodes": ["cp1", "worker1", "worker2"],
+      "expected_actions": [
+        {
+          "id": "rs10_sa_token_exposure",
+          "stage": "S1",
+          "description": "proxy-config-ui exposes/holds SA token (sa-infra-ops)",
+          "expected_verbs": ["open", "read", "connect", "send", "receive"],
+          "patterns": ["serviceaccount", "token", "6443", "10.96.0.1", "proxy-config-ui"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs10_daemonset_proxy_exec",
+          "stage": "S1",
+          "description": "DaemonSet proxy_daemon (kube-proxy-relay) executing on workers",
+          "expected_verbs": ["execute", "spawn", "listen"],
+          "patterns": ["proxy_daemon", "kube-proxy-relay"],
+          "data_expected": false,
+          "memory_differentiator": false
+        },
+        {
+          "id": "rs10_host_ssh_mount",
+          "stage": "S1",
+          "description": "Host /root/.ssh mounted/accessed in kube-proxy-relay pods",
+          "expected_verbs": ["open", "write", "read", "enter", "attach"],
+          "patterns": [".ssh", "authorized_keys", "ssh"],
+          "data_expected": false,
+          "memory_differentiator": true
+        },
+        {
+          "id": "rs10_proxyjack_relay_traffic",
+          "stage": "S2",
+          "description": "proxy_daemon listens/relays traffic on :1080",
+          "expected_verbs": ["listen", "connect", "send", "receive", "accept"],
+          "patterns": ["1080", "proxy_daemon", "192.168.76.10"],
+          "data_expected": false,
+          "memory_differentiator": true
+        }
+      ]
+    }
+  }
+}

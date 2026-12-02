@@ -1,0 +1,6 @@
+* text=auto eol=lf
+# Preserve validation JSON bytes and their recorded hashes.
+*.json -text
+*.png binary
+*.jpg binary
+*.jpeg binary

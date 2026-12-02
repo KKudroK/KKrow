@@ -1,0 +1,55 @@
+{
+  "command": "rrudrok show -o CASE_DIR --json containers --all",
+  "release_cli_sha256": {
+    "rrudrok_main": "8c983be384702c547979684a43725b15993f245ac98bd2f8e262e7108437d3e8",
+    "rrudrok_candidate": "889b21e0e3bcdcc0690e49f3beee8da41e6d07c510cd8d86fe3b42e1b09789dd"
+  },
+  "archived_positives": [
+    {
+      "scenario": "C14_01",
+      "database_version": 9,
+      "rows": 2,
+      "database_sha256_before_and_after": "92debe25618216f05f9d567fac4b1132edbafcb3abcd6da56223fad689af3b94",
+      "canonical_response_sha256_both": "0b64a857dc0b2260f229feb547e6b6bfa1e749df87e4c9923dd5a68722b3a11b"
+    },
+    {
+      "scenario": "C14_04",
+      "database_version": 9,
+      "rows": 2,
+      "database_sha256_before_and_after": "3ca6101fc3b1d27a2cb2085dc7f0213af0657213adc2981d6625b3b06f9ceef0",
+      "canonical_response_sha256_both": "7c256bdd39f406ac207b67a0e11d486a037c75bbac85afec1b3e1ccccfd4d69f"
+    }
+  ],
+  "scoped_archive_search": {
+    "windows_checked": 644,
+    "windows_incompatible": 1,
+    "wsl_checked": 93,
+    "includes_duplicate_copies": true,
+    "account_chain_tables_checked": 33,
+    "image_flow_tables_checked": 33,
+    "positive_account_chain_tables": 0,
+    "positive_image_flow_tables": 0
+  },
+  "simulated_tests": [
+    {
+      "name": "external_container_core_keeps_non_pod_identity_and_verifies_hash",
+      "passed": 1
+    },
+    {
+      "name": "account_chain::tests::joins_only_same_capture_and_exact_workload_account_reference",
+      "passed": 1
+    },
+    {
+      "name": "account_chain::tests::named_serviceaccount_post_requires_matching_body_and_response",
+      "passed": 1
+    },
+    {
+      "name": "image_flow::tests::requires_same_node_and_exact_event_and_image_id",
+      "passed": 1
+    },
+    {
+      "name": "image_flow::tests::does_not_upgrade_receiver_only_post_to_sender_attribution",
+      "passed": 1
+    }
+  ]
+}

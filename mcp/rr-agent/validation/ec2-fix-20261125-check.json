@@ -1,0 +1,27 @@
+{
+  "source_hashes_match": true,
+  "source_files": 10,
+  "source_values_checked": [
+    {
+      "view": "sessions",
+      "evidence_id": "E-c5e3be5a00fe5a03",
+      "comm": "k3s-server",
+      "truncated": false
+    },
+    {
+      "view": "drift",
+      "evidence_id": "E-a2ed74ad2491a6e9",
+      "comm": "networkd-dispat",
+      "truncated": false
+    }
+  ],
+  "tests_tail": "..................................................................................s............................\n----------------------------------------------------------------------\nRan 111 tests in 43.243s\n\nOK (skipped=1)\n",
+  "services": [
+    "active",
+    "active"
+  ],
+  "stage": {
+    "stage": "codeact",
+    "state": "done"
+  }
+}

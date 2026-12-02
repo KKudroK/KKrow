@@ -1,0 +1,31 @@
+# Local runtimes and build products
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.deps/
+.build/
+build/
+dist/
+
+# Local configuration, credentials and forensic inputs/results
+.env
+.env.*
+.aws/
+*.pem
+*.key
+config.local.toml
+config.server.toml
+data/
+dumps/
+evidence/
+*.db
+*.sqlite
+*.sqlite3
+*.core
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

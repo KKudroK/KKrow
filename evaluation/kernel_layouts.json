@@ -1,0 +1,582 @@
+{
+  "files": 23,
+  "distinct_profiles": 23,
+  "fields": {
+    "task_struct.cred": {
+      "profiles_with_named_field": 23,
+      "distinct_offsets": [
+        2696,
+        2776,
+        2840,
+        2920,
+        2936,
+        2944,
+        2960,
+        2992,
+        3024,
+        3216,
+        3256,
+        3280,
+        3296,
+        3328,
+        3360,
+        3456
+      ]
+    },
+    "cred.euid": {
+      "profiles_with_named_field": 23,
+      "distinct_offsets": [
+        20,
+        24
+      ]
+    },
+    "file.f_op": {
+      "profiles_with_named_field": 23,
+      "distinct_offsets": [
+        8,
+        16,
+        40,
+        176
+      ]
+    },
+    "file.private_data": {
+      "profiles_with_named_field": 23,
+      "distinct_offsets": [
+        24,
+        32,
+        200
+      ]
+    },
+    "sock.sk_filter": {
+      "profiles_with_named_field": 23,
+      "distinct_offsets": [
+        248,
+        264,
+        272,
+        288
+      ]
+    },
+    "sk_filter.prog": {
+      "profiles_with_named_field": 23,
+      "distinct_offsets": [
+        24
+      ]
+    },
+    "bpf_prog.len": {
+      "profiles_with_named_field": 23,
+      "distinct_offsets": [
+        12,
+        16
+      ]
+    },
+    "bpf_prog.tag": {
+      "profiles_with_named_field": 18,
+      "distinct_offsets": [
+        20
+      ]
+    },
+    "pipe_inode_info.head": {
+      "profiles_with_named_field": 17,
+      "distinct_offsets": [
+        80
+      ]
+    },
+    "pipe_inode_info.tail": {
+      "profiles_with_named_field": 17,
+      "distinct_offsets": [
+        84
+      ]
+    },
+    "pipe_inode_info.readers": {
+      "profiles_with_named_field": 23,
+      "distinct_offsets": [
+        68,
+        92,
+        100,
+        104
+      ]
+    },
+    "eventfd_ctx.count": {
+      "profiles_with_named_field": 23,
+      "distinct_offsets": [
+        32
+      ]
+    },
+    "eventfd_ctx.id": {
+      "profiles_with_named_field": 22,
+      "distinct_offsets": [
+        44
+      ]
+    },
+    "eventpoll.rdllist": {
+      "profiles_with_named_field": 23,
+      "distinct_offsets": [
+        72,
+        80,
+        88
+      ]
+    }
+  },
+  "profiles": [
+    {
+      "source": "symbols_al2023_6_12_113_01_analysis_04",
+      "sha256": "8de8bea5b92cb0e28fbd4a613c8cb7815877c2d0460fa360d37af3af1b469cad",
+      "offsets": {
+        "task_struct.cred": 3216,
+        "cred.euid": 24,
+        "file.f_op": 16,
+        "file.private_data": 32,
+        "sock.sk_filter": 248,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_al2023_6_18_56_01_analysis_04",
+      "sha256": "769946018c50a5958233ab53747f53d3e094bbd374f3f51fe52595ba9f87479a",
+      "offsets": {
+        "task_struct.cred": 3360,
+        "cred.euid": 24,
+        "file.f_op": 8,
+        "file.private_data": 24,
+        "sock.sk_filter": 248,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": null,
+        "pipe_inode_info.head": null,
+        "pipe_inode_info.tail": null,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_al2023_6_1_189_01_analysis_04",
+      "sha256": "8e7a73b7584c4efbcf54feba09378f9b440061fb2f4231cbe19c05d88f9b5edc",
+      "offsets": {
+        "task_struct.cred": 3024,
+        "cred.euid": 24,
+        "file.f_op": 40,
+        "file.private_data": 200,
+        "sock.sk_filter": 288,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_alma_10_01_analysis_04",
+      "sha256": "e389abdad56033235046e54103757b9f123181414492c2286ba4515a03c5f459",
+      "offsets": {
+        "task_struct.cred": 3360,
+        "cred.euid": 24,
+        "file.f_op": 16,
+        "file.private_data": 32,
+        "sock.sk_filter": 248,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_alma_9_01_analysis_04",
+      "sha256": "ac1d62a6fae3dd920191aad6955daf7792e4f8c954ce6ae1cf976c719b51c27f",
+      "offsets": {
+        "task_struct.cred": 3256,
+        "cred.euid": 20,
+        "file.f_op": 40,
+        "file.private_data": 200,
+        "sock.sk_filter": 288,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_mainline_5_10_01_analysis_04",
+      "sha256": "67fd00a50851cb6834044db28011628d009d86e37bce8aa87b81047f6ea6abcc",
+      "offsets": {
+        "task_struct.cred": 2696,
+        "cred.euid": 20,
+        "file.f_op": 40,
+        "file.private_data": 200,
+        "sock.sk_filter": 272,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 104,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_mainline_5_15_01_analysis_04",
+      "sha256": "94174b2e09c806c9419b35a44c36adc8a1c33c0f0aa9b4599b9f5186e0cd584d",
+      "offsets": {
+        "task_struct.cred": 2840,
+        "cred.euid": 20,
+        "file.f_op": 40,
+        "file.private_data": 200,
+        "sock.sk_filter": 272,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 104,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_mainline_6_12_01_analysis_04",
+      "sha256": "583b4f6862916fdd87ec6227dfa29a58cdb1ce8174c415b5193b28c65f39c031",
+      "offsets": {
+        "task_struct.cred": 3280,
+        "cred.euid": 24,
+        "file.f_op": 16,
+        "file.private_data": 32,
+        "sock.sk_filter": 248,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_mainline_6_12_debian_01_analysis_04",
+      "sha256": "69ee7dcb2e6ccec09beaa8eb1076545c61d4b7f4e1af2cfc7e16f29d12cf6ee4",
+      "offsets": {
+        "task_struct.cred": 2960,
+        "cred.euid": 24,
+        "file.f_op": 16,
+        "file.private_data": 32,
+        "sock.sk_filter": 248,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_mainline_6_18_01_analysis_04",
+      "sha256": "aaeff688e2e195253cd468cf05dccf9ab3710bdf32e114e00d290ab1d901da16",
+      "offsets": {
+        "task_struct.cred": 3296,
+        "cred.euid": 24,
+        "file.f_op": 8,
+        "file.private_data": 24,
+        "sock.sk_filter": 248,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": null,
+        "pipe_inode_info.head": null,
+        "pipe_inode_info.tail": null,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_mainline_6_1_01_analysis_04",
+      "sha256": "8d1ef806859054791ec949291d8538aa2b7b5f402e44b2c6b7d7c37c4c6344a8",
+      "offsets": {
+        "task_struct.cred": 2936,
+        "cred.euid": 20,
+        "file.f_op": 40,
+        "file.private_data": 200,
+        "sock.sk_filter": 288,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 104,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_mainline_6_1_debian_01_analysis_04",
+      "sha256": "0a2214bc2e5fbf8d67774092a1b83944c37ec6fbe16b69f08defb5b225a4f77f",
+      "offsets": {
+        "task_struct.cred": 2960,
+        "cred.euid": 24,
+        "file.f_op": 40,
+        "file.private_data": 200,
+        "sock.sk_filter": 288,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_mainline_6_6_01_analysis_04",
+      "sha256": "44a95c7e6536125f98120fde10530917e64c51e03109d6d308bc67194ed207d7",
+      "offsets": {
+        "task_struct.cred": 2944,
+        "cred.euid": 20,
+        "file.f_op": 176,
+        "file.private_data": 200,
+        "sock.sk_filter": 288,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 104,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_mainline_6_8_02_analysis_04",
+      "sha256": "b693a616bd73f73cdc5b34c40735728a7a0f30eb8ccf61f4eefc33f65ac7574e",
+      "offsets": {
+        "task_struct.cred": 2992,
+        "cred.euid": 24,
+        "file.f_op": 176,
+        "file.private_data": 200,
+        "sock.sk_filter": 288,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_mainline_6_8_03_analysis_04",
+      "sha256": "89ab1a14d025d3f1db2596e1b896a5175cde063fe3100d7a59ba777d3b781905",
+      "offsets": {
+        "task_struct.cred": 2992,
+        "cred.euid": 24,
+        "file.f_op": 176,
+        "file.private_data": 200,
+        "sock.sk_filter": 288,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_mainline_7_3_01_analysis_04",
+      "sha256": "c026075fb0163890015061d888e2a0d46fdac3169937567a424b89b444b3166b",
+      "offsets": {
+        "task_struct.cred": 3456,
+        "cred.euid": 24,
+        "file.f_op": 8,
+        "file.private_data": 24,
+        "sock.sk_filter": 248,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 16,
+        "bpf_prog.tag": null,
+        "pipe_inode_info.head": null,
+        "pipe_inode_info.tail": null,
+        "pipe_inode_info.readers": 92,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 72
+      }
+    },
+    {
+      "source": "symbols_rocky_10_01_analysis_04",
+      "sha256": "f7655faa1e4ab2a9a9a3588bf494c3100dbda52dbf425f6199e335cea0631850",
+      "offsets": {
+        "task_struct.cred": 3360,
+        "cred.euid": 24,
+        "file.f_op": 16,
+        "file.private_data": 32,
+        "sock.sk_filter": 248,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_rocky_8_01_analysis_04",
+      "sha256": "736991f72400dac74d5f4b7e838499d5161fa36aac87eea088a63ab082702f1c",
+      "offsets": {
+        "task_struct.cred": 2776,
+        "cred.euid": 20,
+        "file.f_op": 40,
+        "file.private_data": 200,
+        "sock.sk_filter": 264,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": null,
+        "pipe_inode_info.tail": null,
+        "pipe_inode_info.readers": 68,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": null,
+        "eventpoll.rdllist": 88
+      }
+    },
+    {
+      "source": "symbols_rocky_9_01_analysis_04",
+      "sha256": "8e4a12290a2aa532f67e326eb6aaa3a3a896b81b022507cc97082f0a6fcae707",
+      "offsets": {
+        "task_struct.cred": 3256,
+        "cred.euid": 20,
+        "file.f_op": 40,
+        "file.private_data": 200,
+        "sock.sk_filter": 288,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_ubuntu_6_8_aws_01_analysis_04",
+      "sha256": "ed2d03a66c2370a2c20f687f3f4ad407703d9291ea3c72fe29776269654fccc7",
+      "offsets": {
+        "task_struct.cred": 2920,
+        "cred.euid": 24,
+        "file.f_op": 176,
+        "file.private_data": 200,
+        "sock.sk_filter": 288,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_ubuntu_6_8_aws_noble_01_analysis_04",
+      "sha256": "e6f1a5350c70bc6f9f3876059beac8f711c21ad3e898613d08c3c26508f6ff24",
+      "offsets": {
+        "task_struct.cred": 2920,
+        "cred.euid": 24,
+        "file.f_op": 176,
+        "file.private_data": 200,
+        "sock.sk_filter": 288,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": 20,
+        "pipe_inode_info.head": 80,
+        "pipe_inode_info.tail": 84,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_ubuntu_7_0_aws_01_analysis_04",
+      "sha256": "4f5b67d27d73ef92910e4c24cfd0fc91f585060103153682fdbf3b95732cd5c6",
+      "offsets": {
+        "task_struct.cred": 3296,
+        "cred.euid": 24,
+        "file.f_op": 8,
+        "file.private_data": 24,
+        "sock.sk_filter": 248,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": null,
+        "pipe_inode_info.head": null,
+        "pipe_inode_info.tail": null,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    },
+    {
+      "source": "symbols_ubuntu_7_0_generic_01_analysis_04",
+      "sha256": "c96a7c9f3ba86eee4c1100db652c9ef0aab41df55dce2a1aa39fa151a6a79d05",
+      "offsets": {
+        "task_struct.cred": 3328,
+        "cred.euid": 24,
+        "file.f_op": 8,
+        "file.private_data": 24,
+        "sock.sk_filter": 248,
+        "sk_filter.prog": 24,
+        "bpf_prog.len": 12,
+        "bpf_prog.tag": null,
+        "pipe_inode_info.head": null,
+        "pipe_inode_info.tail": null,
+        "pipe_inode_info.readers": 100,
+        "eventfd_ctx.count": 32,
+        "eventfd_ctx.id": 44,
+        "eventpoll.rdllist": 80
+      }
+    }
+  ]
+}

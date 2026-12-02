@@ -1,0 +1,560 @@
+{
+ "source": "rrudrok 27204e2 `show capabilities --json` (trimmed to command, filters)",
+ "schema_version": 13,
+ "commands": [
+  {
+   "command": "capabilities",
+   "global_filters": [],
+   "command_filters": []
+  },
+  {
+   "command": "summary",
+   "global_filters": [],
+   "command_filters": []
+  },
+  {
+   "command": "nodes",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": []
+  },
+  {
+   "command": "inputs",
+   "global_filters": [
+    "--node",
+    "--target-id"
+   ],
+   "command_filters": [
+    "--kind",
+    "--status"
+   ]
+  },
+  {
+   "command": "coverage",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": [
+    "--subsystem",
+    "--capped-only"
+   ]
+  },
+  {
+   "command": "diagnostics",
+   "global_filters": [
+    "--node",
+    "--target-id"
+   ],
+   "command_filters": [
+    "--severity",
+    "--stage",
+    "--code"
+   ]
+  },
+  {
+   "command": "pods",
+   "global_filters": [
+    "--node",
+    "--pod"
+   ],
+   "command_filters": [
+    "--namespace",
+    "--state"
+   ]
+  },
+  {
+   "command": "pod",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": [
+    "<SELECTOR>"
+   ]
+  },
+  {
+   "command": "processes",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid",
+    "--target-id"
+   ],
+   "command_filters": [
+    "--lifecycle",
+    "--ppid",
+    "--comm",
+    "--runtime",
+    "--unlinked-only",
+    "--cred-differs",
+    "--candidates"
+   ]
+  },
+  {
+   "command": "threads",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid"
+   ],
+   "command_filters": [
+    "--process",
+    "--syscall",
+    "--on-cpu-only"
+   ]
+  },
+  {
+   "command": "vmas",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid"
+   ],
+   "command_filters": [
+    "--process",
+    "--exec-only",
+    "--writable-only",
+    "--anon-only",
+    "--unlinked-only",
+    "--path"
+   ]
+  },
+  {
+   "command": "anomalies",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid"
+   ],
+   "command_filters": [
+    "--process",
+    "--kind"
+   ]
+  },
+  {
+   "command": "namespaces",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": [
+    "--kind",
+    "--host-only",
+    "--inum"
+   ]
+  },
+  {
+   "command": "open-files",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid"
+   ],
+   "command_filters": [
+    "--process",
+    "--kind",
+    "--path",
+    "--unlinked-only"
+   ]
+  },
+  {
+   "command": "files",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": [
+    "--file-id",
+    "--path",
+    "--fs-type",
+    "--unlinked-only",
+    "--cached-only",
+    "--extents",
+    "--save-to",
+    "--max-bytes"
+   ]
+  },
+  {
+   "command": "pipes",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": [
+    "--non-empty"
+   ]
+  },
+  {
+   "command": "sockets",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid"
+   ],
+   "command_filters": [
+    "--protocol",
+    "--state",
+    "--ip",
+    "--port",
+    "--timewait-only",
+    "--ktls-only",
+    "--filters"
+   ]
+  },
+  {
+   "command": "conntrack",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": [
+    "--protocol",
+    "--ip",
+    "--port",
+    "--translated-only"
+   ]
+  },
+  {
+   "command": "neighbors",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": [
+    "--ip",
+    "--mac",
+    "--dev",
+    "--state"
+   ]
+  },
+  {
+   "command": "buffers",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid"
+   ],
+   "command_filters": [
+    "--kind",
+    "--direction",
+    "--state",
+    "--search"
+   ]
+  },
+  {
+   "command": "host-accesses",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid"
+   ],
+   "command_filters": [
+    "--kind",
+    "--severity"
+   ]
+  },
+  {
+   "command": "log",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": [
+    "--level",
+    "--since-seq",
+    "--search"
+   ]
+  },
+  {
+   "command": "carved",
+   "global_filters": [
+    "--node",
+    "--pod"
+   ],
+   "command_filters": [
+    "--kind",
+    "--search"
+   ]
+  },
+  {
+   "command": "code",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid",
+    "--target-id"
+   ],
+   "command_filters": [
+    "--unit",
+    "--name",
+    "--module",
+    "--kind",
+    "--dialect",
+    "--status",
+    "--addr",
+    "--edges",
+    "--caller",
+    "--callee",
+    "--edge-kind",
+    "--view"
+   ]
+  },
+  {
+   "command": "flow",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid",
+    "--target-id"
+   ],
+   "command_filters": [
+    "<FUNCTION>",
+    "--direction",
+    "--depth",
+    "--detail"
+   ]
+  },
+  {
+   "command": "goroutines",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid",
+    "--target-id"
+   ],
+   "command_filters": [
+    "--status",
+    "--waitreason",
+    "--func"
+   ]
+  },
+  {
+   "command": "objects",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid",
+    "--target-id"
+   ],
+   "command_filters": [
+    "--type",
+    "--kind",
+    "--category",
+    "--include-boilerplate",
+    "--search",
+    "--detail"
+   ]
+  },
+  {
+   "command": "roots",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid",
+    "--target-id"
+   ],
+   "command_filters": [
+    "--kind",
+    "--object",
+    "--func"
+   ]
+  },
+  {
+   "command": "links",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid",
+    "--target-id"
+   ],
+   "command_filters": [
+    "--source",
+    "--dst",
+    "--relationship",
+    "--member"
+   ]
+  },
+  {
+   "command": "bindings",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid",
+    "--target-id"
+   ],
+   "command_filters": [
+    "--runtime",
+    "--resource-kind",
+    "--object"
+   ]
+  },
+  {
+   "command": "memory",
+   "global_filters": [
+    "--node",
+    "--target-id"
+   ],
+   "command_filters": [
+    "--kind",
+    "--input",
+    "--status",
+    "--path"
+   ]
+  },
+  {
+   "command": "structure",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": [
+    "--layouts",
+    "--type",
+    "--addr",
+    "--owner-kind",
+    "--owner-key",
+    "--field",
+    "--fields"
+   ]
+  },
+  {
+   "command": "secrets",
+   "global_filters": [
+    "--node",
+    "--pod"
+   ],
+   "command_filters": [
+    "--kind",
+    "--mismatch-only",
+    "--cross-pod",
+    "--cross-node",
+    "--sightings"
+   ]
+  },
+  {
+   "command": "sessions",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid",
+    "--target-id"
+   ],
+   "command_filters": [
+    "--protocol",
+    "--source-kind",
+    "--direction",
+    "--state",
+    "--decrypted-only",
+    "--search"
+   ]
+  },
+  {
+   "command": "between",
+   "global_filters": [
+    "--node",
+    "--pod"
+   ],
+   "command_filters": [
+    "--peer",
+    "--tier",
+    "--kind",
+    "--cross-node-only"
+   ]
+  },
+  {
+   "command": "drift",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid"
+   ],
+   "command_filters": [
+    "--kind",
+    "--unlinked-only",
+    "--decrypted-only",
+    "--path"
+   ]
+  },
+  {
+   "command": "diff",
+   "global_filters": [
+    "--node",
+    "--pod"
+   ],
+   "command_filters": [
+    "--stem",
+    "--category",
+    "--severity"
+   ]
+  },
+  {
+   "command": "indicators",
+   "global_filters": [
+    "--node",
+    "--pod",
+    "--pid"
+   ],
+   "command_filters": [
+    "--kind",
+    "--value"
+   ]
+  },
+  {
+   "command": "activities",
+   "global_filters": [
+    "--node",
+    "--pod"
+   ],
+   "command_filters": [
+    "--verb",
+    "--subject",
+    "--object",
+    "--subject-kind",
+    "--object-kind",
+    "--state",
+    "--certainty",
+    "--with-data-only",
+    "--evidence"
+   ]
+  },
+  {
+   "command": "timeline",
+   "global_filters": [
+    "--node",
+    "--pod"
+   ],
+   "command_filters": [
+    "--state",
+    "--include-log"
+   ]
+  },
+  {
+   "command": "find",
+   "global_filters": [
+    "--node",
+    "--pod"
+   ],
+   "command_filters": [
+    "<QUERY>"
+   ]
+  },
+  {
+   "command": "entity",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": [
+    "<KIND>",
+    "<ID>"
+   ]
+  },
+  {
+   "command": "bytes",
+   "global_filters": [
+    "--node"
+   ],
+   "command_filters": [
+    "--sha256",
+    "--input",
+    "--addr",
+    "--byte-offset",
+    "--length",
+    "--format",
+    "--list"
+   ]
+  }
+ ]
+}

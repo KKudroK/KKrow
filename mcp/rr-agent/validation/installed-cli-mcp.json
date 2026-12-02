@@ -1,0 +1,85 @@
+{
+  "status": "ok",
+  "evidence": {
+    "id": "E-6328a9478b5164c1",
+    "run_id": "legacy-t2-20261118",
+    "view": "summary",
+    "selector": {
+      "detail": false,
+      "limit": 30,
+      "offset": 0
+    },
+    "data": {
+      "run_id": "663356c2-ac2e-4e91-9314-7b3c0bd38c34",
+      "overall_status": "partial",
+      "schema_version": 7,
+      "node_name": "ip-10-72-20-82",
+      "boot_id": "d4b92119-1409-48b9-968f-5b8b3e967084",
+      "kernel_release": "7.0.0-1017-aws",
+      "is_cluster": false,
+      "started_at": "2026-11-18T13:23:09.010097782+00:00",
+      "ended_at": "2026-11-18T13:24:08.555638645+00:00",
+      "capture_windows": [
+        {
+          "node_name": "ip-10-72-20-82",
+          "boot_id": "d4b92119-1409-48b9-968f-5b8b3e967084",
+          "kernel_release": "7.0.0-1017-aws",
+          "capture_policy": "raw_lime",
+          "atomic": false,
+          "clock_domain": "UNSPECIFIED",
+          "started": "",
+          "finished": "",
+          "started_raw": "",
+          "finished_raw": ""
+        }
+      ],
+      "counts": {
+        "nodes": 1,
+        "inputs": 12,
+        "processes": 161,
+        "core_processes": 9,
+        "kernel_only_processes": 152,
+        "matched_targets": 9,
+        "pods": 15,
+        "sockets": 261,
+        "conntrack": 281,
+        "timewait_sockets": 140,
+        "fds": 378,
+        "dcache_files": 50260,
+        "slab_dead_tasks": 252,
+        "vfs_residuals": 2510,
+        "tty_buffers": "[REDACTED]",
+        "code_anomalies": 8,
+        "carved_artifacts": 1024,
+        "goroutines": 5963,
+        "code_units": 17312,
+        "runtime_objects": 15331,
+        "horizontal_relations": 2,
+        "diagnostics": 9,
+        "cross_layer_chains": 54,
+        "secrets": 10,
+        "session_buffers": 511,
+        "runtime_requests": 0,
+        "drift_files": 190,
+        "reconstructed_elfs": 3
+      },
+      "engines": [
+        {
+          "engine_name": "kernel",
+          "status": "complete",
+          "error_count": 0,
+          "warning_count": 0
+        },
+        {
+          "engine_name": "runtime",
+          "status": "partial",
+          "error_count": 0,
+          "warning_count": 9
+        }
+      ]
+    },
+    "sha256": "2d7b63d080dd7914f46f56c88bd348beb1b24886a545669c266e3d75b75673dd",
+    "truncated": false,
+    "interpretation": "rrudrok observation; presence does not establish execution or causality"
+  }
+}

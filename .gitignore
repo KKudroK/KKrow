@@ -1,0 +1,11 @@
+/target/
+/tests/
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
+outputs/
+*.db
+*.db-shm
+*.db-wal
+.rrudrok.json

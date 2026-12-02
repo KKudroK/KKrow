@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+data/
+dist/
+build/
+.build/
+.deps/
+config.local.toml
+

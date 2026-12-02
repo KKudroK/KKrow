@@ -1,0 +1,241 @@
+{
+  "main_binary_sha256": "8c983be384702c547979684a43725b15993f245ac98bd2f8e262e7108437d3e8",
+  "main_commit": "9d9883c27e2c1901f1bd51aa4ae9e18011a9faa6",
+  "candidate_branch": "feature/memory-evidence-inventory",
+  "candidate_binary_sha256": "e211a4d3c7b3519dcfa72edf13ec04be8752e065788c9c35ca6c26cdba21772e",
+  "schema_version": 12,
+  "schema_invariant": {
+    "physical_strict_tables_single_node": 49,
+    "physical_strict_tables_cluster": 49,
+    "permanent_compatibility_views": 58,
+    "node_local_tables": 0,
+    "foreign_key_violations": 0
+  },
+  "whole_source_check": {
+    "method": "Independent ELF64 PT_LOAD/PT_NOTE and LiME range parsing on both v12_raw and v12_lz4_r1. RS02 uses --node for each node in the unified 49-table DB.",
+    "captures": {
+      "RS01_k3s-falco": {
+        "lime_inputs": 1,
+        "core_inputs": 7,
+        "matched_lime_payload_bytes": 461783040,
+        "matched_core_load_bytes": 253669376,
+        "matched_core_note_bytes": 39764,
+        "matched_memory_extents": 4506
+      },
+      "RS09_S3_worker1": {
+        "lime_inputs": 1,
+        "core_inputs": 4,
+        "matched_lime_payload_bytes": 292036608,
+        "matched_core_load_bytes": 88440832,
+        "matched_core_note_bytes": 19808,
+        "matched_memory_extents": 3272
+      },
+      "four_lang_k3s-falco": {
+        "lime_inputs": 1,
+        "core_inputs": 5,
+        "matched_lime_payload_bytes": 700104704,
+        "matched_core_load_bytes": 74100736,
+        "matched_core_note_bytes": 22352,
+        "matched_memory_extents": 8799
+      },
+      "RS02_k3s-falco": {
+        "lime_inputs": 1,
+        "core_inputs": 2,
+        "matched_lime_payload_bytes": 422653952,
+        "matched_core_load_bytes": 87482368,
+        "matched_core_note_bytes": 11916,
+        "matched_memory_extents": 3869
+      },
+      "RS02_k3s-worker2": {
+        "lime_inputs": 1,
+        "core_inputs": 2,
+        "matched_lime_payload_bytes": 425713664,
+        "matched_core_load_bytes": 87482368,
+        "matched_core_note_bytes": 11916,
+        "matched_memory_extents": 3497
+      }
+    },
+    "v12_raw_combined_memory_payload_bytes": 2893467648,
+    "v12_raw_combined_note_bytes": 105756,
+    "v12_lz4_combined_memory_payload_bytes": 2893467648,
+    "v12_lz4_combined_note_bytes": 105756
+  },
+  "four_lang_chain": {
+    "go_process": {
+      "process_key": "66882:6273968",
+      "target_id": "66882:6273968",
+      "host_pid": 66882,
+      "comm": "go_fixture",
+      "pod_uid": "fcd88823-0e25-4f9f-b871-73b492a6c461",
+      "pod_name": "badge-lab",
+      "runtime_family": "go",
+      "runtime_version": "go1.26.8",
+      "core_input_id": "core:66882:6273968",
+      "match_status": "matched",
+      "attribution_basis": "verified_ticks"
+    },
+    "goroutine_count": 7,
+    "runtime_object_count": 77,
+    "fd1_pipe_go_objects_count": 3,
+    "fd1_pipe_target_address": "ffff8a7b82422cc0",
+    "fd6_eventfd_go_objects_count": 0,
+    "fd6_eventfd_target_address": "ffff8a7b84155580",
+    "db_hash_after_standalone_queries": "4e4bedff7902292b4417dbc21d092a7e8f937c42e808bcdd2d96bcfe7d8a006d",
+    "standalone_queries_preserved_db_sha256": true
+  },
+  "rs09_s3_worker1": {
+    "filter_presence_counts": {
+      "attached": 1,
+      "none": 86
+    },
+    "attached_filter": {
+      "socket_id": 5,
+      "sock_address": "0xffff8ef103565000",
+      "protocol": "AF_PACKET",
+      "owner_pid": 2200,
+      "owner_fd": 3,
+      "sk_filter_address": "0xffff8ef1066b3840",
+      "bpf_prog_address": "0xffffd121c055e000",
+      "filter_kind": "classic_cbpf",
+      "orig_insn_len": 6,
+      "orig_bytecode_byte_len": 48,
+      "orig_bytecode_pa": "0x00000000011c6ec0",
+      "orig_bytecode_source_offset": 3104576,
+      "orig_bytecode_sha256": "71147d9cdb854700d2026fa1c1ae9196c949277f12bc3cec24d3371d2ed1bba1",
+      "decoded_summary": "ld len; jge #0x18 (+0,+2); ldh [20]; jeq #0x5293 (+0,+1); ret #262144 (0x40000); ret #0 (0x0)",
+      "interpretation_limit": "Existence: sk_filter pointer is non-null. Kind: classic cBPF (orig_prog -> sock_fprog_kern). Observed bytecode predicates show which packet offsets/constants match the filter, NOT automatic proof of malicious intent."
+    },
+    "v12_lz4_db_sha256": "899f73c40af0c26d0082095dabd4432c0701347d43d4691e9ac735872a67ffc7"
+  },
+  "edge_and_fault_checks": {
+    "standalone_and_concurrent": {
+      "sha256_before": "4e4bedff7902292b4417dbc21d092a7e8f937c42e808bcdd2d96bcfe7d8a006d",
+      "sha256_after": "4e4bedff7902292b4417dbc21d092a7e8f937c42e808bcdd2d96bcfe7d8a006d",
+      "sha256_unchanged": true,
+      "commands": {
+        "summary": {
+          "rc": 0,
+          "bytes": 1743,
+          "err": ""
+        },
+        "pods": {
+          "rc": 0,
+          "bytes": 11314,
+          "err": ""
+        },
+        "memory": {
+          "rc": 0,
+          "bytes": 2327,
+          "err": ""
+        },
+        "memory --filters": {
+          "rc": 0,
+          "bytes": 77765,
+          "err": ""
+        },
+        "flow --limit 4 --offset 0": {
+          "rc": 0,
+          "bytes": 10008,
+          "err": ""
+        },
+        "flow --limit 4 --offset 4": {
+          "rc": 0,
+          "bytes": 9651,
+          "err": ""
+        },
+        "between": {
+          "rc": 0,
+          "bytes": 1049,
+          "err": ""
+        }
+      },
+      "flow_pagination_disjoint": true,
+      "concurrent_8_readers_all_ok": true
+    },
+    "interrupted_db_rejected": {
+      "rc": 1,
+      "rejected": true,
+      "stderr": "Error: Analysis incomplete: stored views are not ready"
+    },
+    "legacy_compatibility": [
+      {
+        "source": "/validation/memory_inventory_benchmark/v12_eval/runs/four_lang/main/out/analysis.db",
+        "user_version": 10,
+        "rc": 0,
+        "sha256_unchanged": true,
+        "err": ""
+      },
+      {
+        "source": "/validation/memory_inventory_benchmark/v12_eval/runs/RS02/main/out/analysis.db",
+        "user_version": 10,
+        "rc": 0,
+        "sha256_unchanged": true,
+        "err": ""
+      }
+    ],
+    "fault_injection_truncated_lime": {
+      "analyze_rc": 1,
+      "stderr": "Error: Selected payload exceeds image size"
+    },
+    "fault_injection_truncated_core_and_stripped_isf": {
+      "analyze_rc": 0,
+      "truncated_core": "3245_8613.core",
+      "orig_bytes": 1044480,
+      "truncated_to_bytes": 522240,
+      "stderr": "",
+      "core_inputs": [
+        [
+          "core:3245:8613",
+          "partial",
+          "PT_LOAD data extends past the end of the Core file"
+        ],
+        [
+          "core:3287:8635",
+          "complete",
+          null
+        ],
+        [
+          "core:3539:8853",
+          "complete",
+          null
+        ],
+        [
+          "core:3540:8853",
+          "complete",
+          null
+        ],
+        [
+          "core:3541:8853",
+          "complete",
+          null
+        ]
+      ],
+      "extent_statuses": {
+        "policy_excluded": 3349,
+        "stored": 3124,
+        "truncated": 8,
+        "zero": 1043
+      },
+      "field_read_statuses": {
+        "layout_missing": 28,
+        "observed": 80875,
+        "unsupported_layout": 321
+      },
+      "fk_violations": 0
+    }
+  },
+  "kkudrok_gui_main_verification": {
+    "gui_branch": "main",
+    "gui_commit": "d73e6f7",
+    "modified_gui_files": 0,
+    "bundles_checked": 8,
+    "bundles_all_http_200": 8,
+    "all_db_sha256_unchanged": true,
+    "all_ioc_prepare_ok": true
+  },
+  "synthetic_only_features": {
+    "service_account_chains_real_rows": 0,
+    "workload_image_flows_real_rows": 0,
+    "scope_note": "Both features returned 0 rows on the 4 real captures and were verified on synthetic fixtures only."
+  }
+}

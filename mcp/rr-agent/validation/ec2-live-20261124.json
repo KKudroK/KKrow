@@ -1,0 +1,111 @@
+{
+  "record_type": "operator-observed summary of actual EC2 UI/SSM results; not a raw remote JSON export",
+  "date": "2026-11-24",
+  "instance": {
+    "id": "i-0f0de7b7d5ae655fc",
+    "name": "k8s-go-move-node",
+    "region": "ap-northeast-2",
+    "public_ipv4_at_inspection": "3.38.251.63",
+    "instance_type": "t3.large",
+    "os": "Ubuntu 24.04.5 LTS amd64",
+    "kernel": "7.0.0-1018-aws",
+    "python": "3.12.3",
+    "memory_total_mib": 7816,
+    "memory_available_mib_at_inspection": 6619,
+    "root_disk_free_gib_approx": 92,
+    "k3s": "v1.37.2+k3s1",
+    "containerd": "2.3.7-k3s1",
+    "node": "ip-10-250-1-191",
+    "existing_lab_namespace": "lab-move",
+    "existing_lab_pods": [
+      "internal-api-5f744b7f5d-q65jg",
+      "metrics-bcccfb4bf-jtvml",
+      "web-59fbcc95b8-tg5rt"
+    ],
+    "cached_workload_image": "golang:1.25-alpine",
+    "tools_missing_at_initial_inspection": [
+      "rrudrok",
+      "Docker",
+      "Ollama",
+      "PodDump",
+      "KernelDump",
+      "kernel ISF"
+    ]
+  },
+  "profile": {
+    "model": "qwen3:0.6b",
+    "num_ctx": 8192,
+    "timeout_s": 90,
+    "ollama_memory_max": "3G",
+    "ollama_cpu_quota": "200%",
+    "sandbox": "1CPU/512MiB/60s/30calls/8steps/4KiB output; unchanged isolation"
+  },
+  "capture": {
+    "pods": 3,
+    "captured_processes": 6,
+    "payload_bytes": 1019722816,
+    "analysis_seconds": 59.85,
+    "analysis_exit": 0,
+    "verify_hashes": true,
+    "remote_json": "/data/rr-agent/state/live-capture-metrics.json"
+  },
+  "analysis": {
+    "case_id": "lab-move-20261124",
+    "run_id": "lab-move-20261124-20261124T035544Z-85d3cb",
+    "input_check": "/data/rr-agent/state/input-check-live.json",
+    "input_check_exit": 0,
+    "approval": "Actual MCP start_analysis preview inspected; current user's explicit run authorization applied through interactive y. verify_hashes=true. Not an LLM approval.",
+    "status": "complete",
+    "exit_code": 0,
+    "elapsed_s": 59.85,
+    "output": "/data/rr-agent/runs/lab-move-20261124-20261124T035544Z-85d3cb",
+    "job": "/data/rr-agent/state/jobs/lab-move-20261124-20261124T035544Z-85d3cb.json"
+  },
+  "verified_components": {
+    "installation_preflight": true,
+    "mcp_stdio_and_14_tools": true,
+    "docker_hardening_and_2_tool_relay": true,
+    "html_and_pdf": true,
+    "final_normal_model_summary": true,
+    "final_offline_fixed_summary": true,
+    "codeact_model_investigation_stable": false
+  },
+  "codeact_v7": {
+    "status": "error",
+    "exit_code": 1,
+    "message": "Ollama response TimeoutError",
+    "configured_model_timeout_s": 180,
+    "new_codeact_execution_audit_observed": false,
+    "note": "Do not infer whether router or code-generation request timed out solely from this CLI JSON."
+  },
+  "health": {
+    "node_last_check": "Ready",
+    "namespace": "lab-move",
+    "pods_running": 3,
+    "pod_restarts_each": 0,
+    "docker": "active",
+    "ollama": "active",
+    "instance_left_running": true,
+    "note": "Existing workload preserved; no new EC2, keys, SG rules, IAM grants or external IOC requests."
+  },
+  "tests": {
+    "passed": 93,
+    "skipped": 0,
+    "seconds": 5.231,
+    "environment": "Windows host, outside sandbox"
+  },
+  "screenshot": "../../docs/screenshots/ec2-live-20261124.jpg",
+  "details": "../VALIDATION.md",
+  "remote_context": "Deployment context retained in the original local workspace; not included in this source repository.",
+  "wheel": {
+    "file": "rr_agent-0.1.0-py3-none-any.whl",
+    "size": 54733,
+    "sha256": "5355273a549671ba4cfe96c631b901ee58d21aa62f7339680451cce598ee3ad8"
+  },
+  "source_archive": {
+    "filename": "rr-agent-0.1.0-source.zip",
+    "files": 55,
+    "sha256": "7503cc0f50a58cbf8205875c958a11c1d0d326ec78531f3cbceedcfcf6048045",
+    "size": 128316
+  }
+}

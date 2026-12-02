@@ -1,0 +1,152 @@
+{
+  "commit": "47722f3",
+  "started_at": "2026-11-25T12:10:59.323159+00:00",
+  "questions": [
+    {
+      "name": "disk",
+      "exit_code": 0,
+      "elapsed_s": 174.918,
+      "deadline": false,
+      "stdout": "디스크: 남은 공간 37.02 GiB / 전체 57.08 GiB\n사용 중인 공간: 20.04 GiB\n메모리: 사용 가능 16.65 GiB / 전체 30.81 GiB\n진행 중인 분석 작업: 0건\n",
+      "stderr": ""
+    },
+    {
+      "name": "summary",
+      "exit_code": 0,
+      "elapsed_s": 9.426,
+      "deadline": false,
+      "stdout": "전체 요약 조회 [E-c45e425b42eefcf6]\n  run_id: \"75091894-df8e-47e4-94c4-dfd2f7d8e911\"\n  overall_status: \"complete\"\n  schema_version: 8\n  node_name: \"ip-10-250-1-191\"\n  boot_id: \"2c65462b-4779-4b9d-a373-6c097b5beb21\"\n  kernel_release: \"7.0.0-1018-aws\"\n  is_cluster: false\n  started_at: \"2026-11-24T03:55:45.004342562+00:00\"\n  ended_at: \"2026-11-24T03:56:04.618303589+00:00\"\n  capture_windows[0].node_name: \"ip-10-250-1-191\"\n  capture_windows[0].boot_id: \"2c65462b-4779-4b9d-a373-6c097b5beb21\"\n  capture_windows[0].kernel_release: \"7.0.0-1018-aws\"\n  일부 필드는 생략했습니다.\n조회한 관측값이며 실행·성공·인과관계를 별도로 입증하지 않습니다.\n",
+      "stderr": ""
+    },
+    {
+      "name": "codeact",
+      "exit_code": 0,
+      "elapsed_s": 127.114,
+      "deadline": false,
+      "stdout": "조회한 근거에서 확인한 값:\n세션 [E-6bbf7bd300f41c25]\n- 프로세스 이름: k3s-server\n조회 범위: limit=1, offset=0\n해석 범위: rrudrok observation; presence does not establish execution or causality\n변조 흔적 [E-bd67ea7836162e16]\n- 프로세스 이름: networkd-dispat\n조회 범위: limit=1, offset=0\n해석 범위: rrudrok observation; presence does not establish execution or causality\n위 값은 개별 관측입니다. 기록 사이의 실행·인과관계를 추가로 판정하지 않습니다.\n",
+      "stderr": ""
+    }
+  ],
+  "audit": [
+    {
+      "id": 22,
+      "tool": "server_status",
+      "status": "ok",
+      "args": {},
+      "code": null
+    },
+    {
+      "id": 23,
+      "tool": "get_result",
+      "status": "ok",
+      "args": {
+        "detail": false,
+        "limit": 30,
+        "offset": 0,
+        "run_id": "lab-move-20261124-20261124T035544Z-85d3cb",
+        "view": "summary"
+      },
+      "code": null
+    },
+    {
+      "id": 24,
+      "tool": "get_result",
+      "status": "ok",
+      "args": {
+        "detail": false,
+        "limit": 1,
+        "offset": 0,
+        "run_id": "lab-move-20261124-20261124T035544Z-85d3cb",
+        "view": "sessions"
+      },
+      "code": null
+    },
+    {
+      "id": 25,
+      "tool": "get_result",
+      "status": "ok",
+      "args": {
+        "detail": false,
+        "limit": 1,
+        "offset": 0,
+        "run_id": "lab-move-20261124-20261124T035544Z-85d3cb",
+        "view": "drift"
+      },
+      "code": null
+    },
+    {
+      "id": 26,
+      "tool": "codeact",
+      "status": "ok",
+      "args": {
+        "iteration": 1,
+        "run_id": "lab-move-20261124-20261124T035544Z-85d3cb"
+      },
+      "code": "# Retrieve one session record\nr_session = get_result(view='sessions', limit=1)\nprint('Session evidence:', r_session)\n\n# Retrieve one drift (modification) record\nr_drift = get_result(view='drift', limit=1)\nprint('Drift evidence:', r_drift)\n"
+    }
+  ],
+  "scope": "Existing lab-move DB; normal CLI, actual gpt-oss:20b CPU, MCP, Docker. No new capture/analyze. Observed source facts only.",
+  "deployment": {
+    "commit": "47722f3",
+    "files": {
+      "agent/router.py": "12891ff0f44b07ed09b39c493c1d899aae17bcd9e529ae467ce4dacff71ce770",
+      "agent/graph.py": "33ec9f09cf5aef8846459bf3a00f64c58ecc6300ddca50e1e179ec2e6a303d92",
+      "agent/presentation.py": "884674abe4e3d87276f1f8c1b397f28852a23def9d276b6691df134cc2f6d9fe",
+      "agent/evidence.py": "649b663903ba06df6c7f7c9a6f483532d5ba6f9be95000c8fba390716d1f72db",
+      "agent/cells/query_codeact.py": "b4ade102088433c4a045f401cbe95289430ba73420e3a0fd369b688aef859a07",
+      "mcp_server/server.py": "41f9484383dce35a76c0fa9dbb6d03c6fe9247789ce50dbbc63a704b5291c32d",
+      "tests/test_agent.py": "841f34d302f874fc046d32fe2341e9e8c4c9be9628ff49d00c410d04687eb969",
+      "tests/test_query_codeact.py": "b0676219673a6aed65d0dba1ac8b0699ebdd573087f84b61910b6fb3d68829ca",
+      "tests/test_model_transport.py": "2292753a6a343b67909eafefb45bf89b564db96f9b29a7ee9edb36bb1cd986fb",
+      "tests/test_presentation.py": "edffab7aaeb07d7d8b0943d1729ad08d925750a4e815df63ccce87b8b0009b44"
+    }
+  },
+  "source_commit": "47722f3",
+  "instance_type": "r7i.xlarge",
+  "model": "gpt-oss:20b",
+  "quantization": "Stock MXFP4; no additional quantization",
+  "source_run": "lab-move-20261124-20261124T035544Z-85d3cb",
+  "ssm": {
+    "deployment": "e2a8913c-1521-418c-931d-86ef51e84553",
+    "live_questions": "4f54a1d5-52b6-4728-b15b-fcf9712f7bfc",
+    "final_check": "c98e1d00-e772-4329-b143-ce34a674aac5"
+  },
+  "final_check": {
+    "source_hashes_match": true,
+    "source_files": 10,
+    "source_values_checked": [
+      {
+        "view": "sessions",
+        "evidence_id": "E-c5e3be5a00fe5a03",
+        "comm": "k3s-server",
+        "truncated": false
+      },
+      {
+        "view": "drift",
+        "evidence_id": "E-a2ed74ad2491a6e9",
+        "comm": "networkd-dispat",
+        "truncated": false
+      }
+    ],
+    "tests_tail": "..................................................................................s............................\n----------------------------------------------------------------------\nRan 111 tests in 43.243s\n\nOK (skipped=1)\n",
+    "services": [
+      "active",
+      "active"
+    ],
+    "stage": {
+      "stage": "codeact",
+      "state": "done"
+    }
+  },
+  "final_state": {
+    "state": "stopped",
+    "verified_by": "EC2 console: 중지됨, User initiated2026-11-25 12:20:42GMT",
+    "preserved": "Root EBS, detached copy volume, snapshot, analysis DB, all previous logs/backups"
+  },
+  "limits": [
+    "Three questions only; no claim of general CodeAct reliability or causal proof.",
+    "Disk elapsed time includes first model request after boot; loading contribution was not separately measured.",
+    "CodeAct127.114s exceeds30s goal.",
+    "Existing lab-move DB only; not final historical W1 evidence."
+  ]
+}
