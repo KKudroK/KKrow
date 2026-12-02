@@ -6,7 +6,7 @@
 
 ## 터미널에서 덤프에 질문하기
 
-`rrudrok --mcp`를 입력하면 하늘색 컨테이너 캐릭터와 대화창이 열립니다. 캐릭터의 기본 크기는 가로 9칸, 세로 3줄입니다. `rrudrok --mcp --mascot full`로 원본 22칸·6줄 그림을 볼 수 있습니다. 질문을 읽는 모델은 이 컴퓨터의 Ollama에서 실행합니다. 실제 수치는 MCP가 선택한 분석 결과에서 읽습니다.
+`rrudrok --mcp`를 입력하면 하늘색 컨테이너 캐릭터와 대화창이 열립니다. 캐릭터의 기본 크기는 가로 14칸, 세로 4줄입니다. `rrudrok --mcp --mascot full`로 원본 22칸·6줄 그림을 볼 수 있습니다. 질문을 읽는 모델은 이 컴퓨터의 Ollama에서 실행합니다. 실제 수치는 MCP가 선택한 분석 결과에서 읽습니다.
 
 저장소 루트에서 Python 3.11 이상과 Rust로 설치합니다. Python 가상환경을 쓰는 경우 그 환경을 먼저 켭니다. Ollama를 설치하고 서버를 켠 뒤 모델을 받습니다.
 
@@ -30,6 +30,8 @@ rrudrok --mcp --run sample --once "이 덤프의 전체 요약을 보여줘" --j
 ```
 
 대화창에서는 `/help`로 명령을 보고 `/quit`으로 끝냅니다. `--color never`는 글자만 표시합니다. 별도 Python 환경에 설치한 `rr-agent`는 `RRUDROK_MCP_AGENT`에 실행 파일의 절대 경로를 지정해 쓸 수 있습니다. 이때 해당 폴더의 도구도 대화 프로그램에서 찾을 수 있습니다. 모델이 생성한 코드를 실행하는 추가 질문에는 원본 MCP의 Docker 실행 환경도 필요합니다. [MCP 설치와 지원 범위](mcp/rr-agent/README.md)
+
+“Go 객체에 연결된 소켓은 몇 개인가요?”라고 물으면 같은 노드와 같은 수집 대상의 객체 목록에서 실제로 확인한 연결을 셉니다. 이 수는 객체와 소켓 사이의 연결 기록 수입니다. 같은 소켓이 여러 객체에 연결될 수 있습니다. 터미널에서 같은 조건을 직접 확인하려면 `rrudrok show bindings --out RESULT --runtime go --resource-kind socket --object-backed --json`을 실행하세요. 전체 조회의 각 행에도 실제 객체가 확인됐는지 `object_backed` 값이 표시됩니다.
 
 통합에 사용한 원본은 [rrudrok 1536811](https://github.com/KKudroK/rrudrok/commit/1536811ffeea07689745fa5e954e0ed3a913b514)과 [KKudrokMCP 210c21e](https://github.com/KKudroK/KKudrokMCP/commit/210c21e73640d5b45f8d1f7a1745097fc6d023c7)입니다.
 

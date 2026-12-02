@@ -81,9 +81,9 @@ fn banner(mode: &str, size: MascotSize) -> Result<()> {
     println!();
     match size {
         MascotSize::Compact => {
-            let rows: [String; 3] =
+            let rows: [String; 4] =
                 serde_json::from_str(include_str!("../assets/rrudrok_mascot_compact.json"))?;
-            for (row, label) in rows.iter().zip([title, description, backend]) {
+            for (row, label) in rows.iter().zip([title, description, "", backend]) {
                 println!("  {row}   {label}");
             }
         }

@@ -1093,10 +1093,15 @@ pub fn render_bindings(page: &Page<ResourceBindingView>, col: Colorizer) {
     page_header("RESOURCE BINDINGS", page, col);
     for b in &page.items {
         terminal::line(format_args!(
-            "  #{} [{}] {} obj={} ({}) -> {} {} fd={}  {}",
+            "  #{} [{}] {} {}={} ({}) -> {} {} fd={}  {}",
             b.binding_id,
             b.node_id,
             b.runtime_family,
+            if b.object_backed {
+                "object"
+            } else {
+                "unmatched object ID"
+            },
             b.object_id,
             b.handle_type,
             b.resource_kind,

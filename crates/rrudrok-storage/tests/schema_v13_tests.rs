@@ -501,6 +501,40 @@ fn seed_full_v13_catalog(db_path: &Path, node_id: &str, node_name: &str, pod_ip:
 }
 
 #[test]
+fn object_backed_bindings_require_the_same_target_before_paging() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("analysis.db");
+    seed_full_v13_catalog(&path, "node:n1", "worker-1", "10.244.1.10");
+    let db = Connection::open(&path).unwrap();
+    // Sort the reused object ID ahead of the genuine binding to exercise pagination.
+    db.execute(
+        "INSERT INTO resource_bindings(binding_id, node_id, target_id, runtime_family,
+            object_id, handle_type, binding_kind, resource_kind, resource_key, basis)
+         VALUES (-1,'node:n1','other-target','go','obj:req1','kernel_fd',
+            'process_socket_fd','socket','socket:other','process FD only')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let reader = AnalysisReader::open(dir.path()).unwrap();
+    let filter = QueryFilter {
+        limit: Some(1),
+        ..Default::default()
+    };
+    let all = reader
+        .resource_bindings(&filter, Some("go"), Some("socket"), None)
+        .unwrap();
+    assert_eq!(all.total, 2);
+    assert!(!all.items[0].object_backed);
+    let backed = reader
+        .resource_bindings_with_object_filter(&filter, Some("go"), Some("socket"), None, true)
+        .unwrap();
+    assert_eq!(backed.total, 1);
+    assert!(backed.items[0].object_backed);
+    assert_eq!(backed.items[0].target_id, "tgt:100");
+}
+
+#[test]
 fn reader_covers_all_51_tables_standalone_and_enforces_read_only() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("analysis.db");

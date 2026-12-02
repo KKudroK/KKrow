@@ -123,6 +123,8 @@ def evaluate(selected="all", only=None):
     """Use a fixed model plan, a real service/wrapper, and a fake read-only CLI response."""
     suites = json.loads(FIXTURE.read_text(encoding="utf-8"))
     capabilities = json.loads(CAPABILITIES.read_text(encoding="utf-8"))
+    bindings = json.loads(CAPABILITIES.with_name("rrudrok_bindings_integrated.json").read_text(encoding="utf-8"))
+    capabilities["commands"] = [bindings if row["command"] == "bindings" else row for row in capabilities["commands"]]
     rows = []
     for name, suite in suites.items():
         if selected not in ("all", name):

@@ -488,12 +488,17 @@ pub enum ShowView {
         member: Option<String>,
     },
 
-    /// Verified runtime-object to kernel-resource (FD/socket/file) bindings
+    /// Kernel-resource bindings for runtime objects and process file descriptors
     Bindings {
         #[arg(long, help = "Filter by runtime_family")]
         runtime: Option<String>,
         #[arg(long = "resource-kind", help = "Filter by resource_kind")]
         resource_kind: Option<String>,
+        #[arg(
+            long,
+            help = "Require a recorded runtime object on the same node and target"
+        )]
+        object_backed: bool,
         #[arg(long, help = "Filter by exact object_id")]
         object: Option<String>,
     },
@@ -1580,6 +1585,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
         ShowView::Bindings {
             runtime,
             resource_kind,
+            object_backed,
             object,
         } => {
             validate_global_filters(
@@ -1587,11 +1593,12 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                 "bindings",
                 &["--node", "--pod", "--pid", "--target-id"],
             )?;
-            let page = reader.resource_bindings(
+            let page = reader.resource_bindings_with_object_filter(
                 &filter,
                 runtime.as_deref(),
                 resource_kind.as_deref(),
                 object.as_deref(),
+                *object_backed,
             )?;
             if json_out {
                 render::emit_list_json(
@@ -1599,7 +1606,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                     &page,
                     active_filters_json(
                         cmd,
-                        json!({"runtime": runtime, "resource_kind": resource_kind, "object": object}),
+                        json!({"runtime": runtime, "resource_kind": resource_kind, "object": object, "object_backed": object_backed.then_some(true)}),
                     ),
                 )?;
             } else {

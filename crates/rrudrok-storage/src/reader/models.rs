@@ -1000,6 +1000,9 @@ pub struct ResourceBindingView {
     pub pod_name: Option<String>,
     pub runtime_family: String,
     pub object_id: String,
+    /// A runtime object with this ID was recorded on this node and target.
+    #[serde(default)]
+    pub object_backed: bool,
     pub handle_type: String,
     pub binding_kind: String,
     pub fd: Option<i64>,

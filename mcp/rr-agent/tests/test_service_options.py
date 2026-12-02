@@ -10,6 +10,7 @@ from mcp_server.rrudrok_cli import RrudrokCLI
 
 CAPS = json.loads((Path(__file__).parent / "fixtures" / "rrudrok_capabilities_27204e2.json").read_text(encoding="utf-8"))
 COMMANDS = {row["command"]: row for row in CAPS["commands"]}
+INTEGRATED_BINDINGS = json.loads((Path(__file__).parent / "fixtures" / "rrudrok_bindings_integrated.json").read_text(encoding="utf-8"))
 
 
 class ScenarioCLIOptions(unittest.TestCase):
@@ -23,7 +24,8 @@ class ScenarioCLIOptions(unittest.TestCase):
         for view, options in rrudrok_cli.OPTIONS.items():
             for option, (flag, *_) in options.items():
                 with self.subTest(view=view, option=option):
-                    self.assertIn(flag, COMMANDS[view]["command_filters"])
+                    capability = INTEGRATED_BINDINGS if view == "bindings" else COMMANDS[view]
+                    self.assertIn(flag, capability["command_filters"])
                     self.assertIn(flag, self.args(view, option=[option]))
         for view in rrudrok_cli.PORT_VIEWS:
             self.assertIn("--port", COMMANDS[view]["command_filters"])
@@ -51,6 +53,10 @@ class ScenarioCLIOptions(unittest.TestCase):
                 self.args("files", option=options)
 
     def test_live_capabilities_never_gain_unlisted_flags(self):
+        old = RrudrokCLI()
+        old.use_capabilities({"commands": {"bindings": {"filters": COMMANDS["bindings"]["command_filters"]}}})
+        with self.assertRaisesRegex(ValueError, "--object-backed"):
+            old.show(Path("out"), "bindings", option=["object_backed"])
         cli = RrudrokCLI()
         cli.use_capabilities({"commands": {"sockets": {"global": ("node",), "filters": ("--ip",)}}})
         with patch.object(cli, "run_json") as run:

@@ -46,6 +46,7 @@ KINDS = {
                    "receive", "attach", "trace", "change_identity", "enter", "modify", "delete"),
     "timeline": ("in_progress", "retained", "residual"),
     "code": ("go", "c", "rust"),
+    "bindings": ("go", "native", "rust"),
     "diagnostics": ("warning", "error"),
     "namespaces": ("net",),
 }
@@ -110,7 +111,7 @@ KIND_WORDS = {
     "in_progress": ("진행 중이던", "진행 중인"),
     "retained": ("보존된",),
     "residual": ("잔존", "남은 흔적"),
-    "go": ("go 함수", "go 코드", "golang"),
+    "go": ("go", "golang"),
     "c": ("c 함수", "c 코드", "네이티브 코드"),
     "rust": ("rust 함수", "rust 코드"),
     "warning": ("경고",),
@@ -137,7 +138,10 @@ OPTION_WORDS = {
     "files": {"unlinked": ("삭제된", "지워진", "지운", "삭제 파일", "unlinked"),
               "cached": ("페이지 캐시", "캐시에", "캐시 파일", "cached-only")},
     "namespaces": {"host": ("호스트 네트워크", "hostnetwork", "host network", "host-only")},
-    "bindings": {"socket": ("소켓", "socket")},
+    "bindings": {"socket": ("소켓", "socket"),
+                 "object_backed": ("객체에 연결된", "객체와 연결된", "객체가 확인된", "객체 근거가 있는",
+                                   "객체에서 소켓", "객체가 소켓과 연결된", "객체가 잡고 있는", "객체가 보유한",
+                                   "object-backed", "object_backed가 true", "object_backed=true")},
 }
 # Screen titles the analyst reads (screens.TITLES) and words for them. When a
 # question names exactly one of these screens and the model chose another,
@@ -159,7 +163,7 @@ VIEW_WORDS = {"timeline": ("타임라인", "시간순"), "drift": ("변조 흔�
               "goroutines": ("고루틴", "goroutine"),
               "diagnostics": ("분석에서 빠진", "분석 진단", "진단 오류", "diagnostics"),
               "namespaces": ("네임스페이스 목록", "호스트 네트워크", "hostnetwork"),
-              "bindings": ("객체 연결", "객체 바인딩", "bindings"),
+              "bindings": ("객체 연결", "바인딩", "bindings"),
               "vmas": ("메모리 매핑", "매핑 목록", "vma 목록", "vmas")}
 # Screens that take a search word (query), and what the word searches.
 QUERY_VIEWS = ("pods", "processes", "code", "sockets", "between", "sessions", "drift", "indicators",
@@ -230,7 +234,7 @@ VIEW_MANUAL = """[화면 설명서] rrudrok 분석 결과 화면. 화면 하나�
 - vmas: 프로세스의 가상 메모리 매핑 범위와 권한. query는 매핑 경로.
 - goroutines: Go 런타임 고루틴과 스택 프레임. query는 함수 이름.
 - objects: 복원된 런타임 객체의 유형과 출처 등 구조 메타데이터. query는 검색어.
-- bindings: 런타임 객체와 커널 자원 사이의 연결 근거. query는 객체 ID, option socket은 소켓 연결만.
+- bindings: 프로세스 및 런타임 객체의 커널 자원 연결. kind는 런타임(go, native, rust), query는 객체 ID. option socket은 소켓만, object_backed는 같은 노드와 수집 대상에 실제 객체가 기록된 연결만 고른다. 두 조건은 함께 쓸 수 있다.
 3단계 통신·데이터
 - sockets: 커널 소켓(프로토콜·주소·상태·소유 프로세스). query는 IP 또는 명시된 포트 번호. option: filters(소켓에 부착된 cBPF 등 필터 메타데이터), timewait(TIME_WAIT 소켓).
 - conntrack: 커널에 남은 연결 추적 흐름과 상태. query는 IP 또는 명시된 포트 번호.

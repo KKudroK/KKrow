@@ -779,13 +779,35 @@ impl AnalysisReader {
         resource_kind: Option<&str>,
         object_id: Option<&str>,
     ) -> Result<Page<ResourceBindingView>> {
+        self.resource_bindings_with_object_filter(
+            filter,
+            runtime_family,
+            resource_kind,
+            object_id,
+            false,
+        )
+    }
+
+    pub fn resource_bindings_with_object_filter(
+        &self,
+        filter: &QueryFilter,
+        runtime_family: Option<&str>,
+        resource_kind: Option<&str>,
+        object_id: Option<&str>,
+        object_backed_only: bool,
+    ) -> Result<Page<ResourceBindingView>> {
         let node_ids = self.scope_nodes(filter)?;
         let pod_uids = self.scope_pods(filter, node_ids.as_deref())?;
         let mut where_sql = String::from(
             "FROM resource_bindings b
              LEFT JOIN processes p ON p.node_id = b.node_id AND p.process_key = b.process_key
+             LEFT JOIN runtime_objects o ON o.node_id = b.node_id AND o.target_id = b.target_id
+                                        AND o.object_id = b.object_id
              WHERE 1=1",
         );
+        if object_backed_only {
+            where_sql.push_str(" AND o.object_id IS NOT NULL");
+        }
         let mut params: Vec<SqlVal> = Vec::new();
         if let Some(ref nodes) = node_ids {
             push_in_clause(&mut where_sql, &mut params, " AND b.node_id", nodes);
@@ -818,7 +840,7 @@ impl AnalysisReader {
             "SELECT b.binding_id, b.node_id, b.target_id, b.process_key, p.host_pid, p.pod_uid, p.pod_name,
                     b.runtime_family, b.object_id, b.handle_type, b.binding_kind, b.fd,
                     b.resource_kind, b.resource_key, b.sock_addr_be, b.file_path,
-                    b.local_endpoint, b.remote_endpoint, b.basis
+                    b.local_endpoint, b.remote_endpoint, b.basis, o.object_id IS NOT NULL
              {where_sql}
              ORDER BY b.binding_id"
         );
@@ -847,6 +869,7 @@ impl AnalysisReader {
                     local_endpoint: r.get(16)?,
                     remote_endpoint: r.get(17)?,
                     basis: r.get(18)?,
+                    object_backed: r.get(19)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -40,7 +40,7 @@ COMMANDS = {
     "carved": {"kind": "--kind", "query": "--search"},
     "code": {"kind": "--dialect", "query": "--name"}, "flow": {"query": POSITIONAL},
     "goroutines": {"query": "--func"}, "objects": {"kind": "--kind", "query": "--search"},
-    "bindings": {"query": "--object"},
+    "bindings": {"kind": "--runtime", "query": "--object"},
     "secrets": {"kind": "--kind"}, "sessions": {"kind": "--protocol", "query": "--search"},
     "between": {"kind": "--kind", "query": "--peer"}, "drift": {"kind": "--kind", "query": "--path"},
     "diff": {"kind": "--category", "query": "--stem"}, "indicators": {"kind": "--kind", "query": "--value"},
@@ -56,7 +56,7 @@ OPTIONS = {
     "drift": {"unlinked": ("--unlinked-only",)},
     "files": {"unlinked": ("--unlinked-only",), "cached": ("--cached-only",)},
     "namespaces": {"host": ("--host-only",)},
-    "bindings": {"socket": ("--resource-kind", "socket")},
+    "bindings": {"socket": ("--resource-kind", "socket"), "object_backed": ("--object-backed",)},
 }
 PORT_VIEWS = frozenset({"sockets", "conntrack"})
 VIEWS = frozenset(COMMANDS)

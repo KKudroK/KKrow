@@ -405,13 +405,13 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
         ShowCommandCapability {
             command: "bindings",
             category: "runtime",
-            description: "Verified bindings connecting runtime objects/handles to kernel FDs, sockets, and files",
+            description: "Kernel resources linked to runtime objects or process FDs. object_backed is true when the object exists on the same node and target.",
             output_mode: "list",
             schema: "resource_bindings/v1",
-            tables: vec!["resource_bindings"],
+            tables: vec!["resource_bindings", "runtime_objects"],
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
-            command_filters: vec!["--runtime", "--resource-kind", "--object"],
-            examples: vec!["rrudrok show bindings --json"],
+            command_filters: vec!["--runtime", "--resource-kind", "--object", "--object-backed"],
+            examples: vec!["rrudrok show bindings --json", "rrudrok show bindings --object-backed --runtime go --resource-kind socket"],
         },
         ShowCommandCapability {
             command: "memory",
