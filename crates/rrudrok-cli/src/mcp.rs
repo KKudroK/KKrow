@@ -88,6 +88,10 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
         !json || chat.once.is_some(),
         "Use --once QUESTION with --json in MCP mode."
     );
+    anyhow::ensure!(
+        chat.once.is_some() || (std::io::stdin().is_terminal() && std::io::stdout().is_terminal()),
+        "Interactive chat requires a terminal. Use --once QUESTION for redirected input or output."
+    );
     let config = match chat
         .config
         .or_else(|| env::var_os("RRUDROK_MCP_CONFIG").map(PathBuf::from))
