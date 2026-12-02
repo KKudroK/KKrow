@@ -1,8 +1,37 @@
-# rrudrok
+# rrudrok + MCP
 
 **rrudrok**은 Kubernetes 노드의 커널 메모리(`KernelDump`)와 파드 프로세스 메모리(`PodDump`)를 분석해 단일 SQLite 파일(`analysis.db`)로 저장하는 메모리 포렌식 CLI 도구입니다.
 
 한 번 `analyze`를 실행하면 원본 덤프 파일이 없는 환경에서도 `analysis.db` 하나만으로 CLI(`rrudrok show`), 웹 대시보드(`kkudrok_GUI`), 외부 MCP(`KKudrokMCP`)에서 커널 구조체, 복원 코드, 런타임 객체, 행위 연결, 원문 바이트를 읽기 전용으로 조회할 수 있습니다.
+
+## 터미널에서 덤프에 질문하기
+
+`rrudrok --mcp`를 입력하면 하늘색 컨테이너 캐릭터와 대화창이 열립니다. 질문을 읽는 모델은 이 컴퓨터의 Ollama에서 실행합니다. 실제 수치는 MCP가 선택한 분석 결과에서 읽습니다.
+
+저장소 루트에서 Python 3.11 이상과 Rust로 설치합니다. Python 가상환경을 쓰는 경우 그 환경을 먼저 켭니다. Ollama를 설치하고 서버를 켠 뒤 모델을 받습니다.
+
+```sh
+cargo install --locked --path crates/rrudrok-cli
+python -m pip install ./mcp/rr-agent
+ollama pull gpt-oss:20b
+rrudrok --mcp
+```
+
+처음 켜면 Windows는 `%LOCALAPPDATA%/rrudrok/mcp.toml`, Linux는 `~/.config/rrudrok/mcp.toml`에 설정을 만듭니다. Linux에서 `XDG_CONFIG_HOME`을 지정하면 그 위치를 따릅니다. 설정에 결과 폴더를 등록한 뒤 대화창에서 `/use sample`을 입력하세요. 아래의 `result`는 설정 파일을 기준으로 한 경로입니다. 미리 만든 설정은 `--config FILE` 또는 `RRUDROK_MCP_CONFIG`로 선택할 수 있습니다.
+
+```toml
+[runs.sample]
+path = "./result"
+```
+
+```sh
+rrudrok --mcp --run sample
+rrudrok --mcp --run sample --once "이 덤프의 전체 요약을 보여줘" --json
+```
+
+대화창에서는 `/help`로 명령을 보고 `/quit`으로 끝냅니다. `--color never`는 글자만 표시합니다. 별도 Python 환경에 설치한 `rr-agent`는 `RRUDROK_MCP_AGENT`에 실행 파일 경로를 지정해 쓸 수 있습니다. 모델이 생성한 코드를 실행하는 추가 질문에는 원본 MCP의 Docker 실행 환경도 필요합니다. [MCP 설치와 지원 범위](mcp/rr-agent/README.md)
+
+통합에 사용한 원본은 [rrudrok 1536811](https://github.com/KKudroK/rrudrok/commit/1536811ffeea07689745fa5e954e0ed3a913b514)과 [KKudrokMCP 210c21e](https://github.com/KKudroK/KKudrokMCP/commit/210c21e73640d5b45f8d1f7a1745097fc6d023c7)입니다.
 
 ---
 

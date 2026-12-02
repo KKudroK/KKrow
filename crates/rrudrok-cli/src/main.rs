@@ -1,6 +1,7 @@
 //! Command-line entrypoint for `rrudrok` (`init`, `use`, `analyze`, `show`).
 
 mod analysis_progress;
+mod mcp;
 mod progress_view;
 mod render;
 mod rr_agent_json;
@@ -26,7 +27,7 @@ use std::time::Instant;
     name = "rrudrok",
     version,
     about = "Kubernetes memory forensics",
-    after_help = "Start:   rrudrok init case.json\nAnalyze: rrudrok analyze --case case.json -o result\nBrowse:  rrudrok use result && rrudrok show summary\nMCP:     rrudrok show capabilities --json"
+    after_help = "Start:   rrudrok init case.json\nAnalyze: rrudrok analyze --case case.json -o result\nBrowse:  rrudrok use result && rrudrok show summary\nChat:    rrudrok --mcp"
 )]
 struct Cli {
     #[arg(long, global = true, help = "Emit machine-readable JSON")]
@@ -58,6 +59,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Chat about a saved analysis using the local MCP server and Ollama
+    #[command(long_flag = "mcp")]
+    Mcp(mcp::Chat),
     /// Create an editable input bundle (existing files are preserved)
     Init {
         #[arg(default_value = "case.json")]
@@ -406,6 +410,7 @@ fn run(cli: Cli) -> Result<()> {
     let col = Colorizer::from_mode(&cli.color);
 
     match cli.command {
+        Commands::Mcp(chat) => mcp::launch(chat, cli.json, cli.quiet, &cli.color),
         Commands::Init { path } => {
             workspace::init_case(&path)?;
             if cli.json {
