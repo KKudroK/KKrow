@@ -240,6 +240,7 @@ class InvestigationAgent:
         if command == "/pod" and not value:
             self.state["focus"].pop("pod", None)
             self.state["focus"].pop("pod_label", None)
+            self.state["memo"].pop("last_pod", None)
             return {"status": "ok", "message": "파드 선택을 풀었습니다. 이제 run 전체를 봅니다."}
         if command in ("/use", "/case", "/pod"):
             key = {"/use": "run", "/case": "case", "/pod": "pod"}[command]
@@ -329,7 +330,7 @@ class InvestigationAgent:
             if evidence_id not in known:
                 self.state["evidence"].append({"id": evidence_id, "tool": name})
         if name == "start_analysis" and result.get("run_id"):
-            self.state["run_id"] = result["run_id"]
+            self._set_run(result["run_id"])
         return result
 
     @staticmethod
@@ -417,7 +418,7 @@ class InvestigationAgent:
         if result.get("status") == "existing_run" and isinstance(result.get("run"), dict):
             result = dict(result, run_id=result["run"].get("run_id"))
         if result.get("run_id") and result.get("status") not in ("error", "denied", "cancelled"):
-            self.state["run_id"] = result["run_id"]
+            self._set_run(result["run_id"])
             if result.get("status") in ("started", "running"):
                 self.active_runs.add(result["run_id"])
         # Commands and the no-LangGraph path reach the answer node here; graph
@@ -425,6 +426,13 @@ class InvestigationAgent:
         if not result.get("answer_node"):
             result = self._answered(question, result)
         return self._remember(question, result, same_turn)
+
+    def _set_run(self, run_id):
+        if self.state["run_id"] != run_id:
+            self.state["focus"] = {}
+            self.state["evidence"] = []
+            memo.reset_screen(self.state)
+            self.state["run_id"] = run_id
 
     def _remember(self, question, result, same_turn=False):
         from . import code_followup

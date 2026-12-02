@@ -1,9 +1,12 @@
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from agent import InvestigationAgent
 from agent.cells.lookup import plan
+from agent.cells.query import ground
+from mcp_server.rrudrok_cli import RrudrokCLI
 
 
 def observed(args, rows, *, matched=None, status="ok", partial=False):
@@ -28,6 +31,38 @@ class MemoryLookupTests(unittest.TestCase):
         self.assertEqual(self.service.call.call_args.args[1]["query"], "/opt/app")
         self.assertEqual(self.agent.handle("/typo")["status"], "clarification")
         self.model.chat.assert_not_called()
+
+    def test_explicit_process_lifecycle_and_name_requests_do_not_call_the_model(self):
+        cases = (
+            ("종료된 프로세스 보여 줘", {"kind": "exited_slab"}),
+            ("끝난 프로세스 있어?", {"kind": "exited_slab"}),
+            ("종료된 curl 프로세스 있어?", {"kind": "exited_slab", "query": "curl"}),
+            ("끝난 curl 프로세스 목록", {"kind": "exited_slab", "query": "curl"}),
+            ("종료된 프로세스 중 curl 있어?", {"kind": "exited_slab", "query": "curl"}),
+            ("실행 중인 curl 프로세스 있어?", {"kind": "live", "query": "curl"}),
+            ("살아 있는 프로세스 보여주세요", {"kind": "live"}),
+            ("curl 프로세스 있어?", {"query": "curl"}),
+            ("worker-background-job 프로세스 목록", {"query": "worker-backgrou"}),
+        )
+        self.service.call.side_effect = lambda name, args: observed(args, [])
+        for question, expected in cases:
+            with self.subTest(question=question):
+                self.service.call.reset_mock()
+                result = self.agent.handle(question)
+                self.assertEqual(result["status"], "ok")
+                name, args = self.service.call.call_args.args
+                self.assertEqual((name, args["view"]), ("get_result", "processes"))
+                self.assertEqual({key: args[key] for key in ("kind", "query") if key in args}, expected)
+                self.model.chat.assert_not_called()
+
+    def test_process_fast_path_leaves_negations_compounds_and_noise_to_the_router(self):
+        for question in ("종료된 프로세스 말고 실행 중인 curl 프로세스 보여 줘",
+                         "종료된 curl 프로세스 없어?", "curl 아닌 프로세스 보여 줘",
+                         "종료되지 않은 프로세스 보여 줘",
+                         "끝난 프로세스를 설명하고 원인도 조사해", "다른 프로세스 있어?",
+                         "종료된 종료된 프로세스 보여 줘", "메모리에 남은 종료된 프로세스 보여 줘"):
+            with self.subTest(question=question):
+                self.assertIsNone(plan(question))
 
     def test_process_owner_comes_from_socket_and_uses_destination(self):
         self.service.call.side_effect = lambda name, args: observed(args, [{"dst_ip": "192.0.2.21", "owners": [
@@ -93,6 +128,36 @@ class MemoryLookupTests(unittest.TestCase):
         self.assertIsNone(plan("보고서와 삭제한 파일 보여 줘"))
         self.assertIsNone(plan("이 원인 가설이 맞는지 엮어서 설명해"))
         self.assertEqual(plan("프로세스-worker의 worker.start 의사코드 보여 줘")["screens"][0]["query"], "worker.start")
+
+
+class ProcessSelectorGroundingTests(unittest.TestCase):
+    def test_regular_planner_does_not_turn_lifecycle_words_into_comm(self):
+        cases = (
+            ("종료된 프로세스 보여 줘", {"query": "종료된"}, {"kind": "exited_slab"}),
+            ("끝난 프로세스 있어?", {"kind": "live", "query": "끝난"}, {"kind": "exited_slab"}),
+            ("종료된 curl 프로세스 있어?", {"query": "종료된"}, {"kind": "exited_slab", "query": "curl"}),
+            ("종료된 프로세스 중 curl 있어?", {"query": "프로세스"}, {"kind": "exited_slab", "query": "curl"}),
+            ("실행 중인 curl 프로세스 보여 줘", {"kind": "exited_slab", "query": "실행"}, {"kind": "live", "query": "curl"}),
+            ("살아 있는 프로세스 목록", {"query": "있는"}, {"kind": "live"}),
+            ("curl 프로세스 있어?", {"kind": "live", "query": "프로세스"}, {"query": "curl"}),
+        )
+        for question, proposed, expected in cases:
+            with self.subTest(question=question):
+                result = ground({"need": "show", "mode": "fixed", "screens": [{"view": "processes", **proposed}]}, question)
+                self.assertEqual(result["screens"], [{"view": "processes", **expected}])
+                cli = RrudrokCLI()
+                cli.run_json = Mock(return_value=[])
+                screen = dict(result["screens"][0])
+                cli.show(Path("results"), screen.pop("view"), **screen)
+                argv = cli.run_json.call_args.args[0]
+                if "query" in expected:
+                    self.assertEqual(argv[argv.index("--comm") + 1], expected["query"])
+                else:
+                    self.assertNotIn("--comm", argv)
+                if "kind" in expected:
+                    self.assertEqual(argv[argv.index("--lifecycle") + 1], expected["kind"])
+                else:
+                    self.assertNotIn("--lifecycle", argv)
 
 
 if __name__ == "__main__":

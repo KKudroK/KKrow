@@ -3,7 +3,8 @@ import re
 
 from mcp_server.rrudrok_cli import GLOBAL_FILTERS
 
-from ..manual import POD_VIEWS, SELECTORS, WHOLE_RUN_WORDS
+from ..manual import SELECTORS
+from ..resolve import pod_scope
 from ..router import VIEWS, RouteDecision, safe_text
 
 _PID_LABELS = (
@@ -99,14 +100,9 @@ def run(agent, decision, *, run_id=None, whole_run=False):
         value = decision.filters.get(key)
         if value:
             args[key] = value
-    # A pod the analyst named or pointed at was matched into focus by resolve
-    # (its UID when known: names repeat). A question that asks for the whole
-    # run, without naming a pod itself, is not narrowed by a pod picked earlier.
-    focus = agent.state["focus"].get("pod")
-    whole_run = whole_run or (bool(focus) and _asks_whole_run(agent, decision.view, args.get("option", ())))
-    # Only views that rrudrok narrows by pod (--pod) get the selected pod.
-    if focus and not whole_run and (decision.view in POD_VIEWS or decision.view == "pod"):
-        args["pod"] = focus
+    pod, scope = pod_scope(agent, decision.view, run_id=run_id, options=args.get("option", ()), whole_run=whole_run)
+    if pod:
+        args["pod"] = pod
     if decision.view == "pod" and "pod" not in args:
         return _which_pod(agent)
     process_comm = decision.filters.get("process_comm")
@@ -127,11 +123,8 @@ def run(agent, decision, *, run_id=None, whole_run=False):
     result = agent.call("get_result", args)
     if decision.view == "code" and "unit" not in args and not process_comm:
         result = _code_by_process(agent, args, result)
-    if "pod" in args and isinstance(result.get("evidence"), dict):
-        # Shown on the screen: which pod this result was narrowed to, by name.
-        result["evidence"]["scope"] = {"pod": agent.state["focus"].get("pod_label") or args["pod"]}
-    elif focus and whole_run and decision.view in POD_VIEWS and isinstance(result.get("evidence"), dict):
-        result["evidence"]["scope"] = {"whole_run": agent.state["focus"].get("pod_label") or focus}
+    if scope and isinstance(result.get("evidence"), dict):
+        result["evidence"]["scope"] = scope
     return result
 
 
@@ -156,14 +149,6 @@ def _code_by_process(agent, args, result):
             targets.setdefault("matched", []).append(f"같은 이름 함수 중 {comm}(pid {pid})의 함수")
         return again
     return result
-
-
-def _asks_whole_run(agent, view=None, options=()) -> bool:
-    if (getattr(agent, "targets", None) or {}).get("pod_named"):
-        return False  # "api-gateway 세션 전체": the pod this question names
-    question = (agent.state.get("question") or "").lower()
-    cross_scope = view in ("secrets", "between") and bool({"cross_pod", "cross_node"}.intersection(options))
-    return cross_scope or any(word in question for word in WHOLE_RUN_WORDS)
 
 
 def run_screens(agent, screens, *, whole_run=False):

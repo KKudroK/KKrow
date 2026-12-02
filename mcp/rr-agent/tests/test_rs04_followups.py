@@ -125,7 +125,8 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertIn("함수 main.main · go · stratum_miner pid 3083 · rs01/api-gateway · 명령어 470개 · complete", text)
         self.assertIn("의사코드 3줄 (구조화)", text)
-        self.assertIn("│ func main.main() {\n│     r12 = rsp - 0x1180\n│ }", text)
+        numbered_code = "│ L001  func main.main() {\n│ L002      r12 = rsp - 0x1180\n│ L003  }"
+        self.assertIn(numbered_code, text)
         self.assertIn("호출하는 함수 1개: flag.(*FlagSet).String ×3", text)
         self.assertIn('문자열 1개: "127.0.0.1:3333"', text)
         self.assertIn("이 함수를 부르는 곳: runtime.main", text)
@@ -133,7 +134,7 @@ class ScreenTests(unittest.TestCase):
         self.assertIn("\x1b[38;5;110mfunc\x1b[0m", shown)
         self.assertIn("\x1b[38;5;179m0x1180\x1b[0m", shown)
         plain = style.render(text, color=False, width=100)
-        self.assertIn("│ func main.main() {\n│     r12 = rsp - 0x1180\n│ }", plain)  # one block, no blank lines
+        self.assertIn(numbered_code, plain)  # one block, no blank lines
 
     def test_paths_inside_the_dump_are_shown(self):
         envelope = {"id": "E-0123456789abcdef", "view": "drift", "selector": {}, "digest": {"total": 1},

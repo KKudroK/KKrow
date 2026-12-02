@@ -524,7 +524,7 @@ def code_lines(data: dict) -> list[str]:
     total = data.get("pseudocode_lines") if type(data.get("pseudocode_lines")) is int else len(code)
     mode = {"structured": "구조화", "linear": "선형"}.get(str(data.get("mode")), v(data.get("mode"), 20))
     out.append(f"의사코드 {total}줄" + (f" 중 앞 {len(code)}줄" if len(code) < total else "") + (f" ({mode})" if mode else ""))
-    out.extend(CODE_PREFIX + code_text(line) for line in code)
+    out.extend(f"{CODE_PREFIX}L{number:03d}  {code_text(line)}" for number, line in enumerate(code, 1))
     if not code:
         out.append("이 함수는 의사코드를 만들지 못했습니다(복원 상태를 확인).")
     calls = [c for c in data.get("calls") or [] if isinstance(c, dict)]
@@ -558,8 +558,7 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
     condition = ", ".join(conditions)
     display_view = "socket-filters" if view == "sockets" and table.get("socket_filter_list") else view
     title = TITLES.get(display_view, "결과") + (f" ({condition})" if condition else "")
-    # A pod picked earlier narrows every later screen; say so on the screen
-    # (11-30 EC2: "변조 흔적 2건" was one pod's, the run had 16).
+    # Report the executed filter so a Pod count is never read as a run count.
     scope = envelope.get("scope") if isinstance(envelope.get("scope"), dict) else {}
     pod_scope = None if view == "pod" else (scope.get("pod") or selector.get("pod"))
     if pod_scope:
@@ -594,7 +593,12 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
     if view in ("buffers", "carved", "objects") and rows:
         lines.append("내용에 자격증명이나 개인 데이터가 섞일 수 있어 유형과 출처를 표시합니다.")
     if pod_scope:
-        lines.append("선택된 파드만 본 결과입니다. run 전체를 보려면 /pod 만 입력해 파드 선택을 풀어 주세요.")
+        if scope.get("pinned", True):
+            lines.append("선택된 파드만 본 결과입니다. run 전체를 보려면 /pod 만 입력해 파드 선택을 풀어 주세요.")
+        else:
+            lines.append("이 질문에서 지정한 파드의 결과입니다.")
+    elif scope.get("unscoped_pod"):
+        lines.append("이 조회는 파드 필터를 지원하지 않아 run 전체의 근거를 표시합니다.")
     elif scope.get("whole_run"):
         lines.append(f"질문이 전체를 물어서 선택된 파드({v(scope['whole_run'], 120)})로 좁히지 않고 run 전체를 봤습니다. "
                      "파드 선택은 그대로입니다.")

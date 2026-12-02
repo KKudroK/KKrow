@@ -82,7 +82,8 @@ class WholeRunTests(unittest.TestCase):
         calls = []
         agent = SimpleNamespace(state={"run_id": "r1", "question": question,
                                        "focus": {"pod": "uid-1", "pod_label": "rs01-hildegard/api-gateway"}},
-                                targets={"pod_named": True} if named else {}, calls=calls,
+                                targets={"pod": {"uid": "uid-1", "label": "rs01-hildegard/api-gateway", "run_id": "r1"}} if named else {},
+                                calls=calls,
                                 need_run=lambda: {"status": "clarification"})
         agent.call = lambda name, args: calls.append(args) or {
             "status": "ok", "evidence": {"id": "E-0123456789abcdef", "view": args["view"], "data": [],

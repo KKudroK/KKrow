@@ -204,7 +204,13 @@ def update(state: dict, question: str, decision, result: dict, message: str, sou
 
 def reset_screen(state: dict) -> None:
     """Selection changed: numbered items belong to the previous case or run."""
-    state.setdefault("memo", empty())["items"] = []
+    memo = state.setdefault("memo", empty())
+    memo["items"] = []
+    memo.pop("last_pod", None)
+
+
+def remember_pod(state: dict, uid: str, label: str) -> None:
+    state.setdefault("memo", empty())["last_pod"] = {"uid": uid, "label": label, "run_id": state.get("run_id")}
 
 
 # ---- real names from the server -----------------------------------------------
@@ -274,6 +280,9 @@ def build(state: dict) -> str:
         clean(run_id, NAME_LIMIT) if run_id else "없음",
         f"({_STATUS.get(run_status, clean(run_status, 12))})" if run_status else "",
         clean(pod, NAME_LIMIT) if pod else "없음"))
+    last_pod = memo.get("last_pod") or {}
+    if last_pod.get("run_id") == run_id and last_pod.get("uid") != focus.get("pod") and last_pod.get("label"):
+        add(2, "[직전 파드 참조] " + clean(last_pod["label"], NAME_LIMIT))
     cases = catalog.get("cases")
     if isinstance(cases, list):
         add(5, "[등록 덤프] " + (", ".join(clean(c, NAME_LIMIT) for c in cases[:10]) or "없음"))

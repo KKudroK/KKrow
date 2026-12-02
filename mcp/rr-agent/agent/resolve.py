@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 
 from . import memo
+from .manual import POD_VIEWS, WHOLE_RUN_WORDS
 from .router import _POD, check_selection
 
 _SCOPE_REPLY = {
@@ -22,6 +23,8 @@ _SCOPE_REPLY = {
 }
 _WHAT = {"case": ("덤프", "/case 이름"), "run": ("분석 결과(run)", "/use RUN_ID"), "pod": ("파드", "/pod namespace/name")}
 _MIN_PARTIAL = 4  # shorter typed names must match exactly (no 'a' → everything)
+_POD_REFERENCE = re.compile(r"(?<!\w)(?:(?:그|이|해당)\s*파드|(?:that|this)\s+pod\b)", re.I)
+_NAMED_POD = re.compile(r"(?<![\w./-])([A-Za-z0-9][A-Za-z0-9./_-]*)\s+파드")
 
 
 def _norm(text: str) -> str:
@@ -168,13 +171,39 @@ def _select(agent, kind: str, value: str) -> None:
 
 
 def select_pod(state: dict, value: str, uid: str | None = None, label: str | None = None) -> None:
-    """Focus one pod: rrudrok gets the UID, the memo and messages show the name."""
+    """Pin a pod with /pod; natural-language targets use a turn binding."""
     state["focus"]["pod"] = uid or value
     shown = label or value
     if shown != state["focus"]["pod"]:
         state["focus"]["pod_label"] = shown
     else:
         state["focus"].pop("pod_label", None)
+    if state.get("run_id"):
+        memo.remember_pod(state, uid or value, shown)
+
+
+def pod_scope(agent, view=None, *, run_id=None, options=(), whole_run=False):
+    """Return (tool pod selector, evidence scope) without remote lookups."""
+    state = agent.state
+    current = state.get("run_id")
+    focus = state.get("focus") or {}
+    pin = focus.get("pod")
+    pin_label = focus.get("pod_label") or pin
+    target = (getattr(agent, "targets", None) or {}).get("pod") or {}
+    if (run_id is not None and run_id != current) or whole_run:
+        return None, {"whole_run": pin_label} if pin else {}
+    cross_scope = view in ("secrets", "between") and bool({"cross_pod", "cross_node"}.intersection(options))
+    if target.get("uid") and target.get("run_id") == current:
+        pod, label, pinned = target["uid"], target["label"], False
+    elif cross_scope or any(word in (state.get("question") or "").casefold() for word in WHOLE_RUN_WORDS):
+        return None, {"whole_run": pin_label} if pin else {}
+    elif pin:
+        pod, label, pinned = pin, pin_label, True
+    else:
+        return None, {}
+    if view is not None and view not in POD_VIEWS and view != "pod":
+        return None, {"unscoped_pod": label}
+    return pod, {"pod": label, "pinned": pinned}
 
 
 def resolve(agent, decision):
@@ -182,6 +211,7 @@ def resolve(agent, decision):
     if decision.scope != "project":
         return decision, {"status": "ok", "message": _SCOPE_REPLY.get(decision.scope, _SCOPE_REPLY["off"])}
     targets = {"items": [], "iocs": [], "evidence_ids": [], "understood": decision.understood}
+    pods = {}
     items = {item.get("ref"): item for item in (agent.state.get("memo") or {}).get("items", [])}
     for ref in decision.refs:
         item = items.get(ref)
@@ -206,11 +236,20 @@ def resolve(agent, decision):
                 uid, label, note = choose_pod(agent, label)
                 if note:
                     targets.setdefault("matched", []).append(note)
-            select_pod(agent.state, check_selection("pod", uid or label), uid, label)
-            targets["pod_named"] = True
+            pods[check_selection("pod", uid or label)] = (label or uid, agent.state.get("run_id"))
     question = agent.state.get("question") or ""
+    mentions = dict(decision.mentions)
+    if decision.route == "query":
+        if _POD_REFERENCE.search(question) and not _POD.fullmatch(mentions.get("pod", "")):
+            mentions.pop("pod", None)
+        if not mentions.get("pod"):
+            named = list(dict.fromkeys(_NAMED_POD.findall(question)))
+            if len(named) > 1:
+                return decision, {"status": "clarification", "message": "조회할 파드를 하나 지정해 주세요."}
+            if named:
+                mentions["pod"] = named[0]
     for kind in ("case", "run", "pod"):
-        said = decision.mentions.get(kind)
+        said = mentions.get(kind)
         if not said or not said_in(said, question):
             continue
         if kind == "pod" and not agent.state.get("run_id"):
@@ -236,11 +275,23 @@ def resolve(agent, decision):
             uid, label, note = choose_pod(agent, hit)
             if note:
                 targets.setdefault("matched", []).append(note)
-            select_pod(agent.state, check_selection("pod", uid or hit), uid, label)
-            targets["pod_named"] = True
+            pods[check_selection("pod", uid or hit)] = (label, agent.state.get("run_id"))
             continue
         _select(agent, kind, check_selection(kind, hit))
     if decision.mentions.get("ioc") and said_in(decision.mentions["ioc"], question):
         targets["iocs"].append(decision.mentions["ioc"])
+    run_id = agent.state.get("run_id")
+    pods = {uid: label for uid, (label, owner) in pods.items() if owner == run_id}
+    if len(pods) > 1:
+        return decision, {"status": "clarification", "message": "조회할 파드를 하나 지정해 주세요."}
+    if pods:
+        uid, label = next(iter(pods.items()))
+        targets["pod"] = {"uid": uid, "label": label, "run_id": run_id}
+        memo.remember_pod(agent.state, uid, label)
+    elif decision.route == "query" and _POD_REFERENCE.search(question):
+        last = (agent.state.get("memo") or {}).get("last_pod")
+        if not last or last.get("run_id") != run_id:
+            return decision, {"status": "clarification", "message": "이 run에서 가리키는 파드의 이름을 알려 주세요."}
+        targets["pod"] = last
     agent.targets = targets
     return decision, None

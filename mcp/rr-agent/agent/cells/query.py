@@ -34,6 +34,7 @@ from mcp_server.rrudrok_cli import OPTIONS, OPTION_LIMIT
 from ..manual import (KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OPTION_WORDS, POD_SECTIONS, QUERY_VIEWS,
                       RELATED_QUERIES, REMOVED_SCREENS, SELECTORS, VIEW_WORDS, VIEWS)
 from ..router import NO_VIEW, ModelError, RouteDecision
+from .lookup import process_selectors
 
 SHOW, INVESTIGATE = NEEDS
 _ALL_KINDS = sorted({kind for kinds in KINDS.values() for kind in kinds})
@@ -112,9 +113,13 @@ def _word_in(word: str, text: str) -> bool:
 def _names(text: str, kind: str) -> bool:
     """The question names this kind: one of its words, or its own name as a
     whole word ("http" is not in "httpd"; names of one or two letters only by word)."""
+    if kind in {"live", "exited_slab"}:
+        selectors = process_selectors(text)
+        if selectors is not None:
+            return selectors.get("kind") == kind
     if any(_word_in(word, text) for word in KIND_WORDS.get(kind, ())):
         return True
-    lifecycle = _LIFECYCLE.get(kind)
+    lifecycle = _LIFECYCLE_IN_COMPOUND.get(kind)
     if lifecycle and lifecycle.search(text):
         return True
     return len(kind) > 2 and re.search(rf"(?<![a-z0-9_]){re.escape(kind.lower())}(?![a-z0-9_])", text) is not None
@@ -131,7 +136,7 @@ _PORT_PATTERNS = (
     re.compile(r"(?<![a-z0-9_])(?:포트|ports?\b)\s*[:=]?\s*([0-9]{1,5})(?![a-z0-9_.:/])"),
 )
 _PORT_VIEWS = ("sockets", "conntrack")
-_LIFECYCLE = {
+_LIFECYCLE_IN_COMPOUND = {
     "live": re.compile(r"(?:실행\s*중인|살아\s*있는)\s+[a-z0-9_.-]{1,64}\s+프로세스"),
     "exited_slab": re.compile(r"(?:종료된|끝난)\s+[a-z0-9_.-]{1,64}\s+프로세스"),
 }
@@ -190,6 +195,15 @@ def _specific_view(text: str) -> str | None:
 
 def _ground_selectors(screen: dict, question: str, text: str, changes: list[str]) -> dict:
     view = screen["view"]
+    selectors = process_selectors(question) if view == "processes" else None
+    if selectors is not None and (selectors.get("kind") or screen.get("query")):
+        for key in ("kind", "query"):
+            if screen.get(key) != selectors.get(key):
+                changes.append(f"질문에 명시한 프로세스 조건으로 조회({key}={selectors.get(key, '없음')})")
+            if key in selectors:
+                screen[key] = selectors[key]
+            else:
+                screen.pop(key, None)
     proposed = screen.get("option", [])
     named = [option for option in OPTIONS.get(view, {}) if _option_named(view, option, text)]
     # Keep an explicit two-option choice in the model's order when the
@@ -352,10 +366,12 @@ def describe(screen: dict) -> str:
     return screen["view"] + (f"({extra})" if extra else "")
 
 
-def request(state: dict, matched=None) -> str:
+def request(state: dict, matched=None, *, scope=None) -> str:
     """The short follow-up turn: only what changed after the router answered."""
     from ..memo import clean
-    focus = (state.get("focus") or {}).get("pod_label") or (state.get("focus") or {}).get("pod")
+    if scope is None:
+        scope = state.get("focus") or {}
+    focus = scope.get("pod_label") or scope.get("pod")
     lines = ["[도구 고르기] 바로 위 질문에 쓸 화면을 도구 고르기 규칙에 따라 고른다. screens와 need만 쓴다.",
              "[현재 선택] run={} pod={}".format(clean(state.get("run_id"), 40) if state.get("run_id") else "없음",
                                             clean(focus, 60) if focus else "없음")]
@@ -409,8 +425,10 @@ def run(agent, decision):
     step = getattr(agent, "step", None)
     if callable(step):
         step("분석기 명령 고르는 중 (모델)")
+    from ..resolve import pod_scope
+    _, scope = pod_scope(agent)
     try:
-        plan = ground(pick(agent.model, _base_messages(agent), request(agent.state, matched)),
+        plan = ground(pick(agent.model, _base_messages(agent), request(agent.state, matched, scope=scope)),
                       agent.state.get("question", ""))
     except ModelError:
         raise  # the model is unavailable; CodeAct would fail the same way

@@ -171,7 +171,9 @@ class ResolveTests(unittest.TestCase):
         agent.handle("변조 흔적 보여 줘")
         agent.offline = True  # stop at the CodeAct cell; resolve has already run
         agent.handle("두 번째 거 왜 그런지 파 봐")
-        self.assertEqual(agent.state["focus"], {"pod": "uid-billing", "pod_label": "lab/billing"})
+        self.assertEqual(agent.state["focus"], {})
+        self.assertEqual(agent.targets["pod"]["uid"], "uid-billing")
+        self.assertEqual(agent.state["memo"]["last_pod"]["label"], "lab/billing")
         self.assertEqual(agent.targets["evidence_ids"], [E1])
         self.assertEqual(agent.targets["items"][0]["label"].split()[0], "drift:51")
         router_calls = [m for m in self.model.messages if m[-1]["content"].startswith("[메모]")]
@@ -199,7 +201,8 @@ class ResolveTests(unittest.TestCase):
         agent = self.agent(decision(view="between", mentions={"pod": "billing"}))
         agent.handle("/use w1-final")
         agent.handle("billing 통신 보여 줘")
-        self.assertEqual(agent.state["focus"], {"pod": "uid-billing", "pod_label": "lab/billing"})
+        self.assertEqual(agent.state["focus"], {})
+        self.assertEqual(agent.targets["pod"]["uid"], "uid-billing")
         self.assertEqual(self.service.calls[-1], ("get_result", {"run_id": "w1-final", "view": "between", "limit": 10,
                                                                  "offset": 0, "pod": "uid-billing"}))
 
@@ -209,6 +212,7 @@ class ResolveTests(unittest.TestCase):
         agent.handle("billing 통신 보여 줘")
         self.assertEqual(agent.handle("/pod")["message"], "파드 선택을 풀었습니다. 이제 run 전체를 봅니다.")
         self.assertEqual(agent.state["focus"], {})
+        self.assertNotIn("last_pod", agent.state["memo"])
 
     def test_same_name_pods_pick_the_one_with_dumps_by_uid(self):
         # 11-29 EC2: t1190-victim was a dead pod and a target pod; the ask-back
@@ -218,7 +222,8 @@ class ResolveTests(unittest.TestCase):
                              {"uid": "uid-dead", "label": "attack-lab/t1190-victim", "state": "dead", "dumps": 0, "live": 0}]
         agent.handle("/use w1-final")
         result = agent.handle("t1190-victim 통신 보여 줘")
-        self.assertEqual(agent.state["focus"], {"pod": "uid-target", "pod_label": "attack-lab/t1190-victim"})
+        self.assertEqual(agent.state["focus"], {})
+        self.assertEqual(agent.targets["pod"]["uid"], "uid-target")
         self.assertEqual(self.service.calls[-1][1]["pod"], "uid-target")
         self.assertIn("같은 이름 파드 2개(target, dead) 중 target 파드를 봤습니다", result["message"])
         self.assertNotIn("여러 개입니다", result["message"])

@@ -10,7 +10,16 @@ _ADDRESS = r"(?:\[[0-9a-f:.]+\]|[0-9a-f:.]+)"
 _PATH = r"/[^\s`\"'<>]+"
 _SHOW = r"(?:\s*(?:보여\s*(?:줘|주세요)|알려\s*(?:줘|주세요)|조회(?:해\s*(?:줘|주세요))?))?"
 _PATH_QUESTION = re.compile(rf"(?P<path>{_PATH})\s+(?:경로\s+)?변조\s*흔적{_SHOW}", re.I)
-_PROCESS = re.compile(rf"(?P<comm>{_NAME})\s+프로세스\s*(?:있어|있니|있나요|목록|보여\s*(?:줘|주세요)|알려\s*(?:줘|주세요))", re.I)
+_PROCESS_STATE = r"종료된|끝난|실행\s*중인|살아\s*있는"
+_PROCESS_END = r"(?:\s*(?:있어|있니|있나요|목록|보여\s*(?:줘|주세요)|알려\s*(?:줘|주세요)))?"
+_PROCESS = re.compile(
+    rf"(?:(?P<state>{_PROCESS_STATE})\s+)?(?:(?P<comm>{_NAME})\s+)?프로세스{_PROCESS_END}", re.I,
+)
+_PROCESS_MEMBER = re.compile(
+    rf"(?P<state>{_PROCESS_STATE})\s+프로세스\s+중(?:에서)?\s+(?P<comm>{_NAME}){_PROCESS_END}", re.I,
+)
+# These are qualifiers or grammatical words, not an explicitly named comm.
+_PROCESS_NO_NAME = {"종료된", "끝난", "실행중인", "살아있는", "아닌", "않은", "없는", "다른", "모든", "전체", "그", "이", "저"}
 _ENDPOINT = re.compile(
     rf"(?P<ip>{_ADDRESS})(?:으로|로|에)\s+"
     r"(?P<request>연결된\s+소켓(?:\s+있(?:어|니|나요))?|접속한\s+프로세스(?:\s+(?:전부|누구야|있(?:어|니|나요)))?|"
@@ -31,6 +40,26 @@ def _one(view, **selectors):
     return {"view": view, **selectors}
 
 
+def process_selectors(question):
+    """Normalize a complete process-list request; never use a qualifier as comm.
+
+    Qualified and unqualified lifecycle requests share this grammar with the
+    regular query planner. Compounds and negations stay with that planner.
+    """
+    text = question.strip().rstrip("?!").strip()
+    match = _PROCESS.fullmatch(text) or _PROCESS_MEMBER.fullmatch(text)
+    if match is None:
+        return None
+    selectors = {}
+    if state := match["state"]:
+        selectors["kind"] = "exited_slab" if state in {"종료된", "끝난"} else "live"
+    if comm := match["comm"]:
+        if comm in _PROCESS_NO_NAME:
+            return None
+        selectors["query"] = comm_prefix(comm)
+    return selectors
+
+
 def plan(question):
     """A full match is required. Compound requests stay with the regular router."""
     text = question.strip().rstrip("?!").strip()
@@ -38,8 +67,8 @@ def plan(question):
         return {"screens": [_one("drift", query=match["path"])]}
     if match := _HTTP_PATH.fullmatch(text):
         return {"endpoint": {"uri": match["path"], "view": "sessions"}}
-    if match := _PROCESS.fullmatch(text):
-        return {"screens": [_one("processes", query=comm_prefix(match["comm"]))]}
+    if (selectors := process_selectors(text)) is not None:
+        return {"screens": [_one("processes", **selectors)]}
     if match := _ENDPOINT.fullmatch(text):
         try:
             ip = str(ipaddress.ip_address(match["ip"].strip("[]")))
@@ -105,8 +134,9 @@ def _combine(results, **extra):
 
 
 def _endpoint(agent, request):
+    from ..resolve import pod_scope
+
     run_id = agent.state["run_id"]
-    focus = agent.state["focus"].get("pod")
     ip = request.get("ip")
     view = request["view"]
 
@@ -114,12 +144,13 @@ def _endpoint(agent, request):
         args = {"run_id": run_id, "view": name, "where": where, "limit": 10, **filters}
         if ip is None or ":" not in ip:
             args["query"] = query
-        if focus and name in {"sockets", "sessions"}:
-            args["pod"] = focus
+        pod, scope = pod_scope(agent, name)
+        if pod:
+            args["pod"] = pod
         result = agent.call("find_rows", args)
         item = _evidence(result)
-        if item is not None and "pod" in args:
-            item["scope"] = {"pod": agent.state["focus"].get("pod_label") or focus}
+        if item is not None and scope:
+            item["scope"] = scope
         return {**result, "lookup_view": name}
 
     if view == "conntrack":

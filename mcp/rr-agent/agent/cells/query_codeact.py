@@ -94,6 +94,11 @@ def run(agent, decision, seed=None):
     run_id = agent.state["run_id"]
     if not run_id:
         return agent.need_run()
+    from ..manual import POD_VIEWS
+    from ..resolve import pod_scope
+    pod, scope = pod_scope(agent)
+    if pod:
+        seed = [row for row in seed or [] if not (row.get("evidence") or {}).get("scope", {}).get("unscoped_pod")]
     if agent.offline:
         return {"status": "unavailable", "message": "--offline에서는 코드 생성을 실행하지 않습니다. 고정 조회를 사용하세요."}
     from sandbox.host import CodeActSandbox
@@ -149,7 +154,7 @@ def run(agent, decision, seed=None):
         "unobserved wire. Never promote MEDIUM inference to HIGH.\n"
         # The same view manual the router and the tool choice read (agent/manual.py).
         + VIEW_MANUAL + "\n"
-        "Current run=" + run_id + "; focus=" + json.dumps(safe_model_data(agent.state["focus"])))},
+        "Current run=" + run_id + "; focus=" + json.dumps(safe_model_data(scope)))},
         {"role": "user", "content": "\n".join(part for part in (_task(agent), _seen(seed or [], run_id)) if part)}]
     schema = {"type": "object", "additionalProperties": False, "required": ["kind", "code", "answer", "facts"],
               "properties": {"kind": {"type": "string", "enum": ["code", "final"]},
@@ -224,7 +229,18 @@ def run(agent, decision, seed=None):
         def relay(name, args):
             if name not in ("get_result", "find_rows", "extract_iocs", "get_evidence") or args.get("run_id") != run_id:
                 raise ValueError("CodeAct attempted an out-of-scope tool")
+            if pod and name in ("get_result", "find_rows"):
+                if args.get("view") not in POD_VIEWS and args.get("view") != "pod":
+                    return {"status": "error", "error": "This view cannot be scoped to the selected Pod"}
+                if args.get("pod") not in (None, pod, scope.get("pod")):
+                    return {"status": "error", "error": "Query Pod conflicts with the selected Pod"}
+                args = {**args, "pod": pod}
+            if pod and name == "extract_iocs":
+                return {"status": "error", "error": "Run-wide IOC extraction cannot be scoped to the selected Pod"}
             observed = agent.call(name, args)
+            if pod and name == "get_evidence" and observed.get("status") == "ok":
+                observed = {**observed, "evidence": [row for row in observed.get("evidence") or []
+                                                     if isinstance(row, dict) and (row.get("selector") or {}).get("pod") == pod]}
             iteration_tools.append(safe_model_data({"tool": name, "result": observed}))
             if observed.get("status") == "ok" and agent._evidence_rows(observed):
                 tool_observations.append(observed)

@@ -722,10 +722,68 @@ class Service:
         return {"unit":{k:unit.get(k) for k in keep if unit.get(k) is not None},
                 "status":flow.get("status"),"mode":flow.get("pseudocode_mode"),"instruction_count":flow.get("instruction_count"),
                 "pseudocode":lines,"pseudocode_lines":len(every),
+                "code_sites":cls._code_sites(flow, lines),
                 "calls":[{"name":n,"count":c} for n,c in sorted(calls.items(),key=lambda kv:-kv[1])[:15]],"call_count":len(calls),
                 "literals":[l[:80] for l in literals[:12]],"literal_count":len(literals),
                 "callers":list(dict.fromkeys(callers))[:8],"incoming":len(detail.get("incoming_edges") or []),
                 "issues":[str(i)[:120] for i in (flow.get("issues") or [])[:4]]}
+
+    @staticmethod
+    def _code_sites(flow, lines):
+        """Project call sites and conditional block anchors without arguments or literals."""
+        def address(value):
+            if isinstance(value, str) and re.fullmatch(r"0x[0-9a-fA-F]{1,16}", value):
+                return int(value, 16)
+
+        def records(key):
+            rows = flow.get(key)
+            return (row for row in rows if isinstance(row, dict)) if isinstance(rows, list) else ()
+
+        calls = {}
+        for row in records("calls"):
+            pc, name = address(row.get("pc")), row.get("target_name")
+            status = row.get("target_status")
+            if status == "resolved_address" and (target := address(row.get("target"))) is not None:
+                name = f"fn_{target:x}"
+            elif status not in {"resolved_name", "resolved_slot_name"}:
+                continue
+            if pc is not None and isinstance(name, str) and 0 < len(name) <= 100:
+                calls.setdefault(pc, set()).add(name)
+        resolved = {address(row.get("source")) for row in records("edges")
+                    if row.get("kind") in {"branch_true", "branch_false"} and row.get("status") == "resolved"
+                    and address(row.get("target")) is not None}
+        branch_pcs = {pc for row in records("blocks") if row.get("terminator") == "conditional_jump"
+                      and address(row.get("start")) in resolved and address(row.get("start")) is not None
+                      for field in ("start", "terminator_pc") if (pc := address(row.get(field))) is not None}
+
+        by_line = {}
+        for row in records("pseudocode_line_map"):
+            number = row.get("line")
+            if type(number) is not int or not 1 <= number <= len(lines):
+                continue
+            pcs = row.get("pcs")
+            pcs = pcs if isinstance(pcs, list) else [row.get("pc")]
+            by_line.setdefault(number, set()).update(pc for value in pcs if (pc := address(value)) is not None)
+
+        sites = []
+        used = 2
+        for number, pcs in sorted(by_line.items()):
+            line = lines[number - 1].strip()
+            if not line or line.startswith(("//", "/*", "func ", "fn ")) or line.endswith((":", "…")):
+                continue
+            names = {name for pc in pcs for name in calls.get(pc, ())}
+            site = {"line": number}
+            if len(names) == 1:
+                site["callee"] = names.pop()
+            if pcs & branch_pcs:
+                site["conditional"] = True
+            if len(site) == 1:
+                continue
+            used += len(json.dumps(site, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+            if used > 1800:
+                break
+            sites.append(site)
+        return sites
 
     # Lists inside dict-shaped results that find_rows searches.
     _DICT_LISTS={}
