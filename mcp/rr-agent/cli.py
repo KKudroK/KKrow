@@ -14,14 +14,39 @@ from mcp_server.service import Service
 # Terminal look (12-01): set by main() from --color / --compact.
 LOOK = {"color": False, "spaced": True}
 
+COMMANDS = {
+    "/help": "Show commands", "/case ": "Select dump inputs", "/use ": "Open a saved analysis",
+    "/pod ": "Select a pod", "/clear": "Clear the conversation selection", "/quit": "Exit",
+}
+
 
 def _reader(color=False):
     """A function that reads one line; the prompt is colored so typed questions stand apart from answers."""
     try:
         from prompt_toolkit import PromptSession
+        from prompt_toolkit.completion import Completer, Completion
+        from prompt_toolkit.filters import completion_is_selected
         from prompt_toolkit.formatted_text import ANSI
-        session = PromptSession()
-        return lambda message: session.prompt(ANSI(style.paint(message, "prompt", color)))
+        from prompt_toolkit.key_binding import KeyBindings
+
+        class Commands(Completer):
+            def get_completions(self, document, complete_event):
+                prefix = document.text_before_cursor
+                if prefix.startswith("/") and not document.text_after_cursor and " " not in prefix:
+                    for command, hint in COMMANDS.items():
+                        if command.startswith(prefix):
+                            yield Completion(command, start_position=-len(prefix), display=command.strip(), display_meta=hint)
+
+        keys = KeyBindings()
+        @keys.add("enter", filter=completion_is_selected)
+        def accept_completion(event):
+            buf = event.current_buffer
+            buf.apply_completion(buf.complete_state.current_completion)
+
+        session = PromptSession(key_bindings=keys)
+        commands = Commands()
+        return lambda message: session.prompt(ANSI(style.paint(message, "prompt", color)),
+                                               completer=commands if message == "rr> " else None)
     except ImportError:
         return lambda message: input(style.paint(message, "prompt", color))
 
@@ -122,13 +147,48 @@ def _close(service):
         close()
 
 
+def _case_input(service, value, names):
+    from mcp_server.config import identifier
+    value = value.strip()
+    if not value:
+        raise ValueError("Enter a registered dump name or a case JSON path")
+    if value in names and value.isascii():
+        return identifier(value)
+    if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1]
+    path = Path(value).expanduser()
+    if path.is_dir():
+        path = path / "case.json"
+    if not path.is_file():
+        raise ValueError("Unknown dump name or missing case JSON file")
+    selected = service.select_case_file(path.resolve())
+    if selected.get("status") != "ok":
+        raise ValueError(selected.get("error") or "Cannot select case file")
+    return selected["case_id"]
+
+
+def _pick_case(agent, request, read):
+    _display(request)
+    while True:
+        value = read("dump> ").strip()
+        if not value or value == "/cancel":
+            return {"status": "cancelled", "message": "덤프 선택을 취소했습니다."}
+        try:
+            case_id = _case_input(agent.service, value, request["cases"])
+        except (ValueError, OSError) as exc:
+            print(style.render(str(exc), color=LOOK["color"]))
+            continue
+        return agent.continue_analysis(case_id, request["action"])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="rrudrok 로컬 대화형 조사 에이전트")
     parser.add_argument("--config", type=Path, default=Path.cwd()/"config.toml")
     parser.add_argument("--once", help="질문 하나를 실행하고 종료; 승인 작업은 대기 상태로만 표시")
     parser.add_argument("--offline", action="store_true", help="Ollama 없이 고정 경로와 앱 흐름만 확인")
-    parser.add_argument("--run", help="초기 분석 run 이름")
-    parser.add_argument("--case", help="초기 case 이름")
+    initial = parser.add_mutually_exclusive_group()
+    initial.add_argument("--run", help="초기 분석 run 이름")
+    initial.add_argument("--case", help="등록된 덤프 이름 또는 원본 입력을 지정한 case.json 경로")
     parser.add_argument("--json", action="store_true", help="구조화된 응답 출력")
     parser.add_argument("--mcp", action="store_true", help="별도 MCP 서버와 stdio로 통신; 기본은 프로세스 내 진단 경로")
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
@@ -146,7 +206,8 @@ def main(argv=None):
             service = Service.from_config(args.config)
         agent = InvestigationAgent(service, offline=args.offline)
         if args.case:
-            agent.handle("/case " + args.case)
+            names = [entry["case_id"] for entry in service.call("list_dumps", {}).get("cases", [])]
+            agent.handle("/case " + _case_input(service, args.case, names))
         if args.run:
             agent.handle("/use " + args.run)
     except (OSError, ValueError, ImportError, RuntimeError) as exc:
@@ -168,7 +229,8 @@ def main(argv=None):
         finally:
             progress.stopped.set()
             _close(service)
-    print(style.paint("rr-agent · /help 도움말 · /use RUN_ID 결과 선택 · /quit 종료", "title", LOOK["color"]))
+    print(style.paint("rr-agent · / commands · /quit", "title", LOOK["color"]))
+    print("덤프에서 시작하려면 '이 메모리 분석해줘'라고 입력하세요.")
     if args.offline:
         print("offline: 모델 응답과 코드 생성을 사용하지 않습니다.")
     read = _reader(LOOK["color"])
@@ -203,7 +265,18 @@ def main(argv=None):
                         continue
                     progress.begin()
                     try:
+                        if question.startswith("/case ") and question[6:].strip():
+                            value = question[6:].strip()
+                            names = [entry["case_id"] for entry in service.call("list_dumps", {}).get("cases", [])]
+                            try:
+                                question = "/case " + _case_input(service, value, names)
+                            except (ValueError, OSError) as exc:
+                                print(style.render(str(exc), color=LOOK["color"]))
+                                continue
                         result = _ask(agent, question)
+                        if result.get("input_request") == "analysis_case":
+                            progress.end()
+                            result = _pick_case(agent, result, read)
                     finally:
                         progress.end()
                     if args.json:

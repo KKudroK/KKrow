@@ -118,6 +118,15 @@ def create_server(service: Service, *, capability: str | None = None):
         return invoke("list_reports", {"run_id": run_id})
 
     @server.tool()
+    def _app_select_case_file(path: str, capability: str = "") -> dict:
+        if not trusted(capability):
+            return {"status": "denied"}
+        try:
+            return service.select_case_file(path)
+        except (OSError, ValueError) as exc:
+            return {"status": "error", "error": str(exc)}
+
+    @server.tool()
     def _app_approve(approval_id: str, approved: bool, capability: str = "") -> dict:
         """Private application channel; never expose this operation to a model."""
         if not trusted(capability):

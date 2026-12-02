@@ -170,7 +170,7 @@ class MCPClientService:
         return self._submit(name, arguments)
 
     def _trusted_call(self, name: str, arguments: dict):
-        if name not in {"_app_approve", "_app_record_code"}:
+        if name not in {"_app_approve", "_app_record_code", "_app_select_case_file"}:
             raise ValueError("Unknown app operation")
         return self._submit(name, {**arguments, "capability": self._capability})
 
@@ -178,6 +178,9 @@ class MCPClientService:
         if type(approved) is not bool:
             raise ValueError("Approval must be a human boolean")
         return self._trusted_call("_app_approve", {"approval_id": approval_id, "approved": approved})
+
+    def select_case_file(self, path):
+        return self._trusted_call("_app_select_case_file", {"path": str(path)})
 
     def list_tools(self) -> list[dict]:
         return list(self._tools)

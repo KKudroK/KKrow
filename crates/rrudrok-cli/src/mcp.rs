@@ -15,6 +15,9 @@ pub struct Chat {
     /// Start with this registered result
     #[arg(long)]
     run: Option<String>,
+    /// Start with raw inputs from a case JSON file or a registered dump name
+    #[arg(long, conflicts_with = "run")]
+    case: Option<String>,
     /// Ask one question and exit
     #[arg(long)]
     once: Option<String>,
@@ -148,6 +151,9 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
         .arg(color);
     if let Some(run) = chat.run {
         command.arg("--run").arg(run);
+    }
+    if let Some(case) = chat.case {
+        command.arg("--case").arg(case);
     }
     if json {
         command.arg("--json");

@@ -194,6 +194,18 @@ class InvestigationAgent:
 
     run = handle
 
+    def continue_analysis(self, case_id, action):
+        """Resume the input picker with the analyst's selection, before normal approval."""
+        from .cells.analyze import run_selected
+        if action not in ("check_case", "start_analysis") or self.state["pending"]:
+            raise ValueError("No analysis input can be selected now")
+        self._command("/case " + case_id)
+        result = run_selected(self, case_id, action)
+        if result.get("status") == "approval_required":
+            self.state["pending"] = result["approval"]
+            self._graph_pending = False
+        return self._finish(self.state["question"], result, same_turn=True)
+
     def resume_approval(self, approved: bool) -> dict:
         if type(approved) is not bool:
             raise ValueError("Approval must come from explicit application boolean input")
@@ -428,7 +440,8 @@ class InvestigationAgent:
             self.active_runs.discard(run_id)
             from .presentation import status_label
             # 12-01: the notice printed rrudrok's raw "complete".
-            done = "끝났습니다. '/use " + run_id + "' 후 '전체 요약 보여 줘'로 볼 수 있습니다." \
+            done = ("끝났습니다. 이제 이 대화에서 바로 질문하세요." if self.state.get("run_id") == run_id
+                    else "끝났습니다. '/use " + run_id + "'로 열 수 있습니다.") \
                 if result.get("status") == "complete" else f"{status_label(result.get('status'))}."
             notifications.append({"run_id": run_id, "status": result.get("status"),
                                   "message": f"분석 {run_id}: {done}"})

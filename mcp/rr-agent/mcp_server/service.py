@@ -144,6 +144,19 @@ class Service:
         if not case.exists() or json.loads(case.read_text(encoding="utf-8"))!=value: atomic_json(case,value)
         return case
 
+    def select_case_file(self, path):
+        """Trust a case file chosen in the local terminal for this service session."""
+        case = Path(path).resolve(strict=True)
+        if case.suffix.lower() != ".json" or not case.is_file():
+            raise ValueError("Select a case JSON file that lists the dump inputs")
+        data = json.loads(case.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or data.get("version") != 1 or not data.get("nodes"):
+            raise ValueError("The selected JSON is not an rrudrok case file")
+        case_id = "local-" + secrets.token_hex(12)
+        self.config.cases[case_id] = case
+        self._remember_inputs(case)
+        return {"status": "ok", "case_id": case_id}
+
     def _fingerprint(self,case_file):
         # The approval is bound to this exact case and input inventory, not an LLM plan.
         data=json.loads(case_file.read_text(encoding="utf-8"))
