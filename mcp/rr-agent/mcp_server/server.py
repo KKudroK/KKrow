@@ -71,14 +71,14 @@ def create_server(service: Service, *, capability: str | None = None):
         return invoke("list_pods", {"run_id": run_id})
 
     @server.tool()
-    def get_result(run_id: str, view: str = "summary", pod: str | None = None, kind: str | None = None, query: str | None = None, section: str | None = None, limit: int = 30, offset: int = 0, pid: int | None = None, node: str | None = None, left: str | None = None, right: str | None = None, namespace: str | None = None, detail: bool = False, option: list[str] | None = None, unit: str | None = None) -> dict:
+    def get_result(run_id: str, view: str = "summary", pod: str | None = None, kind: str | None = None, query: str | None = None, section: str | None = None, limit: int = 30, offset: int = 0, pid: int | None = None, node: str | None = None, left: str | None = None, right: str | None = None, namespace: str | None = None, detail: bool = False, option: list[str] | None = None, unit: str | None = None, process_comm: str | None = None) -> dict:
         """Read a bounded rrudrok JSON view from an existing result database."""
         arguments = {key: value for key, value in locals().items() if key in TOOL_ARGUMENTS["get_result"] and value is not None}
         return invoke("get_result", arguments)
 
     @server.tool()
     def find_rows(run_id: str, view: str, where: dict[str, Any] | None = None, fields: list[str] | None = None, limit: int = 20, pod: str | None = None, kind: str | None = None, query: str | None = None, section: str | None = None, option: list[str] | None = None, pid: int | None = None, node: str | None = None) -> dict:
-        """Search every row of one rrudrok view and return only the rows matching all where fields."""
+        """Search bounded pages of one view with validated where fields. Check complete before using counts."""
         arguments = {key: value for key, value in locals().items() if key in TOOL_ARGUMENTS["find_rows"] and value is not None}
         return invoke("find_rows", arguments)
 

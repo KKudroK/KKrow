@@ -132,7 +132,8 @@ def render_verified_facts(facts, observations, run_id):
         seen.add((evidence_id, pointer))
         value = _pointer(sources[evidence_id]["data"], pointer)
         text = _scalar(value)
-        if isinstance(value, (list, dict)) and not value and sources[evidence_id].get("truncated"):
+        source = sources[evidence_id]
+        if isinstance(value, (list, dict)) and not value and (source.get("truncated") or (source.get("digest") or {}).get("partial")):
             text = "반환된 표시 항목 없음; 결과가 잘려 있어 부재를 판정할 수 없습니다"
         if len(text.encode("utf-8")) > 1200:
             raise EvidenceValidationError("fact_value_too_large")

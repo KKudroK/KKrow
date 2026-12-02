@@ -1,0 +1,108 @@
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from mcp_server.rrudrok_cli import RrudrokCLI
+from mcp_server.service import PAGE_ROWS, Service
+
+
+class PagedCLI:
+    def __init__(self, rows):
+        self.rows = rows
+        self.pages = []
+        self.detail = None
+
+    def show_page(self, path, view, *, offset, limit, **selectors):
+        self.pages.append((view, offset, limit, selectors))
+        items = self.rows[offset:offset + limit]
+        return {"items": items, "total": len(self.rows), "offset": offset,
+                "has_more": offset + len(items) < len(self.rows)}
+
+    def code_unit(self, path, unit, **scope):
+        self.detail = (unit, scope)
+        return {"unit": next(r for r in self.rows if r["unit_id"] == unit), "flow": {}}
+
+
+def make_service(cli):
+    service = Service.__new__(Service)
+    service.config = SimpleNamespace(limits=SimpleNamespace(max_rows=50, result_bytes=12000))
+    service.cli = cli
+    service.roots = []
+    service.audit = Mock()
+    service.get_status = lambda run_id: {"status": "complete"}
+    service._run = lambda run_id: Path("unused")
+    return service
+
+
+class MemoryQueryBackendTests(unittest.TestCase):
+    def test_native_page_keeps_exact_total_without_fetching_all_rows(self):
+        cli = PagedCLI([{"sock_addr": hex(n)} for n in range(PAGE_ROWS + 9)])
+        result = make_service(cli).get_result("run", "sockets", limit=3, offset=PAGE_ROWS + 4)
+        evidence = result["evidence"]
+        self.assertEqual(evidence["digest"]["total"], PAGE_ROWS + 9)
+        self.assertEqual(evidence["digest"]["digest_rows"], PAGE_ROWS)
+        self.assertTrue(evidence["digest"]["known_total"])
+        self.assertEqual(evidence["data"][0]["sock_addr"], hex(PAGE_ROWS + 4))
+        self.assertEqual([(offset, limit) for _, offset, limit, _ in cli.pages],
+                         [(0, PAGE_ROWS), (PAGE_ROWS + 4, 3)])
+
+    def test_socket_ip_is_exact_and_ip_is_not_a_socket_address(self):
+        cli = PagedCLI([{"dst_ip": "192.0.2.10"}, {"dst_ip": "192.0.2.101"},
+                        {"src_ip": "192.0.2.10", "dst_ip": "192.0.2.11"},
+                        {"dst_ip": "2001:0db8:0:0:0:0:0:1"}])
+        service = make_service(cli)
+        result = service.find_rows("run", "sockets", where={"dst_ip": "192.0.2.10"})
+        self.assertEqual(result["matched"], 1)
+        self.assertEqual(cli.pages[-1][3]["query"], "192.0.2.10")
+        result = service.find_rows("run", "sockets", where={"dst_ip": "2001:db8::1"})
+        self.assertEqual(result["matched"], 1)
+        self.assertNotIn("query", cli.pages[-1][3])
+        for invalid in ({"destination_ip": "192.0.2.10"}, {"sock_addr": "192.0.2.10"}):
+            with self.assertRaises(ValueError):
+                service.find_rows("run", "sockets", where=invalid)
+
+    def test_sessions_match_normalized_endpoint_and_exact_path_and_direction(self):
+        cli = PagedCLI([
+            {"remote_endpoint": "[2001:0db8::1]:443", "path_or_uri": "https://example.test/upload?x=y",
+             "direction": "outbound", "preview_text": "opaque-secret-value"},
+            {"remote_endpoint": "[2001:db8::1]:443", "path_or_uri": "/uploading", "direction": "outbound"},
+            {"remote_endpoint": "[2001:db8::1]:443", "path_or_uri": "/upload", "direction": "not-outbound"},
+        ])
+        result = make_service(cli).find_rows("run", "sessions", where={"remote_ip": "2001:db8::1",
+                                            "path_or_uri": "/upload", "direction": ["outbound", "sent"]})
+        self.assertEqual(result["matched"], 1)
+        self.assertEqual(result["evidence"]["data"][0]["remote_endpoint"], "[2001:0db8::1]:443")
+        self.assertNotIn("preview_text", result["evidence"]["data"][0])
+
+    def test_bounded_incomplete_scan_does_not_report_definitive_zero(self):
+        cli = PagedCLI([{"comm": "ordinary", "host_pid": pid} for pid in range(1, PAGE_ROWS + 1)] +
+                       [{"comm": "target", "host_pid": PAGE_ROWS + 1}])
+        service = make_service(cli)
+        with patch("mcp_server.service.MAX_SCAN_PAGES", 1):
+            result = service.find_rows("run", "processes", where={"comm": "target"})
+        self.assertEqual(result["status"], "limited")
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["scanned"], PAGE_ROWS)
+        self.assertEqual(service.find_rows("run", "processes", where={"comm": "target"})["matched"], 1)
+
+    def test_code_process_is_filtered_before_paging_and_detail_keeps_node(self):
+        rows = [{"name": "main.main", "comm": "other", "unit_id": "other"}] * PAGE_ROWS
+        rows += [{"name": "main.main", "comm": "chosen", "unit_id": "wanted", "node_id": "node-b", "host_pid": 31}]
+        cli = PagedCLI(rows)
+        result = make_service(cli).get_result("run", "code", limit=1, query="main.main", process_comm="chosen")
+        self.assertEqual(result["evidence"]["data"]["unit"]["node_id"], "node-b")
+        self.assertEqual(cli.detail, ("wanted", {"view": "pseudocode", "pid": 31, "pod": None, "node": "node-b"}))
+
+    def test_wrapper_switches_only_paged_calls_to_default_profile(self):
+        cli = RrudrokCLI()
+        with patch.object(cli, "run_json") as run:
+            cli.show_page(Path("unused"), "sockets", query="192.0.2.10", limit=3)
+            self.assertEqual(run.call_args.kwargs, {"profile": False})
+            self.assertNotIn("--all", run.call_args.args[0])
+            cli.show(Path("unused"), "pods", all=True)
+            self.assertEqual(run.call_args.kwargs, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

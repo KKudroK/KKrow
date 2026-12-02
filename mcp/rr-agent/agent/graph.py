@@ -175,6 +175,9 @@ class InvestigationAgent:
             command = self._command(question)
             if command is not None:
                 return self._finish(question, command)
+            from . import code_followup
+            if (followup := code_followup.answer(self, question)) is not None:
+                return self._finish(question, followup)
             if self._graph is None:
                 result = self._execute(question)
             else:
@@ -226,8 +229,9 @@ class InvestigationAgent:
     def _command(self, question):
         if not question.startswith("/"):
             return None
-        command, _, value = question.partition(" ")
-        value = value.strip()
+        parts = question.split(maxsplit=1)
+        command = parts[0]
+        value = parts[1] if len(parts) == 2 else ""
         if command in ("/help", "/?"):
             return {"status": "ok", "message": "/case NAME · /use RUN_ID · /pod namespace/name (/pod 만 쓰면 선택 해제) · /clear · /quit"}
         if command == "/clear":
@@ -257,6 +261,8 @@ class InvestigationAgent:
                 select_pod(self.state, check_selection("pod", uid or value), uid, label)
                 return {"status": "ok", "message": f"pod 선택: {label}" + (f" ({note})" if note else "")}
             return {"status": "ok", "message": f"{key} 선택: {value}"}
+        if "/" in command[1:] or re.search(r"[가-힣]|\b(?:show|find|search|list)\b", value, re.I):
+            return None  # absolute path in a question is a lookup condition
         return {"status": "clarification", "message": "알 수 없는 명령입니다. /help를 입력하세요."}
 
     def _execute(self, question):
@@ -264,6 +270,17 @@ class InvestigationAgent:
         return result if result is not None else self._execute_cell(decision)
 
     def _prepare(self, question):
+        from .cells import lookup
+        if prepared := lookup.plan(question):
+            decision = RouteDecision("analyze", action="get_status") if prepared.get("status") else RouteDecision("query")
+            self.state["route"] = decision.route
+            self._decision = decision
+            self.query_plan = {"mode": "fixed", "explicit": True, "screens": prepared.get("screens", [])}
+            if prepared.get("ref"):
+                decision.view = "code"
+                decision.refs = [prepared["ref"]]
+                return resolve(self, decision)
+            return decision, lookup.run(self, prepared)
         if not self.offline:
             memo.load_catalog(self)  # once per session; real names for the memo
             self.step("질문 해석 중 (모델: 어느 칸인지)")
@@ -410,6 +427,8 @@ class InvestigationAgent:
         return self._remember(question, result, same_turn)
 
     def _remember(self, question, result, same_turn=False):
+        from . import code_followup
+        code_followup.capture(self, result)
         message = result["message"]
         matched = (self.targets or {}).get("matched")
         if matched and result.get("status") != "clarification":

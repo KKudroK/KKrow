@@ -186,7 +186,8 @@ class AnswerNode:
             ttl = getattr(getattr(getattr(self.agent.service, "config", None), "limits", None), "approval_ttl_s", None)
             return approval_prompt(result["approval"], ttl_s=ttl), "fixed"
         if status == "error":
-            return self._error(question, result, model_route)
+            explicit = (getattr(self.agent, "query_plan", None) or {}).get("explicit")
+            return self._error(question, result, model_route and not explicit)
         if status == "ok" and result.get("answer_mode") in ("verified_facts", "source_excerpts"):
             # CodeAct: the app already read the values from the sources and wrote
             # them with their evidence IDs. No model rephrases them: on 12-01

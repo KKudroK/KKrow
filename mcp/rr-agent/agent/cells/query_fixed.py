@@ -29,7 +29,7 @@ def _which_pod(agent):
             "message": f"어떤 파드를 볼까요? 있는 파드: {shown}. 이름을 넣어 다시 말씀하거나 /pod namespace/name 으로 골라 주세요."}
 
 
-def _process_scope(agent, args):
+def _process_scope(agent, args, process_comm=None):
     """Use an explicit PID, or resolve a named owner to one observed process."""
     view = args["view"]
     if "pid" not in GLOBAL_FILTERS.get(view, ()):
@@ -43,16 +43,17 @@ def _process_scope(agent, args):
         return None
     if view not in {"bindings", "open-files"} and not (view == "sockets" and "filters" in args.get("option", ())):
         return None
-    names = list(dict.fromkeys(_OWNER.findall(question)))
+    names = [process_comm] if process_comm else list(dict.fromkeys(_OWNER.findall(question)))
     if len(names) != 1:
         return None
     process_name = names[0]
-    # Linux's comm may contain only the first 15 bytes of this ASCII name.
-    comm = process_name[:15]
+    from .lookup import comm_prefix
+    comm = comm_prefix(process_name)
     match = agent.call("find_rows", {"run_id": args["run_id"], "view": "processes", "query": comm,
-                                     "fields": ["comm", "host_pid", "node_id", "node_name", "node"], "limit": 20,
+                                     "where": {"comm": comm},
+                                     "fields": ["comm", "host_pid", "node_id"], "limit": 20,
                                      **({"pod": args["pod"]} if args.get("pod") else {})})
-    if match.get("status") != "ok":
+    if match.get("status") not in {"ok", "limited"}:
         return match
     rows = (match.get("evidence") or {}).get("data") or []
     identities = set()
@@ -64,7 +65,7 @@ def _process_scope(agent, args):
         if type(pid) is int and pid > 0 and (node is None or isinstance(node, str)):
             identities.add((node, pid))
     matched = match.get("matched")
-    if len(identities) != 1 or type(matched) is not int or matched > len(rows):
+    if len(identities) != 1 or type(matched) is not int or matched > len(rows) or match.get("complete") is False:
         candidates = ", ".join(f"{safe_text(node or '노드 미확인')} PID {pid}"
                                for node, pid in sorted(identities, key=lambda pair: (pair[0] or "", pair[1]))[:6])
         hint = f" 확인된 후보: {candidates}." if candidates else ""
@@ -85,14 +86,15 @@ def _process_scope(agent, args):
     return None
 
 
-def run(agent, decision):
-    if not agent.state["run_id"]:
+def run(agent, decision, *, run_id=None, whole_run=False):
+    run_id = run_id or agent.state["run_id"]
+    if not run_id:
         return agent.need_run()
     if decision.view not in VIEWS:
         raise ValueError("Unsupported fixed view")
     from ..screens import ROWS
     # The screen numbers ROWS rows; the digest counts the whole result anyway.
-    args = {"run_id": agent.state["run_id"], "view": decision.view, "limit": ROWS, "offset": 0}
+    args = {"run_id": run_id, "view": decision.view, "limit": ROWS, "offset": 0}
     for key in SELECTORS:
         value = decision.filters.get(key)
         if value:
@@ -101,13 +103,14 @@ def run(agent, decision):
     # (its UID when known: names repeat). A question that asks for the whole
     # run, without naming a pod itself, is not narrowed by a pod picked earlier.
     focus = agent.state["focus"].get("pod")
-    whole_run = bool(focus) and _asks_whole_run(agent, decision.view, args.get("option", ()))
+    whole_run = whole_run or (bool(focus) and _asks_whole_run(agent, decision.view, args.get("option", ())))
     # Only views that rrudrok narrows by pod (--pod) get the selected pod.
     if focus and not whole_run and (decision.view in POD_VIEWS or decision.view == "pod"):
         args["pod"] = focus
     if decision.view == "pod" and "pod" not in args:
         return _which_pod(agent)
-    early = _process_scope(agent, args)
+    process_comm = decision.filters.get("process_comm")
+    early = _process_scope(agent, args, process_comm)
     if early is not None:
         return early
     unit = (getattr(agent, "targets", None) or {}).get("code_unit")
@@ -117,13 +120,17 @@ def run(agent, decision):
         args["unit"] = unit["unit"]
         if type(unit.get("pid")) is int:
             args["pid"] = unit["pid"]
+        if isinstance(unit.get("node"), str):
+            args["node"] = unit["node"]
+    elif decision.view == "code" and process_comm:
+        args["process_comm"] = process_comm
     result = agent.call("get_result", args)
-    if decision.view == "code" and "unit" not in args:
+    if decision.view == "code" and "unit" not in args and not process_comm:
         result = _code_by_process(agent, args, result)
     if "pod" in args and isinstance(result.get("evidence"), dict):
         # Shown on the screen: which pod this result was narrowed to, by name.
         result["evidence"]["scope"] = {"pod": agent.state["focus"].get("pod_label") or args["pod"]}
-    elif whole_run and decision.view in POD_VIEWS and isinstance(result.get("evidence"), dict):
+    elif focus and whole_run and decision.view in POD_VIEWS and isinstance(result.get("evidence"), dict):
         result["evidence"]["scope"] = {"whole_run": agent.state["focus"].get("pod_label") or focus}
     return result
 
@@ -159,7 +166,7 @@ def _asks_whole_run(agent, view=None, options=()) -> bool:
     return cross_scope or any(word in question for word in WHOLE_RUN_WORDS)
 
 
-def run_screens(agent, screens):
+def run_screens(agent, screens, *, whole_run=False):
     """need=show with several screens: each one as it is, side by side, no CodeAct.
 
     One result with every envelope in screen order; the memo numbers their
@@ -167,8 +174,8 @@ def run_screens(agent, screens):
     results = []
     for screen in screens:
         decision = RouteDecision("query", view=screen["view"],
-                                 filters={key: screen[key] for key in SELECTORS if screen.get(key)})
-        result = run(agent, decision)
+                                 filters={key: screen[key] for key in (*SELECTORS, "process_comm") if screen.get(key)})
+        result = run(agent, decision, whole_run=whole_run)
         if result.get("status") == "clarification":
             return result  # e.g. which pod: one question, before any partial answer
         results.append((screen, result))

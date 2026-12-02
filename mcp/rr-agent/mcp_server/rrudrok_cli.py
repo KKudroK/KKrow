@@ -121,9 +121,13 @@ class RrudrokCLI:
         self.global_filters = dict(GLOBAL_FILTERS)
         self.command_filters = {}
 
-    def run_json(self,args,*,timeout_s=None):
+    def run_json(self,args,*,timeout_s=None,profile=True):
         # Temporary streams avoid unbounded in-memory capture; raw bytes never reach the model.
-        env = dict(os.environ, RRUDROK_JSON_PROFILE=PROFILE)
+        env = dict(os.environ)
+        if profile:
+            env["RRUDROK_JSON_PROFILE"] = PROFILE
+        else:
+            env.pop("RRUDROK_JSON_PROFILE", None)
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             try:
                 p=subprocess.run([self.executable,"--json","--color","never",*map(str,args)],shell=False,stdout=stdout,stderr=stderr,timeout=self.timeout_s if timeout_s is None else timeout_s,env=env)
@@ -137,12 +141,20 @@ class RrudrokCLI:
             raw=stdout.read(self.max_bytes).decode("utf-8",errors="replace")
             error=stderr.read(4096).decode("utf-8",errors="replace")
             if p.returncode:
+                if not error:
+                    try:
+                        payload = json.loads(raw)
+                    except json.JSONDecodeError:
+                        payload = None
+                    info = payload.get("error") if isinstance(payload,dict) else None
+                    if isinstance(info,dict) and isinstance(info.get("message"),str):
+                        error = info["message"]
                 raise CLIError(f"rrudrok exited {p.returncode}: {error_text(error)}")
             try:
                 value=json.loads(raw)
             except json.JSONDecodeError as exc:
                 raise CLIError("rrudrok returned invalid JSON") from exc
-            return unwrap(value)
+            return unwrap(value) if profile else value
 
     def check(self,case_file:Path):
         return self.run_json(["analyze","--case",case_file,"--check-inputs"])
@@ -180,7 +192,11 @@ class RrudrokCLI:
             if "pid" not in allowed: raise ValueError(f"show {view} does not take --pid")
             args += ["--pid",str(pid)]
 
-    def show(self, result_dir:Path, view:str, *, pod=None,kind=None,query=None,section=None,option=None,limit=50,offset=0,pid=None,node=None,detail=False,all=False):
+    def show_page(self, result_dir, view, **kwargs):
+        """Keep the native JSON list envelope and its pagination metadata."""
+        return self.show(result_dir, view, _page=True, **kwargs)
+
+    def show(self, result_dir:Path, view:str, *, pod=None,kind=None,query=None,section=None,option=None,limit=50,offset=0,pid=None,node=None,detail=False,all=False,_page=False):
         if view not in COMMANDS:
             raise ValueError("Unsupported rrudrok view")
         if type(limit) is not int or not 1<=limit<=1000 or type(offset) is not int or offset<0:
@@ -215,7 +231,7 @@ class RrudrokCLI:
             raise ValueError("Only the pod view has sections")
         for flag, *values in option_arguments(view, option):
             args.extend((self._filter(view, flag), *values))
-        return self.run_json(args)
+        return self.run_json(args, profile=False) if _page else self.run_json(args)
 
     def socket_entity(self, result_dir: Path, address: str, *, node: str):
         """Resolve an exact socket from a filter row, scoped to its node."""

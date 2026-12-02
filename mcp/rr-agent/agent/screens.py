@@ -174,6 +174,7 @@ def line(view: str, row, kind: str | None = None) -> str:
                      v(row.get("path_or_uri"), 50), v(row.get("status_code"), 6), v(row.get("tls_sni"), 40), sep=" ")
         return _join(what, _join(v(row.get("local_endpoint"), 40), v(row.get("remote_endpoint"), 40), sep=" → "),
                      _join(v(row.get("comm"), 24), _pid(row.get("host_pid")), sep=" "), pod_label(row),
+                     v(row.get("direction"), 20), _size(row.get("byte_length")),
                      "복호화됨" if row.get("decrypted") is True else None)
     if key == "timeline":
         when = v(row.get("timestamp_utc"), 32) or (f"순서 {row['order_ns']}" if type(row.get("order_ns")) is int else None)
@@ -333,6 +334,8 @@ def row_target(view: str, kind: str, row: dict) -> dict:
         target["code_unit"] = row["unit_id"][:200]
         if type(row.get("host_pid")) is int:
             target["pid"] = row["host_pid"]
+        if isinstance(row.get("node_id"), str):
+            target["node"] = row["node_id"]
     return target
 
 
@@ -367,12 +370,13 @@ def digest_lines(view: str, table: dict) -> list[str]:
             names = {"error": "오류", "warning": "경고", "info": "정보"}
             lines.append("분석 진단: " + " · ".join(f"{names.get(k, v(k, 20))} {n}" for k, n in diagnostics.items()))
         if str(status).lower() == "partial":
-            lines.append("일부 결과만 있습니다: 분석 중 끝나지 않은 단계가 있습니다(진단 화면에서 확인).")
+            lines.append("일부 결과만 있습니다. 진단과 수집 범위가 제공되는 경우 확인할 수 있습니다.")
         for node in table.get("capture") or []:
             if isinstance(node, dict):
                 when = (f" · 수집 {v(node.get('started'), 30) or '?'} ~ {v(node.get('finished'), 30) or '?'}"
                         if node.get("started") or node.get("finished") else "")
                 lines.append(_join(f"노드 {v(node.get('node'), 40) or '-'}", v(node.get("kernel"), 40),
+                                   f"분석 {v(node.get('status'), 30)}" if node.get("status") else None,
                                    f"수집 정책 {v(node.get('policy'), 30)}" if v(node.get("policy"), 30) else None,
                                    f"파드 {node['pods']}" if type(node.get("pods")) is int else None,
                                    f"프로세스 {node['processes']}" if type(node.get("processes")) is int else None) + when)
@@ -594,7 +598,9 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
     elif scope.get("whole_run"):
         lines.append(f"질문이 전체를 물어서 선택된 파드({v(scope['whole_run'], 120)})로 좁히지 않고 run 전체를 봤습니다. "
                      "파드 선택은 그대로입니다.")
-    if table.get("partial") is True:
+    if table.get("partial") is True and table.get("known_total") is True:
+        lines.append("※ 전체 건수는 rrudrok의 조회 결과입니다. 세부 집계는 읽은 페이지 기준입니다.")
+    elif table.get("partial") is True:
         lines.append("※ 결과가 너무 커서 한 페이지만 읽었습니다. 위 개수는 이 페이지 기준입니다.")
     elif envelope.get("truncated") is True and not rows and not table:
         lines.append("※ 결과가 커서 일부 필드만 담았습니다. 원본 전체는 --json으로 볼 수 있습니다.")

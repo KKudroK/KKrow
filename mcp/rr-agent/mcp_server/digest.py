@@ -353,11 +353,13 @@ def _summary(data):
             out["counts"][key] = value
     out["counts"].update({key: counts[key] for key in SUMMARY_COUNTS if type(counts.get(key)) is int})
     diagnostics = data.get("diagnostic_counts") if isinstance(data.get("diagnostic_counts"), dict) else {}
-    if any(type(v) is int and v for v in diagnostics.values()):
-        out["diagnostics"] = {k: v for k, v in diagnostics.items() if type(v) is int and v}
+    counts_known = {k: v for k, v in diagnostics.items() if type(v) is int}
+    if counts_known:
+        out["diagnostics"] = {k: v for k, v in counts_known.items() if v} or counts_known
     nodes = data.get("nodes") if isinstance(data.get("nodes"), list) else []
     if nodes:
         out["capture"] = [{"node": _text(n.get("node_name"), 60), "policy": _text(n.get("capture_policy"), 40),
+                           "status": _text(n.get("overall_status"), 30),
                            "kernel": _text(n.get("kernel_release"), 60), "pods": n.get("pod_count"),
                            "processes": n.get("process_count"), "started": _text(n.get("capture_started_at"), 40),
                            "finished": _text(n.get("capture_ended_at"), 40)}

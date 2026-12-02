@@ -198,7 +198,7 @@ def resolve(agent, decision):
             if target.get(kind):
                 _select(agent, kind, check_selection(kind, target[kind]))
         if isinstance(target.get("code_unit"), str):
-            targets["code_unit"] = {"unit": target["code_unit"], "pid": target.get("pid")}
+            targets["code_unit"] = {"unit": target["code_unit"], "pid": target.get("pid"), "node": target.get("node")}
         if target.get("pod_uid") or target.get("pod"):
             uid = target.get("pod_uid")
             label = target.get("pod")
@@ -222,6 +222,10 @@ def resolve(agent, decision):
             hit, found = match(said, known)
         if hit is None and kind == "pod" and not known and _POD.fullmatch(said):
             hit = said  # pod list unavailable: keep the old format-checked behaviour
+        if hit is None and not found and kind == "pod" and not re.search(r"파드|\bpod\b", question, re.I):
+            from .cells.query_fixed import _OWNER
+            if said in _OWNER.findall(question):
+                continue  # the selected view will resolve the process identity
         if hit is None:
             return decision, _ask(kind, said, found, known)
         if hit != said:

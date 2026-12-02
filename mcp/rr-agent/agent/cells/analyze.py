@@ -1,3 +1,6 @@
+import re
+
+
 def _registered_case_names(agent):
     listed = agent.call("list_dumps", {})
     cases = listed.get("cases") if isinstance(listed, dict) else None
@@ -26,7 +29,25 @@ def run(agent, decision):
     if action == "get_status":
         if not agent.state["run_id"]:
             return agent.need_run()
-        return agent.call("get_status", {"run_id": agent.state["run_id"]})
+        run_id = agent.state["run_id"]
+        status = agent.call("get_status", {"run_id": run_id})
+        question = agent.state.get("question", "")
+        if status.get("status") != "complete" or not re.search(r"빠진|누락|수집\s*범위|커버리지|partial", question, re.I):
+            return status
+        from ..screens import render_screens
+        from ..router import safe_text
+
+        results = [agent.call("get_result", {"run_id": run_id, "view": view, "limit": 10, "offset": 0})
+                   for view in ("summary", "coverage")]
+        evidence = [item["evidence"] for item in results if item.get("status") == "ok" and isinstance(item.get("evidence"), dict)]
+        lines = [f"분석 작업 {safe_text(run_id)}: 완료"]
+        if len(evidence) != len(results):
+            lines.append("일부 분석 상태 또는 수집 범위를 조회하지 못했습니다.")
+        if results[-1].get("status") == "ok" and (results[-1].get("evidence") or {}).get("digest", {}).get("total") == 0:
+            lines.append("누락 범위를 특정할 수집 범위 기록이 없습니다.")
+        if evidence:
+            lines.append(render_screens(evidence))
+        return {**status, "message": "\n".join(lines), "evidence": evidence}
     case_id = agent.state["case_id"]
     if not case_id:
         return _which_case(agent, action)

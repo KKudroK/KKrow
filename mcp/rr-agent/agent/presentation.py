@@ -348,13 +348,14 @@ def render_result(result: dict) -> str | None:
     status = result.get("status")
     if status == "error":
         return "요청 처리에 실패했습니다. 조회 실패이므로 결과가 없다고 판단할 수 없습니다."
-    if status == "ok":
+    if status in {"ok", "limited"}:
         envelopes = result.get("evidence")
         envelopes = [envelopes] if isinstance(envelopes, dict) else envelopes
         if isinstance(envelopes, list) and any(isinstance(env, dict) and "digest" in env for env in envelopes):
             # Analyzer command screens: digest and numbered rows (screens.py).
             from .screens import render_screens
-            return render_screens(envelopes, result.get("failed"))
+            notes = [str(note) for note in result.get("notes", []) if isinstance(note, str)]
+            return "\n".join([*notes, render_screens(envelopes, result.get("failed"))])
         if isinstance(result.get("evidence"), dict):
             return render_evidence(result["evidence"])
         if isinstance(result.get("evidence"), list):  # need=show with several screens

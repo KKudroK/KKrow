@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from collections import Counter
 import hashlib
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -12,11 +14,12 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from .audit import AuditStore
 from .config import Config, confined, identifier
 from .digest import ALL_POD_LISTS, POD_LISTS, order, page, pod_label, pod_part, shown_lists, summarize
-from .rrudrok_cli import CLIError, RrudrokCLI, error_text, option_arguments
+from .rrudrok_cli import CLIError, GLOBAL_FILTERS, RrudrokCLI, error_text, option_arguments, selector
 from .shaping import bounded, canonical, digest, redact, shape, view_metadata
 
 
@@ -24,13 +27,68 @@ TOOL_ARGUMENTS = {
     "list_dumps": set(), "list_runs": set(), "server_status": set(),
     "check_case": {"case_id"}, "start_analysis": {"case_id","verify_hashes"},
     "get_status": {"run_id"}, "list_pods": {"run_id"},
-    "get_result": {"run_id","view","pod","kind","query","section","option","limit","offset","pid","node","detail","unit"},
+    "get_result": {"run_id","view","pod","kind","query","section","option","limit","offset","pid","node","detail","unit","process_comm"},
     "find_rows": {"run_id","view","where","fields","limit","pod","kind","query","section","option","pid","node"},
     "get_audit": {"run_id","limit"}, "cleanup": {"target","dry_run"},
     "extract_iocs": {"run_id"}, "lookup_iocs": {"run_id","items"},
     "get_evidence": {"run_id","evidence_id"},
     "build_report": {"run_id","format","summary_text"}, "list_reports": {"run_id"},
 }
+
+PAGE_ROWS = 128
+MAX_SCAN_PAGES = 16
+MAX_SCAN_SECONDS = 4
+
+# Pod lists need rrudrok's enrichment profile, and pod dossiers and function
+# details are item-shaped. Socket-filter rarity also uses the whole list.
+PAGED_VIEWS = frozenset(GLOBAL_FILTERS) - {"summary", "pods", "pod", "flow"}
+
+NODE_FIELDS = frozenset({"node", "node_id", "node_name"})
+POD_FIELDS = frozenset({"pod_uid", "pod_name", "pod_namespace"})
+PROCESS_FIELDS = frozenset({"process_key", "host_pid", "comm"})
+PROCESS_VIEWS = frozenset({"processes", "threads", "anomalies", "vmas", "open-files", "sockets", "buffers",
+                           "host-accesses", "carved", "code", "goroutines", "objects", "bindings", "sessions", "drift", "indicators"})
+POD_IDENTITY_VIEWS = PROCESS_VIEWS | {"pods", "secrets"}
+ROW_FIELDS = {view: frozenset(names.split()) for view, names in {
+    "nodes": "node_id node_name kernel_release capture_policy kernel_status runtime_status overall_status pod_count process_count capture_started_at capture_ended_at",
+    "inputs": "input_id input_kind path sha256 byte_size size_bytes status source_kind",
+    "coverage": "subsystem state status coverage_state detail reason source_kind input_id",
+    "diagnostics": "severity code phase subsystem source_kind input_id",
+    "pods": "namespace name state lifecycle pod_ip node_id target_dump_count live_proc_count workload_stem",
+    "processes": "process.host_pid process.comm process.exe_path process_key pid host_ppid ppid exe_path spoofed_comm lifecycle parent_process_key parent_comm start_time_ns end_time_ns uid gid euid cap_effective",
+    "threads": "thread_key tid tgid syscall_name syscall_number thread_state exe_path",
+    "anomalies": "anomaly_kind kind severity address path",
+    "vmas": "vma_id start_va end_va start_addr end_addr path perms flags file_offset inode_addr inode_number unlinked is_anonymous is_exec is_executable is_writable inode",
+    "namespaces": "ns_kind ns_inum ns_addr ns_type kind is_host is_host_init host process_count owner_userns_inum affected_pod_uids",
+    "open-files": "file_id fd file_kind kind path unlinked sock_addr inode inode_number mode flags",
+    "files": "file_id path fs_type inode inode_number size_bytes cached_pages cached_page_count unlinked status",
+    "pipes": "pipe_id pipe_addr inode inode_number fd size_bytes kind",
+    "sockets": "sock_addr src_ip dst_ip src_port dst_port protocol family state fd file_addr inode_number netns_inum unix_path peer_sk_addr is_timewait bytes_sent bytes_received has_ktls owners owners.host_pid owners.comm owners.pod_uid owners.pod_name owners.process_key owners.fd filter_index filter_kind insn_count content_sha256",
+    "conntrack": "ct_addr netns_inum zone_id protocol orig_src_ip orig_src_port orig_dst_ip orig_dst_port reply_src_ip reply_src_port reply_dst_ip reply_dst_port status_bits translated",
+    "neighbors": "neigh_addr netns_inum family ip ip_addr lladdr mac mac_addr state device dev_name iface interface",
+    "buffers": "buffer_id buffer_kind direction temporal_state byte_length content_preview",
+    "host-accesses": "access_id access_kind severity path target_path source_path fd",
+    "log": "seq level facility timestamp timestamp_utc order_ns",
+    "carved": "carve_id artifact_kind byte_length content_preview",
+    "code": "unit_id target_id input_id name kind dialect module_path start_addr end_addr source_file source_line status detail_sha256 outgoing_edge_count incoming_edge_count",
+    "goroutines": "goid state status status_label waitreason function top_function stack_top target_id",
+    "objects": "object_id type_name object_kind category content_preview target_id",
+    "bindings": "binding_id target_id runtime_family object_id object_key object_type handle_type binding_kind resource_kind resource_id resource_key relation_kind relation socket_addr sock_addr file_id file_path path fd match_basis confidence local_endpoint remote_endpoint",
+    "secrets": "secret_id secret_kind origin_source key_sha256 key_label token_id jwt_service_account sighting_count cross_pod cross_node",
+    "sessions": "session_id target_id source_kind protocol direction temporal_state fd sock_addr local_endpoint remote_endpoint remote_ip method host_header path_or_uri status_code tls_sni tls_cipher decrypted byte_length content_sha256",
+    "between": "relation_id relation_kind tier flow_category src_node_id dst_node_id src_pod_uid dst_pod_uid src_pod_name dst_pod_name src_process_key dst_process_key src_pid dst_pid src_endpoint dst_endpoint service_vip protocol state confidence",
+    "drift": "drift_id drift_kind backing_source file_id path fs_type size_bytes recovered_bytes unlinked sha256 content_sha256 decrypted_sha256 decrypted_status lifecycle",
+    "diff": "diff_id diff_category category severity workload_stem baseline_pod_uid candidate_pod_uid",
+    "indicators": "indicator_id indicator_kind indicator_value kind value source_kind source_view source_id session_id content_sha256",
+    "activities": "activity_id subject_kind subject_id subject_label subject_pod_uid verb object_kind object_id object_label object_pod_uid dst_node_id temporal_state certainty order_ns time_basis session_id content_sha256 data_bytes data_buffer_id",
+    "timeline": "entry_kind temporal_state order_ns time_basis timestamp_utc entity_kind entity_id verb subject_label object_label content_sha256",
+    "find": "entity_kind entity_id rank source_kind",
+}.items()}
+POD_VIEW_ALIASES = {"peer_relations": "between", "drift_files": "drift", "host_accesses": "host-accesses",
+                    "replica_differences": "diff", "tty_buffers": "buffers"}
+IP_FIELDS = frozenset({"src_ip", "dst_ip", "orig_src_ip", "orig_dst_ip", "reply_src_ip", "reply_dst_ip", "remote_ip", "ip", "ip_addr"})
+ADDRESS_FIELDS = frozenset({"sock_addr", "socket_addr", "peer_sk_addr", "ct_addr", "neigh_addr", "file_addr", "vma_addr", "pipe_addr", "ns_addr", "start_addr", "end_addr", "start_va", "end_va", "inode_addr"})
+HIDDEN_SEARCH_FIELDS = frozenset({"content_preview"})
 
 
 def atomic_json(path: Path, value):
@@ -339,7 +397,52 @@ class Service:
         if commands and view not in commands:
             raise CLIError(f"rrudrok has no `show {view}`: unrecognized subcommand '{view}'")
 
-    def get_result(self,run_id,view="summary",limit=50,offset=0,**kwargs):
+    def _native_page(self, path, view, offset, count, **selectors):
+        # An injected/legacy CLI without this method retains its existing data contract.
+        if view not in PAGED_VIEWS or not callable(getattr(type(self.cli), "show_page", None)):
+            return None
+        if view == "sockets" and "filters" in (selectors.get("option") or ()):
+            return None
+        while True:
+            try:
+                response = self.cli.show_page(path, view, offset=offset, limit=count, **selectors)
+            except CLIError as exc:
+                if count == 1 or "raw result limit" not in str(exc):
+                    raise
+                count = max(1, count // 2)
+            else:
+                break
+        if not isinstance(response, dict) or "items" not in response:
+            return None
+        items, total = response.get("items"), response.get("total")
+        if (not isinstance(items, list) or type(total) is not int or total < 0
+                or response.get("offset") != offset or type(response.get("has_more")) is not bool
+                or len(items) > count or offset + len(items) > max(total, offset)
+                or response["has_more"] != (offset + len(items) < total)
+                or (response["has_more"] and not items)):
+            raise CLIError("rrudrok returned inconsistent pagination metadata")
+        return response
+
+    def _scan_list(self, path, view, **selectors):
+        """Bound native scans by page count and elapsed time; keep completeness explicit."""
+        first = self._native_page(path, view, 0, PAGE_ROWS, **selectors)
+        if first is None:
+            # Older wrappers carry no paging metadata. A failed legacy all-row
+            # read is an error, never an empty result.
+            return self.cli.show(path, view, limit=1, offset=0, all=True, **selectors), True
+        rows = list(first["items"])
+        response = first
+        deadline = time.monotonic() + MAX_SCAN_SECONDS
+        for _ in range(MAX_SCAN_PAGES - 1):
+            if not response["has_more"] or time.monotonic() >= deadline:
+                break
+            response = self._native_page(path, view, len(rows), PAGE_ROWS, **selectors)
+            if response is None or response["total"] != first["total"]:
+                raise CLIError("rrudrok list changed while querying")
+            rows.extend(response["items"])
+        return rows, not response["has_more"]
+
+    def get_result(self,run_id,view="summary",limit=50,offset=0,process_comm=None,**kwargs):
         if type(limit) is not int or not 1<=limit<=self.config.limits.max_rows:raise ValueError("Invalid row limit")
         if type(offset) is not int or not 0<=offset<=1000000:raise ValueError("Invalid offset")
         options = kwargs.get("option")
@@ -348,24 +451,42 @@ class Service:
         status=self.get_status(run_id)
         if status["status"]!="complete":return {"status":"not_ready","run_id":run_id,"job_status":status["status"]}
         self._check_view(view)
-        selector={**kwargs,"limit":limit,"offset":offset}
+        requested={**kwargs,"limit":limit,"offset":offset}
         path=self._run(run_id)
         unit=kwargs.pop("unit",None)
         if unit is not None and view!="code":raise ValueError("unit is only for the code view")
-        if view=="code" and (kwargs.get("query") or unit):
-            return self._code(run_id,path,kwargs,limit,offset,unit=unit)
-        try:
-            # Every row, so the digest counts the whole result (rrudrok JSON has
-            # no totals); the shown page is cut from it afterwards.
-            full=self.cli.show(path,view,limit=limit,offset=0,all=True,**kwargs)
-            table=summarize(view,full,selector)
-            shown=page(view,pod_part(full,kwargs.get("section")) if view=="pod" else full,offset,limit)
-        except CLIError as exc:
-            if "raw result limit" not in str(exc):raise
-            # Too large to read whole: one page, and the digest says so.
-            full=self.cli.show(path,view,limit=limit,offset=offset,**kwargs)
-            shown=page(view,pod_part(full,kwargs.get("section")) if view=="pod" else full,0,limit)
-            table={**summarize(view,full,selector),"partial":True}
+        if process_comm is not None:
+            if view != "code":
+                raise ValueError("process_comm is only for the code view")
+            selector(process_comm, "process_comm")
+        if view=="code" and (kwargs.get("query") or unit or process_comm):
+            return self._code(run_id,path,kwargs,limit,offset,unit=unit,process_comm=process_comm)
+        native = self._native_page(path, view, 0, max(limit, PAGE_ROWS), **kwargs)
+        if native is not None:
+            full = native["items"]
+            table = {**summarize(view, full, requested), "total": native["total"]}
+            if native["has_more"]:
+                table.update(partial=True, known_total=True, digest_rows=len(full))
+                if offset + limit > len(full):
+                    current = self._native_page(path, view, offset, limit, **kwargs)
+                    if current is None or current["total"] != native["total"]:
+                        raise CLIError("rrudrok list changed while querying")
+                    full = current["items"]
+                    shown = page(view, full, 0, limit)
+                else:
+                    shown = page(view, full[offset:offset + limit], 0, limit)
+            else:
+                shown = page(view, full, offset, limit)
+        else:
+            try:
+                full=self.cli.show(path,view,limit=limit,offset=0,all=True,**kwargs)
+                table=summarize(view,full,requested)
+                shown=page(view,pod_part(full,kwargs.get("section")) if view=="pod" else full,offset,limit)
+            except CLIError as exc:
+                if "raw result limit" not in str(exc):raise
+                full=self.cli.show(path,view,limit=limit,offset=offset,**kwargs)
+                shown=page(view,pod_part(full,kwargs.get("section")) if view=="pod" else full,0,limit)
+                table={**summarize(view,full,requested),"partial":True}
         if view=="find":
             shown=self._find_values(shown)
         raw = full
@@ -377,17 +498,23 @@ class Service:
             shown, pod_rows = self._host_network_pods(path, shown, kwargs.get("node"))
             if pod_rows is not None:
                 raw = {"rows": full, "pod_netns_observations": pod_rows}
-        if (kwargs.get("kind") or kwargs.get("query")) and isinstance(full,list) and view!="find" and not socket_filters:
-            # How many without the condition: "memfd 있어?" → 0 of 16, and a
-            # kind the question did not ask for (11-30 EC2: "타임라인 보여 줘"
-            # got kind=sandbox, 2 of 76) shows its whole count beside it.
+        filtered = kwargs.get("kind") or kwargs.get("query")
+        legacy_list = native is None and isinstance(full,list) and not table.get("partial")
+        if filtered and view != "find" and not socket_filters and (legacy_list or table.get("total") == 0):
+            # Native pages already have an exact total; probe only a definitive zero.
+            # Legacy views retain the comparison when the bounded probe fits.
+            base_selectors = {k:v for k,v in kwargs.items() if k not in ("kind", "query")}
             try:
-                base=self.cli.show(path,view,limit=1,offset=0,all=True,**{k:v for k,v in kwargs.items() if k not in ("kind","query")})
-                if isinstance(base,list):table["unfiltered_total"]=len(base)
+                if legacy_list:
+                    base = self.cli.show(path,view,limit=PAGE_ROWS,offset=0,**base_selectors)
+                    if isinstance(base,list) and len(base)<PAGE_ROWS:
+                        table["unfiltered_total"] = len(base)
+                elif native is not None and (base := self._native_page(path,view,0,1,**base_selectors)) is not None:
+                    table["unfiltered_total"] = base["total"]
             except (CLIError,ValueError):
                 pass
-        evidence=shape(run_id,view,shown,self.config.limits.result_bytes,self.roots,selector=selector,summary=table,raw=raw,
-                       protect=shown_lists(view,selector))
+        evidence=shape(run_id,view,shown,self.config.limits.result_bytes,self.roots,selector=requested,summary=table,raw=raw,
+                       protect=shown_lists(view,requested))
         self.audit.save_evidence(evidence)
         return {"status":"ok","evidence":evidence}
 
@@ -495,7 +622,7 @@ class Service:
     # Pseudocode kept for one function: lines and bytes (the envelope is 12 KB).
     CODE_LINES,CODE_BYTES,CODE_LINE_CHARS=120,6500,160
 
-    def _code(self,run_id,path,kwargs,limit,offset,unit=None):
+    def _code(self,run_id,path,kwargs,limit,offset,unit=None,process_comm=None):
         """`code` with a function name (or address): that function's code when
         it is one function, else the matching functions as rows.
 
@@ -507,24 +634,35 @@ class Service:
         query=kwargs.get("query") or ""
         scope={k:kwargs[k] for k in ("pod","pid","node") if kwargs.get(k) is not None}
         selector={**kwargs,"limit":limit,"offset":offset,**({"unit":unit} if unit else {})}
+        if process_comm is not None:
+            selector["process_comm"] = process_comm
         exact,note,rows=[],None,[]
+        complete = True
         if unit:
             unit={"unit_id":unit,"host_pid":kwargs.get("pid")}
-        elif query.lower().startswith("0x"):
+        elif query.lower().startswith("0x") and process_comm is None:
             unit={"unit_id":query,"host_pid":kwargs.get("pid")}
         else:
-            listed=self.cli.show(path,"code",limit=1,offset=0,all=True,query=query,kind=kwargs.get("kind"),**scope)
+            by_address = query.lower().startswith("0x")
+            listed, complete = self._scan_list(path, "code", query=None if by_address else query or None,
+                                               kind=kwargs.get("kind"), **scope)
             rows=[r for r in listed if isinstance(r,dict)] if isinstance(listed,list) else []
+            if process_comm is not None:
+                rows = [r for r in rows if r.get("comm") == process_comm]
+            if by_address:
+                rows = [r for r in rows if self._matches_field("start_addr", r.get("start_addr"), query)]
+            if not query:
+                note = "process"
             low=query.lower()
-            exact=[r for r in rows if str(r.get("name") or "").lower()==low or r.get("unit_id")==query]
-            if not rows:
-                every=self.cli.show(path,"code",limit=1,offset=0,all=True,kind=kwargs.get("kind"),**scope)
+            exact=rows if by_address else [r for r in rows if str(r.get("name") or "").lower()==low or r.get("unit_id")==query]
+            if not rows and complete and query and process_comm is None:
+                every, complete = self._scan_list(path, "code", kind=kwargs.get("kind"), **scope)
                 rows=[r for r in every if isinstance(r,dict) and low in
                       (str(r.get("comm") or "").lower(),Path(str(r.get("module_path") or "")).name.lower())] \
                      if isinstance(every,list) else []
                 note="process" if rows else None
             chosen=exact or rows
-            if len(chosen)==1 and note is None:
+            if complete and len(chosen)==1 and note is None:
                 unit=chosen[0]
         if unit is None:
             if note!="process" and len(exact)>1:
@@ -534,13 +672,18 @@ class Service:
                 table["process_functions"]=True
             elif len(exact)>1:
                 table["same_name"]=len(exact)
+            if not complete:
+                table["partial"] = True
             evidence=shape(run_id,"code",page("code",rows,offset,limit),self.config.limits.result_bytes,self.roots,
                            selector=selector,summary=table,raw=rows)
             self.audit.save_evidence(evidence)
             return {"status":"ok","evidence":evidence}
         pid=unit.get("host_pid") if type(unit.get("host_pid")) is int else None
         detail=self.cli.code_unit(path,str(unit["unit_id"]),view="pseudocode",
-                                  pid=pid,pod=None if pid else scope.get("pod"),node=scope.get("node"))
+                                  pid=pid,pod=None if pid else scope.get("pod"),node=scope.get("node") or unit.get("node_id"))
+        if process_comm is not None and (not isinstance(detail, dict) or not isinstance(detail.get("unit"), dict)
+                                         or detail["unit"].get("comm") != process_comm):
+            raise CLIError("Selected code unit does not match the requested process")
         compact=self.code_detail(detail)
         evidence=shape(run_id,"code",compact,self.config.limits.result_bytes,self.roots,selector=selector,
                        summary=summarize("code",compact,selector),raw=detail)
@@ -569,7 +712,7 @@ class Service:
                 if isinstance(name,str) and name:calls[name]=calls.get(name,0)+1
         literals=[l.get("text") for l in flow.get("literals") or [] if isinstance(l,dict) and isinstance(l.get("text"),str) and l["text"].strip()]
         callers=[e.get("caller_name") for e in detail.get("incoming_edges") or [] if isinstance(e,dict) and isinstance(e.get("caller_name"),str)]
-        keep=("unit_id","name","comm","host_pid","pod_name","pod_namespace","pod_uid","module_path","kind","dialect","start_addr","end_addr",
+        keep=("unit_id","name","comm","node_id","host_pid","pod_name","pod_namespace","pod_uid","module_path","kind","dialect","start_addr","end_addr",
               "source_file","source_line","status")
         return {"unit":{k:unit.get(k) for k in keep if unit.get(k) is not None},
                 "status":flow.get("status"),"mode":flow.get("pseudocode_mode"),"instruction_count":flow.get("instruction_count"),
@@ -584,9 +727,13 @@ class Service:
 
     @staticmethod
     def _field(row,dotted):
-        for part in str(dotted).split("."):
-            row=row.get(part) if isinstance(row,dict) else None
-        return row
+        if isinstance(row,list):
+            return [Service._field(item,dotted) for item in row]
+        if not isinstance(row,dict):
+            return None
+        key, separator, rest = dotted.partition(".")
+        value = row.get(key)
+        return Service._field(value,rest) if separator else value
 
     @staticmethod
     def _matches(value,wanted):
@@ -602,31 +749,132 @@ class Service:
             return False
         return str(wanted).lower() in str(value).lower()
 
-    def find_rows(self,run_id,view,where=None,fields=None,limit=20,**selectors):
-        """Search EVERY row of one view on the server; return only the matches.
+    @staticmethod
+    def _row_fields(view):
+        fields = NODE_FIELDS | ROW_FIELDS.get(view,frozenset())
+        if view in POD_IDENTITY_VIEWS:
+            fields |= POD_FIELDS
+        if view in PROCESS_VIEWS:
+            fields |= PROCESS_FIELDS
+        return fields
 
-        get_result shows the first page of a view (10-30 rows inside 12 KB).
-        CodeAct used to judge from that page ("수상한 프로세스와 이어지는
-        변조 흔적" looked only at the first rows). Here code reads the whole
-        rrudrok result, filters it by exact fields, and the model sees the
-        matches and the counts, never the unread rest (12-01)."""
+    @staticmethod
+    def _endpoint_ip(value):
+        if not isinstance(value, str):
+            return None
+        try:
+            return ip_address(value)
+        except ValueError:
+            host, _, port = value.rpartition(":")
+            if not port.isascii() or not port.isdigit() or len(port)>5 or int(port)>65535 or not host:
+                return None
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            elif ":" in host:
+                return None  # ambiguous unbracketed IPv6 with port
+            try:
+                return ip_address(host)
+            except ValueError:
+                return None
+
+    @staticmethod
+    def _search_value(key, value):
+        vals = value if isinstance(value,list) else [value]
+        if not 1 <= len(vals) <= 10:
+            raise ValueError(f"Invalid search values for {key}")
+        for item in vals:
+            if type(item) not in (str, int, bool, float) or (isinstance(item,str) and
+                    (not item or len(item)>512 or any(ord(c)<32 for c in item))):
+                raise ValueError(f"Invalid search value for {key}")
+            if key in IP_FIELDS:
+                try:
+                    if not isinstance(item,str) or "%" in item:
+                        raise ValueError
+                    ip_address(item)
+                except ValueError:
+                    raise ValueError(f"Expected an IP address for {key}") from None
+            if key in ADDRESS_FIELDS and (not isinstance(item, str) or not re.fullmatch(r"0[xX][0-9a-fA-F]{1,16}", item)):
+                raise ValueError(f"Expected a hexadecimal address for {key}")
+            if key.endswith("_port") and (type(item) is not int or not 0<=item<=65535):
+                raise ValueError(f"Expected a port number for {key}")
+
+    @classmethod
+    def _matches_field(cls, key, value, wanted):
+        if isinstance(wanted,list):
+            return any(cls._matches_field(key,value,item) for item in wanted)
+        if isinstance(value,list):
+            return any(cls._matches_field(key,item,wanted) for item in value)
+        if key in IP_FIELDS:
+            return cls._endpoint_ip(value) == ip_address(wanted)
+        if key in ADDRESS_FIELDS:
+            return (isinstance(value,str) and re.fullmatch(r"0[xX][0-9a-fA-F]{1,16}", value) is not None
+                    and int(value,16) == int(wanted,16))
+        if key == "path_or_uri" and isinstance(wanted,str) and wanted.startswith("/") and "?" not in wanted:
+            if not isinstance(value,str):
+                return False
+            try:
+                return urlsplit(value).path == wanted
+            except ValueError:
+                return False
+        if key == "path_or_uri":
+            return value == wanted
+        if key == "direction":
+            return isinstance(value,str) and isinstance(wanted,str) and value.casefold() == wanted.casefold()
+        return cls._matches(value,wanted)
+
+    @classmethod
+    def _push_search(cls,view,where,selectors):
+        """Narrow native queries only when the CLI predicate covers every local match."""
+        selectors = dict(selectors)
+        pid = where.get("host_pid")
+        if type(pid) is int and pid > 0 and view in {"processes", "drift", "code", "sessions", "vmas", "open-files"}:
+            selectors.setdefault("pid",pid)
+        if selectors.get("query") or (view == "sockets" and "filters" in (selectors.get("option") or ())):
+            return selectors
+        search_keys = {
+            "sockets": ("dst_ip","src_ip"), "conntrack": ("orig_dst_ip","orig_src_ip","reply_dst_ip","reply_src_ip"),
+            "sessions": ("path_or_uri","remote_ip"), "processes": ("comm",),
+            "activities": ("object_label","object_id"), "drift": ("path",), "files": ("path",),
+        }
+        for key in search_keys.get(view,()):
+            value = where.get(key)
+            # rrudrok's text predicates do not normalize IPv6 spellings.
+            if isinstance(value,str) and value.isascii() and not value.startswith("-") and (key not in IP_FIELDS or ":" not in value):
+                selectors["query"] = value
+                break
+        return selectors
+
+    def find_rows(self,run_id,view,where=None,fields=None,limit=20,**selectors):
+        """Search bounded pages using validated fields and expose incomplete scans."""
         if where is not None and (not isinstance(where,dict) or len(where)>6 or not all(isinstance(k,str) and 0<len(k)<=64 for k in where)):
             raise ValueError("where must map up to 6 field names to values")
         if fields is not None and (not isinstance(fields,list) or len(fields)>12 or not all(isinstance(f,str) and 0<len(f)<=64 for f in fields)):
             raise ValueError("fields must list up to 12 field names")
         if type(limit) is not int or not 1<=limit<=50:raise ValueError("Invalid row limit")
+        if view != "pod" and view not in ROW_FIELDS:
+            raise ValueError("Search requires a row view")
         option_arguments(view, selectors.get("option"))
+        section=selectors.get("section")
+        keys = ([k for s in str(section).split(",") for k in POD_LISTS.get(s,())]
+                if view=="pod" and section else list(ALL_POD_LISTS) if view=="pod" else list(self._DICT_LISTS.get(view,())))
+        allowed = self._row_fields(view)
+        if view == "pod":
+            allowed = allowed.union(*(self._row_fields(POD_VIEW_ALIASES.get(key,key)) for key in keys))
+        where=where or {}
+        unknown = (set(where) | set(fields or ())) - allowed
+        if unknown:
+            raise ValueError(f"Unsupported search field for show {view}: {sorted(unknown)[0]}")
+        for key,value in where.items():
+            self._search_value(key,value)
         status=self.get_status(run_id)
         if status["status"]!="complete":return {"status":"not_ready","run_id":run_id,"job_status":status["status"]}
         self._check_view(view)
         path=self._run(run_id)
-        full=self.cli.show(path,view,limit=1,offset=0,all=True,**selectors)
+        native_selectors = self._push_search(view,where,selectors)
+        full, complete = self._scan_list(path,view,**native_selectors)
         if isinstance(full,list):
             rows=[(view,r) for r in order(view,full) if isinstance(r,dict)]
         elif isinstance(full,dict):
-            section=selectors.get("section")
-            keys=[k for s in str(section).split(",") for k in POD_LISTS.get(s,())] if view=="pod" and section else \
-                 list(ALL_POD_LISTS) if view=="pod" else list(self._DICT_LISTS.get(view,()))
             rows=[]
             for key in keys:
                 value=self._field(full,key)
@@ -638,18 +886,33 @@ class Service:
             # Apply the same metadata projection before search, so a where
             # predicate or selected field cannot disclose raw payload contents.
             rows = [(name, view_metadata(view, row, selectors)) for name, row in rows]
-        where=where or {}
-        matched=[(name,r) for name,r in rows if all(self._matches(self._field(r,k),v) for k,v in where.items())]
+        def value(name,row,key):
+            if key == "remote_ip" and name == "sessions":
+                address = self._endpoint_ip(row.get("remote_endpoint"))
+                return str(address) if address is not None else None
+            if name == "sockets" and key in {"comm", "host_pid", "fd"} and key not in row:
+                return self._field(row,"owners."+key)
+            return self._field(row,key)
+
+        matched=[(name,r) for name,r in rows if all(self._matches_field(k,value(name,r,k),v) for k,v in where.items())]
         def project(name,row):
-            out={k:self._field(row,k) for k in fields} if fields else dict(row)
+            visible = self._row_fields(POD_VIEW_ALIASES.get(name,name)) - HIDDEN_SEARCH_FIELDS
+            out=({k:value(name,row,k) for k in fields if k in visible}
+                 if fields else {k:v for k,v in row.items() if k in visible})
             if name!=view:out["_list"]=name
             return out
         shown=[project(n,r) for n,r in matched[:limit]]
         selector={**selectors,"where":where,"fields":fields or [],"limit":limit}
-        table={"total":len(matched),"scanned":len(rows)}
+        table={**summarize(view,[r for _,r in matched],selector), "total":len(matched),"scanned":len(rows)}
+        if not complete:
+            table["partial"] = True
         evidence=shape(run_id,view,shown,self.config.limits.result_bytes,self.roots,selector=selector,summary=table,raw=full)
         self.audit.save_evidence(evidence)
-        return {"status":"ok","evidence":evidence,"matched":len(matched),"scanned":len(rows)}
+        result = {"status":"ok" if complete else "limited", "complete":complete, "evidence":evidence,
+                  "matched":len(matched), "scanned":len(rows)}
+        if not complete:
+            result["message"] = "조회 한도에 도달했습니다. 표시된 건수는 읽은 범위에 한하며 전체 건수는 확인하지 못했습니다."
+        return result
 
     def list_pods(self,run_id):
         """Every pod of a run with its UID: names repeat (a dead pod and its
