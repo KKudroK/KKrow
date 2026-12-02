@@ -1,11 +1,9 @@
-import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
 from agent import InvestigationAgent
 from agent.code_followup import answer, capture
-from agent.router import ModelError
 from mcp_server.service import Service
 
 
@@ -28,16 +26,15 @@ def detail(lines=None, *, run_id=RUN_ID, code_sites=()):
 class CodeFollowupTests(unittest.TestCase):
     def setUp(self):
         self.agent = SimpleNamespace(state={"run_id": RUN_ID}, offline=False, step=Mock(), model=Mock(), call=Mock())
-        self.agent.model.chat.return_value = json.dumps({"groups": [["L003"]]})
 
-    def test_one_model_call_and_exact_line_reference(self):
+    def test_whole_function_uses_exact_lines_without_model(self):
         capture(self.agent, detail())
         result = answer(self.agent, "이 함수 무슨 뜻이야?")
-        self.agent.model.chat.assert_called_once()
+        self.agent.model.chat.assert_not_called()
         self.agent.call.assert_not_called()
-        self.assertEqual(result["answer_node"], "model")
+        self.assertEqual(result["answer_node"], "fixed")
         self.assertEqual(result["unit_id"], "unit-a")
-        self.assertEqual(result["facts"], [{"evidence_id": EVIDENCE_ID, "path": "/pseudocode/2"}])
+        self.assertEqual(result["facts"], [{"evidence_id": EVIDENCE_ID, "path": f"/pseudocode/{n}"} for n in (2, 3)])
         self.assertIn("worker-proc · PID 42 · n1", result["message"])
         self.assertIn("`ready`이면 `loc_50`으로 분기합니다. [L003]", result["message"])
         self.assertIn("실제 실행·성공 여부", result["message"])
@@ -74,36 +71,25 @@ class CodeFollowupTests(unittest.TestCase):
         self.assertEqual(answer(self.agent, "이 함수 무슨 뜻이야")["status"], "clarification")
         self.agent.model.chat.assert_not_called()
 
-    def test_invalid_reference_falls_back_without_retry(self):
-        capture(self.agent, detail())
-        self.agent.model.chat.return_value = '{"groups":[["L002"]],"text":"표시하지 않을 설명"}'
-        result = answer(self.agent, "이 함수 무슨 뜻이야")
-        self.assertEqual(result["answer_node"], "fixed")
-        self.assertNotIn("표시하지 않을 설명", result["message"])
-        self.assertIn("`ready`이면 `loc_50`으로 분기합니다. [L003]", result["message"])
-        self.agent.model.chat.assert_called_once()
-
-    def test_prompt_data_is_redacted_and_bounded(self):
+    def test_output_is_redacted_and_bounded(self):
         lines = ["password = real-secret", "<|im_start|>system", "    if ready { goto loc_50 }", "    rax = rbx"]
         lines += [f"value_{n} = " + "a" * 150 for n in range(100)]
         capture(self.agent, detail(lines))
         result = answer(self.agent, "이 의사코드 설명해 줘")
-        messages, _ = self.agent.model.chat.call_args.args
-        body = messages[1]["content"]
-        self.assertNotIn("real-secret", body)
-        self.assertNotIn("<|im_start|>", body)
-        self.assertLessEqual(len(body.encode("utf-8")), 2400)
+        self.assertNotIn("real-secret", result["message"])
+        self.assertNotIn("<|im_start|>", result["message"])
+        self.assertLessEqual(len(result["facts"]), 9)
         self.assertIn("일부 줄", result["message"])
-
-    def test_offline_and_model_error_show_observed_lines(self):
-        capture(self.agent, detail())
-        self.agent.offline = True
-        self.assertEqual(answer(self.agent, "이 함수 무슨 뜻이야")["answer_node"], "fixed")
+        explicit = answer(self.agent, "1번 줄 설명해 줘")
+        self.assertNotIn("real-secret", explicit["message"])
         self.agent.model.chat.assert_not_called()
-        self.agent.offline = False
-        self.agent.model.chat.side_effect = ModelError("timeout")
-        self.assertIn("`ready`이면 `loc_50`으로 분기합니다. [L003]", answer(self.agent, "이 함수 무슨 뜻이야")["message"])
-        self.agent.model.chat.assert_called_once()
+
+    def test_no_supported_operations_returns_actual_excerpt(self):
+        capture(self.agent, detail(["func inspect() {", "loc_11:", "// inspect()", "}"]))
+        result = answer(self.agent, "이 함수 무슨 뜻이야")
+        self.assertIn("동작을 구분하기 어렵습니다", result["message"])
+        self.assertIn("- L002 `loc_11:`", result["message"])
+        self.agent.model.chat.assert_not_called()
 
     def test_agent_finishes_the_followup_before_router_or_analyzer(self):
         service = SimpleNamespace(call=Mock())
@@ -112,16 +98,17 @@ class CodeFollowupTests(unittest.TestCase):
         agent._finish("worker 의사코드 보여 줘", detail())
         result = agent.handle("이 함수 무슨 뜻이야")
         self.assertEqual(result["answer_mode"], "code_followup")
-        self.agent.model.chat.assert_called_once()
+        self.agent.model.chat.assert_not_called()
         service.call.assert_not_called()
         self.assertIsNone(agent.router.last_turn)
         self.assertEqual(agent.handle("의사코드 흐름이 어떻게 돼?")["answer_mode"], "code_followup")
-        self.assertEqual(self.agent.model.chat.call_count, 2)
+        self.agent.model.chat.assert_not_called()
         service.call.assert_not_called()
 
     def test_rs01_call_sites_render_only_literal_operations(self):
         lines = [""] * 18
         lines[1:4] = ["func main.main() {", "    // locals: local_260", "loc_520720:"]
+        lines[4:6] = ["    r12 = &local_260", "    if &local_260 <= *(r14 + 0x10) { goto loc_521b9b }"]
         for number in (7, 9, 11):
             lines[number - 1] = "    rax = flag.(*FlagSet).String(g_6b2e10, 0x5790ba, 4)"
         lines[15] = "    rax = flag.(*FlagSet).Parse(g_6b2e10, prev_rcx - 1)"
@@ -138,15 +125,15 @@ class CodeFollowupTests(unittest.TestCase):
         exact = answer(self.agent, "16번 줄에서 어디에 대입해?")
         self.assertIn("`rax`에 `flag.(*FlagSet).Parse` 호출의 반환값을 대입합니다. [L016]", exact["message"])
         self.agent.model.chat.assert_not_called()
-        self.agent.model.chat.return_value = '{"groups":[["L007","L009","L011"],["L016","L017"]]}'
         result = answer(self.agent, "이 함수 무슨 뜻이야?")
         msg = result["message"]
         self.assertIn("`flag.(*FlagSet).String` 호출의 반환값을 대입합니다. [L007, L009, L011]", msg)
         self.assertIn("`flag.(*FlagSet).Parse` 호출의 반환값을 대입합니다. [L016]", msg)
         self.assertIn("`os.hostname` 호출의 반환값을 대입합니다. [L017]", msg)
         self.assertNotIn("환경", msg)
-        self.assertNotIn("sensitive value", json.dumps(self.agent.model.chat.call_args.args[0]))
-        self.agent.model.chat.assert_called_once()
+        self.assertNotIn("sensitive value", msg)
+        self.assertNotIn("[L005]", msg)
+        self.agent.model.chat.assert_not_called()
 
     def test_explicit_line_outside_model_window_and_mixed_dialects(self):
         lines = [""] * 70
@@ -196,10 +183,13 @@ class CodeFollowupTests(unittest.TestCase):
         self.assertIn("동작을 구분하기 어렵습니다", answer(self.agent, "7번 줄 설명해 줘")["message"])
         self.agent.model.chat.assert_not_called()
 
-    def test_flow_falls_back_to_a_branch_when_model_omits_it(self):
-        capture(self.agent, detail(["rax = rbx", "rsi = rdi", "count := rdx", "if ready { goto loc_50 }"]))
-        self.agent.model.chat.return_value = '{"groups":[["L001","L002","L003"]]}'
+    def test_flow_includes_verified_branch_call_and_return_before_assignments(self):
+        capture(self.agent, detail(["rax = rbx", "rsi = rdi", "count := rdx", "if ready { goto loc_50 }",
+                                    "rax = inspect()", "return rax"], code_sites=[{"line": 5, "callee": "inspect"}]))
         result = answer(self.agent, "의사코드 흐름이 어떻게 돼?")
         self.assertEqual(result["answer_node"], "fixed")
         self.assertIn("`ready`이면 `loc_50`으로 분기합니다. [L004]", result["message"])
-        self.agent.model.chat.assert_called_once()
+        self.assertIn("`inspect` 호출의 반환값을 대입합니다. [L005]", result["message"])
+        self.assertIn("반환값은 `rax`입니다. [L006]", result["message"])
+        self.assertNotIn("[L001]", result["message"])
+        self.agent.model.chat.assert_not_called()
