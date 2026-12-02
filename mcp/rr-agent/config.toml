@@ -1,5 +1,7 @@
 # Run on the analysis server. Paths are resolved relative to THIS file.
 [paths]
+# Optional: path to the rr-agent executable, relative to this file or absolute.
+# agent = "./venv/Scripts/rr-agent.exe"
 rrudrok = "rrudrok"
 dumps = "./data/dumps"
 runs = "./data/runs"

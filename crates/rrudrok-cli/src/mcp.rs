@@ -107,6 +107,34 @@ fn banner(mode: &str, size: MascotSize) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default, Deserialize)]
+struct AgentPaths {
+    agent: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct LauncherConfig {
+    #[serde(default)]
+    paths: AgentPaths,
+}
+
+fn agent_executable(config: &Path, override_path: Option<OsString>) -> Result<OsString> {
+    if let Some(agent) = override_path {
+        return Ok(agent);
+    }
+    let text = std::fs::read_to_string(config).context("Cannot read MCP configuration")?;
+    let settings: LauncherConfig = toml::from_str(text.trim_start_matches('\u{feff}'))
+        .context("Cannot parse MCP configuration")?;
+    if let Some(path) = settings.paths.agent {
+        let config = std::path::absolute(config)?;
+        let directory = config
+            .parent()
+            .context("Cannot locate MCP configuration directory")?;
+        return Ok(directory.join(path).into_os_string());
+    }
+    Ok(OsString::from("rr-agent"))
+}
+
 pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
     anyhow::ensure!(
         !json || chat.once.is_some(),
@@ -128,7 +156,7 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
         "MCP configuration file not found: {}",
         config.display()
     );
-    let agent = env::var_os("RRUDROK_MCP_AGENT").unwrap_or_else(|| OsString::from("rr-agent"));
+    let agent = agent_executable(&config, env::var_os("RRUDROK_MCP_AGENT"))?;
     let executable = env::current_exe()?;
     let parent = executable
         .parent()
@@ -164,9 +192,32 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
         banner(color, chat.mascot)?;
         std::io::stdout().flush()?;
     }
-    let status = command.status().context("Cannot start rr-agent. Install mcp/rr-agent and activate its Python environment or set RRUDROK_MCP_AGENT.")?;
+    let status = command.status().context("Cannot start rr-agent. Activate its Python environment or set paths.agent in the MCP configuration.")?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_agent_from_override_config_or_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("mcp.toml");
+        std::fs::write(&config, "[paths]\nagent = 'env/rr-agent'\n").unwrap();
+        assert_eq!(
+            PathBuf::from(agent_executable(&config, None).unwrap()),
+            dir.path().join("env/rr-agent")
+        );
+        let explicit = OsString::from("other-agent");
+        assert_eq!(
+            agent_executable(&config, Some(explicit.clone())).unwrap(),
+            explicit
+        );
+        std::fs::write(&config, "[paths]\n").unwrap();
+        assert_eq!(agent_executable(&config, None).unwrap(), "rr-agent");
+    }
 }
