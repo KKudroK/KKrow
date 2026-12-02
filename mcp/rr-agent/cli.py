@@ -235,7 +235,7 @@ def main(argv=None):
         finally:
             progress.stopped.set()
             _close(service)
-    print(style.paint("rr-agent · / commands · /quit", "title", LOOK["color"]))
+    print(style.paint("Type / for commands · /quit to exit", "title", LOOK["color"]))
     print("덤프에서 시작하려면 '이 메모리 분석해줘'라고 입력하세요.")
     if args.offline:
         print("offline: 모델 응답과 코드 생성을 사용하지 않습니다.")
