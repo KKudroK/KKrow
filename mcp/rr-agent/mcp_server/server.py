@@ -1,6 +1,6 @@
 """Local stdio MCP transport for the trusted rr-agent service.
 
-No HTTP listener is created. The two app-only operations require an unguessable
+No HTTP listener is created. App-only operations require an unguessable
 capability inherited from the launching app, never an LLM approval claim.
 """
 from __future__ import annotations

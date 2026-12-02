@@ -233,7 +233,7 @@ class InvestigationAgent:
         command = parts[0]
         value = parts[1] if len(parts) == 2 else ""
         if command in ("/help", "/?"):
-            return {"status": "ok", "message": "/case NAME · /use RUN_ID · /pod namespace/name (/pod 만 쓰면 선택 해제) · /clear · /quit"}
+            return {"status": "ok", "message": "/case NAME_OR_PATH · /use RUN_ID · /pod namespace/name (/pod 만 쓰면 선택 해제) · /clear · /quit"}
         if command == "/clear":
             self.state = initial_state()
             return {"status": "ok", "message": "대화의 선택과 근거를 초기화했습니다."}

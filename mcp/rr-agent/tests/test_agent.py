@@ -68,6 +68,20 @@ class AgentTests(unittest.TestCase):
         self.agent.resume_approval(False)
         self.assertEqual(self.service.approvals, [("one", False)])
 
+    def test_raw_input_picker_resumes_with_explicit_approval(self):
+        request = self.agent.handle("분석 시작")
+        self.assertEqual(request["input_request"], "analysis_case")
+        self.assertEqual(self.agent.continue_analysis("worker-a", "start_analysis")["status"], "approval_required")
+        self.assertEqual(self.service.approvals, [])
+        self.assertEqual(self.agent.resume_approval(True)["run_id"], "worker-a-1")
+        self.assertEqual(self.agent.state["run_id"], "worker-a-1")
+
+    def test_check_only_picker_does_not_start_analysis(self):
+        self.agent.handle("분석 시작")
+        self.agent.continue_analysis("worker-a", "check_case")
+        self.assertNotIn("start_analysis", [name for name, args in self.service.calls])
+        self.assertFalse(self.agent.state["pending"])
+
     def test_fixed_view_preserves_focus_and_uses_scoped_run(self):
         self.agent.handle("/use run-one")
         self.agent.handle("/pod default/report-api")

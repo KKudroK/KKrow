@@ -208,10 +208,15 @@ class Service:
         if case.suffix.lower() != ".json" or not case.is_file():
             raise ValueError("Select a case JSON file that lists the dump inputs")
         data = json.loads(case.read_text(encoding="utf-8-sig"))
-        if not isinstance(data, dict) or data.get("version") != 1 or not data.get("nodes"):
+        if (not isinstance(data, dict) or data.get("version") != 1
+                or not isinstance(data.get("nodes"), list) or not data["nodes"]):
             raise ValueError("The selected JSON is not an rrudrok case file")
+        # An explicit file can point to newly collected inputs at the same path.
+        # A new selection must reach the ordinary input check and job approval.
         case_id = "local-" + secrets.token_hex(12)
         self.config.cases[case_id] = case
+        if case not in self.roots:
+            self.roots.append(case)
         self._remember_inputs(case)
         return {"status": "ok", "case_id": case_id}
 

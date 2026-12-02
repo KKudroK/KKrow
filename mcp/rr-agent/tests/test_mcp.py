@@ -166,6 +166,14 @@ class MCPClientTests(unittest.TestCase):
             with MCPClientService(self.config(directory)) as client:
                 self.assertEqual({tool["name"] for tool in client.list_tools()}, set(TOOL_ARGUMENTS))
                 self.assertEqual(client.call("list_dumps"), {"status": "ok", "cases": []})
+                case = Path(directory) / "case.json"
+                case.write_text(json.dumps({"version": 1, "nodes": [{}]}), encoding="utf-8")
+                self.assertEqual(client.call("_app_select_case_file", {"path": str(case)})["status"], "error")
+                self.assertEqual(client._submit("_app_select_case_file", {"path": str(case)})["status"], "denied")
+                selected = client.select_case_file(case)
+                self.assertEqual(selected["status"], "ok")
+                self.assertNotEqual(client.select_case_file(case)["case_id"], selected["case_id"])
+                self.assertNotIn(str(case), json.dumps(selected))
                 result = client.call("cleanup", {"target": "reports", "dry_run": False})
                 self.assertEqual(result["status"], "approval_required")
                 approval = result["approval"]["id"]

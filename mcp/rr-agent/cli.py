@@ -9,6 +9,7 @@ from pathlib import Path
 
 from agent import InvestigationAgent
 from agent import style
+from agent.router import safe_text
 from mcp_server.service import Service
 
 # Terminal look (12-01): set by main() from --color / --compact.
@@ -58,7 +59,10 @@ def _display(result, tone=None):
         text = result.get("message") or approval_prompt(result.get("approval", {}))
     else:
         text = result.get("message") or "결과를 표시하지 못했습니다. --json으로 상세 결과를 확인해 주세요."
-    print(style.render(text, color=LOOK["color"], spaced=LOOK["spaced"], tone=tone or style.tone_of(result),
+    # Evidence screens and the input picker already group their rows.
+    grouped = result.get("input_request") == "analysis_case" or result.get("evidence") or result.get("facts")
+    spaced = LOOK["spaced"] and not grouped
+    print(style.render(text, color=LOOK["color"], spaced=spaced, tone=tone or style.tone_of(result),
                        cats=style.categories(result)))
     print()
 
@@ -135,7 +139,6 @@ def _ask(agent, question):
     try:
         return agent.handle(question)
     except Exception as exc:  # noqa: BLE001 - shown to the analyst, the loop goes on
-        from agent.router import safe_text
         return {"status": "error", "error": safe_text(str(exc))[:300],
                 "message": "요청을 처리하지 못했습니다. 다른 질문은 계속할 수 있습니다."
                            + (f" 원인: {safe_text(str(exc))[:200]}" if str(exc) else f" 원인: {type(exc).__name__}")}
@@ -152,7 +155,7 @@ def _case_input(service, value, names):
     value = value.strip()
     if not value:
         raise ValueError("Enter a registered dump name or a case JSON path")
-    if value in names and value.isascii():
+    if value in names:
         return identifier(value)
     if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
         value = value[1:-1]
@@ -176,9 +179,12 @@ def _pick_case(agent, request, read):
         try:
             case_id = _case_input(agent.service, value, request["cases"])
         except (ValueError, OSError) as exc:
-            print(style.render(str(exc), color=LOOK["color"]))
+            print(style.render(safe_text(str(exc)), color=LOOK["color"]))
             continue
-        return agent.continue_analysis(case_id, request["action"])
+        try:
+            return agent.continue_analysis(case_id, request["action"])
+        except (ValueError, OSError, RuntimeError) as exc:
+            return {"status": "error", "message": safe_text(str(exc))}
 
 
 def main(argv=None):
@@ -271,7 +277,7 @@ def main(argv=None):
                             try:
                                 question = "/case " + _case_input(service, value, names)
                             except (ValueError, OSError) as exc:
-                                print(style.render(str(exc), color=LOOK["color"]))
+                                print(style.render(safe_text(str(exc)), color=LOOK["color"]))
                                 continue
                         result = _ask(agent, question)
                         if result.get("input_request") == "analysis_case":
