@@ -1,0 +1,8 @@
+case,mode,question_in_session,wall_s,model_calls,output_tokens,output_s,sandbox_progress_seen
+rs01_s3,chat,1,8.12,2,60,5.328188999,False
+rs01_s3,chat,2,7.634,2,63,5.628467,False
+rs07_s3,chat,1,8.568,2,68,5.9785,False
+rs07_s3,chat,2,9.627,2,68,6.113137,False
+rs09_s3,chat,1,7.664,2,58,5.115296,False
+rs09_s3,chat,2,7.63,2,60,5.29973,False
+rs07_s3,codeact,1,52.185,4,346,30.724868,True

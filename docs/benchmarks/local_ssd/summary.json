@@ -1,0 +1,196 @@
+{
+  "analyze": {
+    "n": 21,
+    "median_s": 125.21752679999918,
+    "p95_s": 147.3446019999974,
+    "min_s": 77.01004299998749,
+    "max_s": 154.55593419997604,
+    "timed_n": 21
+  },
+  "analyze_overlap": {
+    "n": 1,
+    "median_s": 140.24898469998152,
+    "p95_s": 140.24898469998152,
+    "min_s": 140.24898469998152,
+    "max_s": 140.24898469998152,
+    "timed_n": 1
+  },
+  "lookup": {
+    "n": 180,
+    "median_s": 0.038890750001883134,
+    "p95_s": 0.3436478249917854,
+    "min_s": 0.028726399992592633,
+    "max_s": 0.41821460000937805,
+    "timed_n": 180
+  },
+  "load": {
+    "n": 3,
+    "median_s": 45.48731610001414,
+    "p95_s": 48.735477390006416,
+    "min_s": 43.345770399988396,
+    "max_s": 49.09638420000556,
+    "timed_n": 3
+  },
+  "summary": {
+    "n": 54,
+    "median_s": 11.862181800010148,
+    "p95_s": 13.122350440017179,
+    "min_s": 11.19805279999855,
+    "max_s": 24.848508299997775,
+    "timed_n": 53,
+    "correct": 54,
+    "attempted_sandbox": 0,
+    "successful_sandbox": 0,
+    "sandbox_calls": 0,
+    "sandbox_ok": 0,
+    "rejections": 0,
+    "errors": 0,
+    "statuses": {
+      "ok": 54
+    }
+  },
+  "sockets": {
+    "n": 36,
+    "median_s": 11.790275549996295,
+    "p95_s": 12.473399125003198,
+    "min_s": 11.266905199998291,
+    "max_s": 16.331739699991886,
+    "timed_n": 36,
+    "correct": 36,
+    "attempted_sandbox": 0,
+    "successful_sandbox": 0,
+    "sandbox_calls": 0,
+    "sandbox_ok": 0,
+    "rejections": 0,
+    "errors": 0,
+    "statuses": {
+      "ok": 36
+    }
+  },
+  "nodes": {
+    "n": 36,
+    "median_s": 10.86442504999286,
+    "p95_s": 11.695558749997872,
+    "min_s": 10.134580799989635,
+    "max_s": 11.891479199985042,
+    "timed_n": 36,
+    "correct": 36,
+    "attempted_sandbox": 0,
+    "successful_sandbox": 0,
+    "sandbox_calls": 0,
+    "sandbox_ok": 0,
+    "rejections": 0,
+    "errors": 0,
+    "statuses": {
+      "ok": 36
+    }
+  },
+  "cross_view": {
+    "n": 6,
+    "median_s": 11.4678827500029,
+    "p95_s": 12.032134150002094,
+    "min_s": 10.975053800008027,
+    "max_s": 12.088094600010663,
+    "timed_n": 6,
+    "correct": 6,
+    "attempted_sandbox": 0,
+    "successful_sandbox": 0,
+    "sandbox_calls": 0,
+    "sandbox_ok": 0,
+    "rejections": 0,
+    "errors": 0,
+    "statuses": {
+      "ok": 6
+    }
+  },
+  "difference": {
+    "n": 6,
+    "median_s": 73.53254174999893,
+    "p95_s": 129.38976927500335,
+    "min_s": 51.36406550000538,
+    "max_s": 139.29554240001016,
+    "timed_n": 6,
+    "correct": 0,
+    "attempted_sandbox": 6,
+    "successful_sandbox": 3,
+    "sandbox_calls": 6,
+    "sandbox_ok": 3,
+    "rejections": 2,
+    "errors": 7,
+    "statuses": {
+      "error": 1,
+      "ok": 5
+    }
+  },
+  "most_processes": {
+    "n": 6,
+    "median_s": 16.314470350014744,
+    "p95_s": 58.13566737501242,
+    "min_s": 12.401942199998302,
+    "max_s": 59.15374030001112,
+    "timed_n": 6,
+    "correct": 0,
+    "attempted_sandbox": 2,
+    "successful_sandbox": 2,
+    "sandbox_calls": 2,
+    "sandbox_ok": 2,
+    "rejections": 0,
+    "errors": 0,
+    "statuses": {
+      "ok": 6
+    }
+  },
+  "lookup_nodes": {
+    "n": 90,
+    "median_s": 0.025278350003645755,
+    "p95_s": 0.03246968001622008,
+    "min_s": 0.012284900003578514,
+    "max_s": 0.03690340000321157,
+    "timed_n": 90
+  },
+  "lookup_sockets": {
+    "n": 90,
+    "median_s": 0.026337999996030703,
+    "p95_s": 0.03596109500940656,
+    "min_s": 0.012266399979125708,
+    "max_s": 0.04014749999623746,
+    "timed_n": 90
+  },
+  "link_trace": {
+    "n": 6,
+    "median_s": 12.745968650007853,
+    "p95_s": 13.10147752501507,
+    "min_s": 10.05952690000413,
+    "max_s": 13.180480400013039,
+    "timed_n": 6,
+    "correct": 0,
+    "attempted_sandbox": 0,
+    "successful_sandbox": 0,
+    "sandbox_calls": 0,
+    "sandbox_ok": 0,
+    "rejections": 0,
+    "errors": 0,
+    "statuses": {
+      "clarification": 6
+    }
+  },
+  "two_sources": {
+    "n": 3,
+    "median_s": 13.232389700016938,
+    "p95_s": 60.84972874999802,
+    "min_s": 11.441239600011613,
+    "max_s": 66.14054419999593,
+    "timed_n": 3,
+    "correct": 0,
+    "attempted_sandbox": 1,
+    "successful_sandbox": 1,
+    "sandbox_calls": 1,
+    "sandbox_ok": 1,
+    "rejections": 0,
+    "errors": 1,
+    "statuses": {
+      "ok": 1,
+      "clarification": 2
+    }
+  }
+}

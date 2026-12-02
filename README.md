@@ -1,14 +1,14 @@
 # rrudrok + MCP
 
-**rrudrok**은 Kubernetes 노드의 커널 메모리(`KernelDump`)와 파드 프로세스 메모리(`PodDump`)를 분석해 단일 SQLite 파일(`analysis.db`)로 저장하는 메모리 포렌식 CLI 도구입니다.
+Kubernetes에서 수집한 메모리를 내 컴퓨터에서 분석하고, 터미널에서 한국어로 질문할 수 있습니다. `rrudrok`이 파드의 프로세스 메모리와 노드의 커널 메모리를 읽어 `analysis.db`를 만듭니다. 대화 모드에서는 로컬 Ollama가 질문을 읽고, MCP를 통해 분석 결과를 조회합니다. 답에 붙는 `E-…`는 그 답에 사용한 조회 기록의 번호입니다.
 
-한 번 `analyze`를 실행하면 원본 덤프 파일이 없는 환경에서도 `analysis.db` 하나만으로 CLI(`rrudrok show`), 웹 대시보드(`kkudrok_GUI`), 외부 MCP(`KKudrokMCP`)에서 커널 구조체, 복원 코드, 런타임 객체, 행위 연결, 원문 바이트를 읽기 전용으로 조회할 수 있습니다.
+![rrudrok --mcp를 실제로 실행한 Windows 터미널. 하늘색 컨테이너 캐릭터 아래에서 질문을 입력할 수 있습니다.](docs/images/mcp_welcome.png)
 
-## 터미널에서 덤프에 질문하기
+SSD에서 원본 덤프 18세트를 새로 분석하고, 배포 버전에 한국어로 69회 질문했습니다. 기본 질문 54/54회, 여러 기록을 함께 묻는 질문 3/15회에서 원하는 답을 모두 확인했습니다. [측정 조건·그래프·질문별 결과](docs/benchmarks/local_ssd/README.md)
 
-`rrudrok --mcp`를 입력하면 하늘색 컨테이너 캐릭터와 대화창이 열립니다. 캐릭터의 기본 크기는 가로 14칸, 세로 4줄입니다. `rrudrok --mcp --mascot full`로 원본 22칸·6줄 그림을 볼 수 있습니다. 질문을 읽는 모델은 이 컴퓨터의 Ollama에서 실행합니다. 실제 수치는 MCP가 선택한 분석 결과에서 읽습니다.
+## 설치하고 대화 열기
 
-저장소 루트에서 Python 3.11 이상과 Rust로 설치합니다. Python 가상환경을 쓰는 경우 그 환경을 먼저 켭니다. Ollama를 설치하고 서버를 켠 뒤 모델을 받습니다.
+Rust와 Python 3.11 이상이 필요합니다. 저장소 루트에서 아래 명령을 실행하세요. Python 가상환경을 쓴다면 먼저 활성화하세요. Ollama는 같은 컴퓨터에서 실행합니다.
 
 ```sh
 cargo install --locked --path crates/rrudrok-cli
@@ -17,7 +17,21 @@ ollama pull gpt-oss:20b
 rrudrok --mcp
 ```
 
-처음 켜면 Windows는 `%LOCALAPPDATA%/rrudrok/mcp.toml`, Linux는 `~/.config/rrudrok/mcp.toml`에 설정을 만듭니다. Linux에서 `XDG_CONFIG_HOME`을 지정하면 그 위치를 따릅니다. 설정에 결과 폴더를 등록한 뒤 대화창에서 `/use sample`을 입력하세요. 아래의 `result`는 설정 파일을 기준으로 한 경로입니다. 미리 만든 설정은 `--config FILE` 또는 `RRUDROK_MCP_CONFIG`로 선택할 수 있습니다.
+Ollama가 꺼져 있으면 별도 터미널에서 `ollama serve`를 실행하세요. 처음 모델을 받을 때는 인터넷 연결이 필요합니다. 덤프 분석과 질문 응답은 로컬에서 진행합니다. 여러 기록을 비교할 때는 모델이 짧은 조회·계산 코드를 만들어 Docker 안에서 실행할 수 있습니다. 이 기능을 CodeAct라고 합니다. 저장소 루트에서 `docker build -t rr-codeact-runner:1 mcp/rr-agent/sandbox`로 실행 환경을 준비하세요. [MCP 설치 안내](mcp/rr-agent/README.md)
+
+### 원본 덤프에서 시작하기
+
+1. `rrudrok init case.json`으로 입력 목록을 만들고, 노드별 커널 덤프·커널 심볼(ISF)·파드 수집 기록과 Core 위치를 채웁니다. 아래에 두 노드 예시가 있습니다.
+2. `rrudrok --mcp`를 열고 **이 메모리 분석해줘**라고 입력합니다.
+3. `dump>`에서 등록한 덤프 이름이나 `case.json` 경로를 입력합니다. 현재 폴더의 `case.json`을 쓰려면 `.`을 입력하세요.
+4. 입력 검사 결과를 확인합니다. 검사만 끝났다는 안내가 나오면 **분석 시작해**라고 입력하세요. 실행 내용을 읽고 `y`를 누르면 `rrudrok analyze`가 시작됩니다.
+5. 완료 알림이 오면 같은 대화에서 **전체 요약을 보여줘**라고 물어보세요.
+
+입력 파일을 이미 알고 있다면 `rrudrok --mcp --case ./case.json`으로 열고 **분석 시작해**라고 입력해도 됩니다.
+
+### 저장한 분석 결과 다시 열기
+
+`--run` 뒤에는 **저장한 분석 결과의 이름**을 씁니다. 예를 들어 `result/analysis.db`를 `sample`로 열려면 설정 파일에 아래 항목을 추가하세요. 상대 경로의 기준은 설정 파일이 있는 폴더입니다. 예전 버전에서 만든 DB는 당시 저장한 값을 보여줍니다. 최신 분석 규칙을 적용하려면 원본 덤프로 다시 분석하세요.
 
 ```toml
 [runs.sample]
@@ -29,11 +43,13 @@ rrudrok --mcp --run sample
 rrudrok --mcp --run sample --once "이 덤프의 전체 요약을 보여줘" --json
 ```
 
-대화창에서는 `/help`로 명령을 보고 `/quit`으로 끝냅니다. `--color never`는 글자만 표시합니다. 별도 Python 환경에 설치한 `rr-agent`는 `RRUDROK_MCP_AGENT`에 실행 파일의 절대 경로를 지정해 쓸 수 있습니다. 이때 해당 폴더의 도구도 대화 프로그램에서 찾을 수 있습니다. 모델이 생성한 코드를 실행하는 추가 질문에는 원본 MCP의 Docker 실행 환경도 필요합니다. [MCP 설치와 지원 범위](mcp/rr-agent/README.md)
+기본 설정은 첫 실행 때 Windows의 `%LOCALAPPDATA%/rrudrok/mcp.toml`, Linux의 `~/.config/rrudrok/mcp.toml`에 생깁니다. Linux에서 `XDG_CONFIG_HOME`을 지정하면 그 위치를 씁니다. 다른 설정 파일은 `--config FILE`로 엽니다. Python 환경을 매번 활성화하지 않으려면 설정의 `[paths]` 아래 `agent`에 설치한 `rr-agent` 실행 파일 경로를 적으세요. 환경변수 `RRUDROK_MCP_AGENT`를 지정하면 그 값을 우선합니다.
 
-“Go 객체에 연결된 소켓은 몇 개인가요?”라고 물으면 같은 노드와 같은 수집 대상의 객체 목록에서 실제로 확인한 연결을 셉니다. 이 수는 객체와 소켓 사이의 연결 기록 수입니다. 같은 소켓이 여러 객체에 연결될 수 있습니다. 터미널에서 같은 조건을 직접 확인하려면 `rrudrok show bindings --out RESULT --runtime go --resource-kind socket --object-backed --json`을 실행하세요. 전체 조회의 각 행에도 실제 객체가 확인됐는지 `object_backed` 값이 표시됩니다.
+대화 중 `/`를 입력하면 명령 목록이 열립니다. `/case`는 원본 입력, `/use`는 저장한 결과, `/pod`는 조사할 파드를 선택합니다. `/clear`는 대화의 선택과 근거를 비우고, `/quit`은 대화를 끝냅니다. 기본 캐릭터는 14칸·4줄이며 `--mascot full`을 붙이면 원본 22칸·6줄 그림을 표시합니다.
 
-통합에 사용한 원본은 [rrudrok 1536811](https://github.com/KKudroK/rrudrok/commit/1536811ffeea07689745fa5e954e0ed3a913b514)과 [KKudrokMCP 210c21e](https://github.com/KKudroK/KKudrokMCP/commit/210c21e73640d5b45f8d1f7a1745097fc6d023c7)입니다.
+“Go 객체에 연결된 소켓은 몇 개인가요?”라고 물으면 같은 노드와 같은 수집 대상에서 객체와 소켓이 연결된 기록 수를 보여줍니다. 같은 소켓에 여러 객체가 연결될 수 있습니다. 직접 조회할 때는 `rrudrok show bindings --out RESULT --runtime go --resource-kind socket --object-backed --json`을 실행하세요.
+
+통합한 원본은 [rrudrok 1536811](https://github.com/KKudroK/rrudrok/commit/1536811ffeea07689745fa5e954e0ed3a913b514)과 [KKudrokMCP 9744099](https://github.com/KKudroK/KKudrokMCP/commit/9744099e3ea563c2da428b27457a4885071bef0a)입니다.
 
 ---
 
@@ -41,7 +57,7 @@ rrudrok --mcp --run sample --once "이 덤프의 전체 요약을 보여줘" --j
 
 - **단일·다중 노드 통합 분석**: 1개 노드 또는 여러 노드의 `kubeDump` 수집본(LiME 물리 메모리, ELF Core, 매니페스트)과 커널 심볼 파일(ISF)을 한 번에 분석해 단일 `analysis.db`(Schema v13)에 저장합니다.
 - **Go 런타임 전용 분석 및 커널 연결**: Go 프로세스의 고루틴, 호출 스택, 자료형 해석 객체를 복원하고, 파일 디스크립터(`Sysfd`)를 통해 커널 소켓·파이프·파일과 직접 연결합니다. Rust 및 Native(C/C++) 프로세스의 스레드 스택, 함수 코드 복원(CFG·역어셈블·의사코드)도 함께 지원합니다.
-- **객관적 행위 프로비넌스**: 커널 구조체, 활성 시스템 콜, `conntrack` 잔존 흐름, 복호화된 세션, 런타임 객체 등 실제 메모리 근거를 바탕으로 `주체 → 행위(+복원 데이터) → 대상` 관계(17개 동사)를 기록합니다.
+- **객관적 행위 프로비넌스**: 커널 구조체, 활성 시스템 콜, `conntrack` 잔존 흐름, 복호화된 세션, 런타임 객체 등 실제 메모리 근거를 바탕으로 `주체 → 행위(+복원 데이터) → 대상` 관계를 기록합니다. 프로세스, 파일, 소켓에서 확인한 행위를 `start`, `close`, `clone`, `open`, `exec`, `read`, `write`, `send`, `receive`의 아홉 동사로 구분합니다.
 - **원본 덤프 없는 읽기 전용 재조사**: 원문 메모리 구간, 커널 구조체, 복원 파일, 세션 페이로드를 내용 주소화 테이블(`content_blobs`)에 자동 압축·중복 제거해 보관합니다. 모든 `show` 조회는 읽기 전용으로 열려 DB 파일을 수정하지 않으며 `-wal`/`-shm` 임시 파일을 만들지 않습니다.
 
 ---
@@ -78,20 +94,28 @@ rrudrok init case.json
 
 ```json
 {
+  "version": 1,
+  "cluster": "example",
   "nodes": [
     {
-      "node_name": "worker-a",
       "kernel_dump": "captures/worker-a/kernel",
       "isf": "symbols/kernel.isf.json",
-      "pod_manifest": "captures/worker-a/pod/manifest.json",
-      "pod_core_dir": "captures/worker-a/pod"
+      "pod_manifests": [
+        "captures/worker-a/pod/manifest.json"
+      ],
+      "pod_core_dirs": [
+        "captures/worker-a/pod"
+      ]
     },
     {
-      "node_name": "worker-b",
       "kernel_dump": "captures/worker-b/kernel",
       "isf": "symbols/kernel.isf.json",
-      "pod_manifest": "captures/worker-b/pod/manifest.json",
-      "pod_core_dir": "captures/worker-b/pod"
+      "pod_manifests": [
+        "captures/worker-b/pod/manifest.json"
+      ],
+      "pod_core_dirs": [
+        "captures/worker-b/pod"
+      ]
     }
   ]
 }

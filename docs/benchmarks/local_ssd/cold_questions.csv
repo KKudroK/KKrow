@@ -1,0 +1,7 @@
+case,state,seconds,status,correct,overlaps_main
+rs01_s0,cold,80.0784171000123,ok,True,True
+rs01_s0,warm,11.761841699975776,ok,True,False
+rs07_s3,cold,69.30872460000683,ok,True,False
+rs07_s3,warm,10.488473099976545,ok,True,False
+rs09_s3,cold,59.15098490001401,ok,True,False
+rs09_s3,warm,16.494313800008968,ok,True,False

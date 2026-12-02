@@ -1,0 +1,83 @@
+{
+  "summary": {
+    "calls": 106,
+    "matched_questions": 54,
+    "input_s": 118.7285,
+    "input_tokens": 19575,
+    "output_s": 299.08941,
+    "output_tokens": 3331,
+    "generation_tokens_per_s": 11.137137887964673
+  },
+  "sockets": {
+    "calls": 57,
+    "matched_questions": 36,
+    "input_s": 53.93819,
+    "input_tokens": 7012,
+    "output_s": 189.73432,
+    "output_tokens": 2126,
+    "generation_tokens_per_s": 11.205142011208094
+  },
+  "nodes": {
+    "calls": 58,
+    "matched_questions": 36,
+    "input_s": 54.65112,
+    "input_tokens": 7152,
+    "output_s": 175.47032000000002,
+    "output_tokens": 1970,
+    "generation_tokens_per_s": 11.226969894395815
+  },
+  "cross_view": {
+    "calls": 12,
+    "matched_questions": 6,
+    "input_s": 11.24403,
+    "input_tokens": 1482,
+    "output_s": 33.31854,
+    "output_tokens": 372,
+    "generation_tokens_per_s": 11.164955007032122
+  },
+  "difference": {
+    "calls": 24,
+    "matched_questions": 6,
+    "input_s": 42.71399,
+    "input_tokens": 10887,
+    "output_s": 273.95776,
+    "output_tokens": 3119,
+    "generation_tokens_per_s": 11.38496679196092
+  },
+  "most_processes": {
+    "calls": 13,
+    "matched_questions": 6,
+    "input_s": 16.25748,
+    "input_tokens": 3309,
+    "output_s": 93.37763,
+    "output_tokens": 1046,
+    "generation_tokens_per_s": 11.201826390324964
+  },
+  "link_trace": {
+    "calls": 1,
+    "matched_questions": 1,
+    "input_s": 1.12616,
+    "input_tokens": 212,
+    "output_s": 8.03459,
+    "output_tokens": 89,
+    "generation_tokens_per_s": 11.077105365675163
+  },
+  "two_sources": {
+    "calls": 5,
+    "matched_questions": 3,
+    "input_s": 13.229849999999999,
+    "input_tokens": 3866,
+    "output_s": 38.12814,
+    "output_tokens": 433,
+    "generation_tokens_per_s": 11.356441725192994
+  },
+  "all": {
+    "calls": 276,
+    "matched_questions": 148,
+    "input_s": 311.88932,
+    "input_tokens": 53495,
+    "output_s": 1111.11071,
+    "output_tokens": 12486,
+    "generation_tokens_per_s": 11.237404056702864
+  }
+}
