@@ -110,8 +110,12 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
         .parent()
         .context("Cannot locate rrudrok executable")?;
     let search = env::var_os("PATH").unwrap_or_default();
-    let path =
-        env::join_paths(std::iter::once(parent.to_owned()).chain(env::split_paths(&search)))?;
+    let agent_dir = Path::new(&agent).parent().filter(|dir| dir.is_absolute());
+    let path = env::join_paths(
+        std::iter::once(parent.to_owned())
+            .chain(agent_dir.map(Path::to_owned))
+            .chain(env::split_paths(&search)),
+    )?;
     let mut command = Command::new(agent);
     command
         .env("PATH", path)

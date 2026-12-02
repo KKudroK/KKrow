@@ -29,7 +29,7 @@ rrudrok --mcp --run sample
 rrudrok --mcp --run sample --once "이 덤프의 전체 요약을 보여줘" --json
 ```
 
-대화창에서는 `/help`로 명령을 보고 `/quit`으로 끝냅니다. `--color never`는 글자만 표시합니다. 별도 Python 환경에 설치한 `rr-agent`는 `RRUDROK_MCP_AGENT`에 실행 파일 경로를 지정해 쓸 수 있습니다. 모델이 생성한 코드를 실행하는 추가 질문에는 원본 MCP의 Docker 실행 환경도 필요합니다. [MCP 설치와 지원 범위](mcp/rr-agent/README.md)
+대화창에서는 `/help`로 명령을 보고 `/quit`으로 끝냅니다. `--color never`는 글자만 표시합니다. 별도 Python 환경에 설치한 `rr-agent`는 `RRUDROK_MCP_AGENT`에 실행 파일의 절대 경로를 지정해 쓸 수 있습니다. 이때 해당 폴더의 도구도 대화 프로그램에서 찾을 수 있습니다. 모델이 생성한 코드를 실행하는 추가 질문에는 원본 MCP의 Docker 실행 환경도 필요합니다. [MCP 설치와 지원 범위](mcp/rr-agent/README.md)
 
 통합에 사용한 원본은 [rrudrok 1536811](https://github.com/KKudroK/rrudrok/commit/1536811ffeea07689745fa5e954e0ed3a913b514)과 [KKudrokMCP 210c21e](https://github.com/KKudroK/KKudrokMCP/commit/210c21e73640d5b45f8d1f7a1745097fc6d023c7)입니다.
 
