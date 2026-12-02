@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde::Deserialize;
 use std::env;
 use std::ffi::OsString;
@@ -18,6 +18,15 @@ pub struct Chat {
     /// Ask one question and exit
     #[arg(long)]
     once: Option<String>,
+    /// Size of the welcome mascot
+    #[arg(long, value_enum, default_value = "compact")]
+    mascot: MascotSize,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MascotSize {
+    Compact,
+    Full,
 }
 
 fn default_config() -> Result<PathBuf> {
@@ -54,7 +63,7 @@ struct Frames {
     idle: [String; 6],
 }
 
-fn banner(mode: &str) -> Result<()> {
+fn banner(mode: &str, size: MascotSize) -> Result<()> {
     let color = mode == "always"
         || (mode == "auto"
             && std::io::stdout().is_terminal()
@@ -66,18 +75,30 @@ fn banner(mode: &str) -> Result<()> {
         println!("rrudrok  /  MCP\nLocal memory investigation\n");
         return Ok(());
     }
-    let art: Art = serde_json::from_str(include_str!("../assets/rrudrok_mascot_a_sky_spec.json"))?;
-    let labels = [
-        "",
-        "\x1b[1;38;2;77;163;255mrrudrok  /  MCP\x1b[0m",
-        "Kubernetes memory forensics",
-        "",
-        "Local Ollama  ·  MCP over stdio",
-        "",
-    ];
+    let title = "\x1b[1;38;2;77;163;255mrrudrok  /  MCP\x1b[0m";
+    let description = "Kubernetes memory forensics";
+    let backend = "Local Ollama  ·  MCP over stdio";
     println!();
-    for (row, label) in art.ansi_halfblock_lines.idle.iter().zip(labels) {
-        println!("  {row}\x1b[0m   {label}");
+    match size {
+        MascotSize::Compact => {
+            let rows: [String; 3] =
+                serde_json::from_str(include_str!("../assets/rrudrok_mascot_compact.json"))?;
+            for (row, label) in rows.iter().zip([title, description, backend]) {
+                println!("  {row}   {label}");
+            }
+        }
+        MascotSize::Full => {
+            let art: Art =
+                serde_json::from_str(include_str!("../assets/rrudrok_mascot_a_sky_spec.json"))?;
+            for (row, label) in
+                art.ansi_halfblock_lines
+                    .idle
+                    .iter()
+                    .zip(["", title, description, "", backend, ""])
+            {
+                println!("  {row}\x1b[0m   {label}");
+            }
+        }
     }
     println!();
     Ok(())
@@ -134,7 +155,7 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
     if let Some(question) = chat.once {
         command.arg("--once").arg(question);
     } else if !json && !quiet {
-        banner(color)?;
+        banner(color, chat.mascot)?;
         std::io::stdout().flush()?;
     }
     let status = command.status().context("Cannot start rr-agent. Install mcp/rr-agent and activate its Python environment or set RRUDROK_MCP_AGENT.")?;
