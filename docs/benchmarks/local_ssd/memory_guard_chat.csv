@@ -1,0 +1,6 @@
+version,session,set,cold_open_to_first_answer_s,load_deferred,question_1_s,question_2_s,question_3_s,question_4_s,compound_s,compound_result
+old,old_1,paired,64.343,False,7.521,7.499,7.133,7.55,,
+new,new_1,paired,62.069,False,7.953,7.767,7.5,7.732,,
+new,new_2,paired,53.72,False,8.367,7.353,7.134,7.518,91.797,incorrect
+old,old_2,paired,64.757,False,7.497,7.166,6.906,7.317,40.497,missing_test_docker_bridge
+old,old_fix_2,compound_repeat,65.202,False,7.929,7.137,6.88,7.492,89.117,incorrect

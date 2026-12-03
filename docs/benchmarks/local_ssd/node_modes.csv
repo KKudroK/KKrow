@@ -1,0 +1,4 @@
+case,order,mode,configured_node_limit,seconds,peak_working_set_gib,nodes,goroutines,runtime_objects,resource_bindings,tables_compared
+RS01_T0,1,one,1,113.079,3.2528,4,790,77784,415,51
+RS01_T0,2,auto,,243.008,7.0119,4,790,77784,415,51
+RS01_T0,3,two,2,128.755,4.9691,4,790,77784,415,51

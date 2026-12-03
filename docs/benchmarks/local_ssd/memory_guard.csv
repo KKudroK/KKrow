@@ -1,0 +1,8 @@
+run,elapsed_seconds,peak_working_set_gib,goroutines,go_socket_bindings,object_backed_bindings,tables_compared
+old_1,176.96,7.583,397,42,37,51
+auto_1,152.49,7.501,397,42,37,51
+bounded,63.63,4.015,397,42,37,51
+auto_2,152.21,6.901,397,42,37,51
+old_2,159.27,7.189,397,42,37,51
+bounded_2,74.97,3.98,397,42,37,51
+old_3,278.15,7.121,397,42,37,51
