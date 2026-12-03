@@ -60,6 +60,8 @@ class Config:
                     raise ValueError("Dump, run, report and state directories must not overlap")
         model = dict(name="qwen3:0.6b",host="http://127.0.0.1:11434",temperature=0,num_ctx=8192,confidence_threshold=0.6)
         model.update(raw.get("model", {}))
+        if model.get("placement", "local") not in ("local", "remote"):
+            raise ValueError("model.placement must be local or remote")
         host = urlsplit(model["host"])
         if host.hostname not in ("localhost", "127.0.0.1", "::1") or host.scheme not in ("http", "https") or host.username or host.password:
             raise ValueError("Ollama must use a local loopback endpoint")

@@ -17,6 +17,10 @@ timeout_s = 180 # CPU inference; maximum 300.
 keep_alive = -1 # keep the model loaded between questions (-1 = never unload; or "30m")
 confidence_threshold = 0.6
 
+# For an EC2-hosted model, add placement = "remote" in [model].
+# The optional [model.ssm] table opens an authenticated per-session loopback tunnel.
+# See docs/benchmarks/seoul_cpu/README.md for the endpoint and profile settings.
+
 [limits]
 query_timeout_s = 60
 analysis_timeout_s = 3600

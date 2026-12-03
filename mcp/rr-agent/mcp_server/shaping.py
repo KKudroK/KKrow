@@ -196,6 +196,27 @@ def bounded(value, budget: int, protect=(), keep=()):
     return {"partial_json_preview": prefix, "bytes_total":len(canonical(value))}, True
 
 
+def _bounded_code_detail(value, budget, protect):
+    """Keep the bounded CFG and its original line references atomic."""
+    if len(canonical(value)) <= budget:
+        return value, False
+    base = dict(value)
+    flow = base.pop("code_flow")
+    protect = (*protect, "unit", "pseudocode", "code_sites")
+    # Reserve room for the sidecar's key, payload and separating comma.
+    space = budget - len(canonical({"code_flow": flow})) + 1
+    if space > 0:
+        shaped, _ = bounded(base, space, protect=protect)
+        unit = shaped.get("unit") if isinstance(shaped, dict) else None
+        if (isinstance(unit, dict) and isinstance(unit.get("unit_id"), str)
+                and isinstance(shaped.get("pseudocode"), list) and shaped["pseudocode"]):
+            return {**shaped, "code_flow": flow}, True
+    # If the configured budget is too small for both, preserve the ordinary
+    # function view. Do not emit only half a cross-referenced graph.
+    shaped, _ = bounded(base, budget, protect=protect)
+    return shaped, True
+
+
 DIGEST_BYTES = 4000
 
 
@@ -234,7 +255,10 @@ def shape(run_id: str, view: str, data, budget: int, roots=(), selector=None, su
     keep = ("filters",) if view == "sockets" and "filters" in options else ()
     if view == "secrets" and "sightings" in options:
         keep = ("sightings",)
-    safe, truncated = bounded(safe, space, protect=protect, keep=keep)
+    if view == "code" and isinstance(safe, dict) and isinstance(safe.get("code_flow"), dict):
+        safe, truncated = _bounded_code_detail(safe, space, protect)
+    else:
+        safe, truncated = bounded(safe, space, protect=protect, keep=keep)
     scope = {"run_id":run_id,"view":view,"selector":selector or {},"sha256":raw_hash}
     envelope = {"id":"E-"+digest(scope)[:16],"run_id":run_id,"view":view,"selector":selector or {},"data":safe,"sha256":raw_hash,"truncated":truncated,"interpretation":"rrudrok observation; presence does not establish execution or causality"}
     if table is not None:

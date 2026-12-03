@@ -25,6 +25,20 @@ class MemoryGuardTests(unittest.TestCase):
     def new_gate(self):
         return MemoryGate(self.config, directory=self.path, sample=lambda: self.mem)
 
+    def test_remote_model_does_not_use_local_ram_or_get_unloaded(self):
+        self.config.model.placement = "remote"
+        gate = self.new_gate()
+        gate._api = Mock(side_effect=AssertionError("remote model lifecycle touched"))
+        self.mem = Capacity(16*MIB, 16*MIB)
+        with gate.admit("model") as ready:
+            self.assertTrue(ready)
+        with gate.admit("model", cancelled=lambda: True) as ready:
+            self.assertFalse(ready)
+        with gate.admit("analysis", speculative=True) as ready:
+            self.assertFalse(ready)
+        gate.release_idle(closing=True)
+        gate._api.assert_not_called()
+
     def test_healthy_and_low_speculative_load(self):
         with self.gate.admit("model", speculative=True) as ready:
             self.assertTrue(ready)

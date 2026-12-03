@@ -8,7 +8,7 @@ from pathlib import Path
 
 from agent.cells.query import ground
 from agent.presentation import last_stage, render_result
-from agent.screens import digest_lines, render_screen
+from agent.screens import digest_lines, render_screen, visible_pod_names
 from agent import style
 from mcp_server.config import Config
 from mcp_server.digest import summarize, tree_order
@@ -131,8 +131,8 @@ class ScreenTests(unittest.TestCase):
         self.assertIn('문자열 1개: "127.0.0.1:3333"', text)
         self.assertIn("이 함수를 부르는 곳: runtime.main", text)
         shown = style.render(text, color=True, width=100)
-        self.assertIn("\x1b[38;5;110mfunc\x1b[0m", shown)
-        self.assertIn("\x1b[38;5;179m0x1180\x1b[0m", shown)
+        self.assertIn(f"\x1b[{style.CYAN}mfunc\x1b[0m", shown)
+        self.assertIn(f"\x1b[{style.YELLOW}m0x1180\x1b[0m", shown)
         plain = style.render(text, color=False, width=100)
         self.assertIn(numbered_code, plain)  # one block, no blank lines
 
@@ -169,10 +169,9 @@ class MessageTests(unittest.TestCase):
 class StyleTests(unittest.TestCase):
     """One color rule for every answer (agent/style.py docstring)."""
 
-    def test_a_blank_line_and_the_label_start_the_answer_with_no_line_across(self):
-        # 12-01: the user dropped the line; the blank line and the label are enough.
+    def test_answer_label_and_screen_title_each_have_one_blank_line_after_them(self):
         text = style.render("■ 변조 흔적 [E-0123456789abcdef]\n1. memfd_fileless · HIGH", color=False, width=60)
-        self.assertEqual(text.splitlines(), ["", "[답변]", "■ 변조 흔적 [E-0123456789abcdef]", "", "1. memfd_fileless · HIGH"])
+        self.assertEqual(text.splitlines(), ["", "[답변]", "", "■ 변조 흔적 [E-0123456789abcdef]", "", "1. memfd_fileless · HIGH"])
         self.assertNotIn("─", text)
         self.assertNotIn("│", text)
         self.assertNotIn("\x1b[", text)
@@ -181,10 +180,11 @@ class StyleTests(unittest.TestCase):
         lines = {tone: style.render("x", tone=tone, color=True).splitlines()
                  for tone in ("ok", "clarification", "approval_required", "error", "notice")}
         self.assertTrue(all(v[0] == "" for v in lines.values()))
-        self.assertIn("\x1b[1;" + style.ACCENT + "m[답변]", lines["ok"][1])
-        self.assertIn("\x1b[1;" + style.AMBER + "m[확인 필요]", lines["clarification"][1])
-        self.assertIn("\x1b[1;" + style.AMBER + "m[승인 필요]", lines["approval_required"][1])
-        self.assertIn("\x1b[1;" + style.RED + "m[처리 못 함]", lines["error"][1])
+        self.assertEqual(lines["ok"][1], "\x1b[1m[답변]\x1b[0m")
+        self.assertEqual(style.paint("rr> ", "prompt", True), "\x1b[1mrr> \x1b[0m")
+        self.assertIn("\x1b[1;33m[확인 필요]", lines["clarification"][1])
+        self.assertIn("\x1b[1;33m[승인 필요]", lines["approval_required"][1])
+        self.assertIn("\x1b[1;31m[처리 못 함]", lines["error"][1])
         self.assertEqual(style.tone_of({"status": "approval_required"}), "approval_required")
         self.assertEqual(style.tone_of({"status": "unverified"}), "ok")
 
@@ -194,37 +194,71 @@ class StyleTests(unittest.TestCase):
         for role in ("prompt", "progress", "title", "dim", "accent", "label", "label_warn", "error"):
             self.assertTrue(style.paint("x", role, True).startswith("\x1b["))
 
-    def test_every_category_of_the_screen_gets_the_same_color(self):
-        result = {"status": "ok", "evidence": {"digest": {"groups": {"drift_kind": {
-            "unlinked_artifact": 61, "writable_container_artifact": 20, "memfd_fileless": 1, "기타": 3}}}}}
-        cats = style.categories(result)
-        self.assertEqual(cats, {"unlinked_artifact", "writable_container_artifact", "memfd_fileless"})
-        line = style.style_line("종류: unlinked_artifact 61 · writable_container_artifact 20 · memfd_fileless 1", True, cats)
-        for value in cats:
-            self.assertIn("\x1b[" + style.ACCENT + "m" + value + "\x1b[0m", line)
-        long = "T1036.005 Match Legitimate Resource Name or Location"
-        self.assertIn("\x1b[" + style.ACCENT + "m" + long[:39] + "…\x1b[0m", style.style_line("기법: " + long[:39] + "… 1", True, {long}))
-        # A process name that contains a category word is not colored as one.
-        self.assertNotIn("\x1b[" + style.ACCENT, style.style_line("2. httpd · /memfd:pyloose_x", True, {"pyloose_x"}))
+    def test_only_pod_names_from_displayed_rows_get_the_accent(self):
+        evidence = {"view": "pods", "data": [
+            {"pod_namespace": "shop", "pod_name": "gateway"} for _ in range(10)
+        ] + [{"pod_name": "extra"}]}
+        names = visible_pod_names(evidence)
+        self.assertEqual(names, {"shop/gateway"})
+        text = "1. shop/gateway · running\n2. shop/gateway-sidecar · /tmp/shop/gateway · extra · gateway"
+        lines = style.render(text, color=True, pod_names=names).splitlines()
+        self.assertIn("\x1b[1;36mshop/gateway\x1b[0m", lines[-2])
+        self.assertNotIn("\x1b[1;36m", lines[-1])
 
     def test_only_grades_written_by_rrudrok_are_red_amber_green(self):
-        line = style.style_line("3. conntrack_snat_egress · a → b · HIGH", True, {"conntrack_snat_egress"})
-        self.assertIn("\x1b[1;" + style.RED + "mHIGH", line)
-        self.assertIn("\x1b[" + style.AMBER + "mMEDIUM", style.style_line("1. x · MEDIUM", True))
-        self.assertIn("\x1b[" + style.GREEN + "mcomplete", style.style_line("분석 상태: complete", True))
+        line = style.style_line("3. conntrack_snat_egress · a → b · HIGH", True)
+        self.assertIn("\x1b[1;31mHIGH", line)
+        self.assertIn("\x1b[33mMEDIUM", style.style_line("1. x · MEDIUM", True))
+        self.assertIn("\x1b[32mcomplete", style.style_line("분석 상태: complete", True))
         self.assertNotIn("\x1b[", style.style_line("4. x · LOW", True).split("4.")[1].replace("\x1b[0m", ""))
 
     def test_roles_title_number_note_limit_reference(self):
-        self.assertTrue(style.style_line("■ 제목", True).startswith("\x1b[1m■ 제목"))
+        title = style.style_line("■ 제목", True)
+        self.assertIn("\x1b[1;36m■", title)
+        self.assertRegex(title, r"\x1b\[1m\s*제목")
         self.assertTrue(style.style_line("12. 행", True).startswith("\x1b[1m12.\x1b[0m"))
-        self.assertEqual(style.style_line("※ 관측값입니다.", True), "\x1b[" + style.GRAY + "m※ 관측값입니다.\x1b[0m")
-        self.assertTrue(style.style_line("이 조건으로 조회된 항목이 0건입니다.", True).startswith("\x1b[" + style.AMBER + "m"))
-        self.assertIn("\x1b[" + style.GRAY + "m[E-0123456789abcdef]", style.style_line("■ 변조 흔적 [E-0123456789abcdef]", True))
+        self.assertEqual(style.style_line("※ 관측값입니다.", True), "\x1b[2m※ 관측값입니다.\x1b[0m")
+        self.assertTrue(style.style_line("이 조건으로 조회된 항목이 0건입니다.", True).startswith("\x1b[33m"))
+        self.assertIn("\x1b[2m[E-0123456789abcdef]", style.style_line("■ 변조 흔적 [E-0123456789abcdef]", True))
 
     def test_korean_wraps_by_terminal_columns(self):
         parts = style.wrap("1. " + "가" * 50, 40)
         self.assertTrue(all(style.cells(p) <= 40 for p in parts))
         self.assertTrue(parts[1].startswith("   "))
+
+    def test_deep_indent_still_wraps_at_narrow_width(self):
+        parts = style.wrap(" " * 42 + "가나다" * 20, 30)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(style.cells(part) <= 30 for part in parts))
+        self.assertTrue(all(part.strip() for part in parts))
+        self.assertEqual("".join(part.strip() for part in parts), "가나다" * 20)
+
+    def test_grouped_summary_rows_and_screens_keep_only_section_gaps(self):
+        body = ("■ 분석 요약\n분석 상태: partial\n노드 4 · 파드 43\n"
+                "1. 노드 A\n2. 노드 B\n\n■ 수집 범위\n수집 범위 2건\n※ 관측값입니다.")
+        expected = ["", "[답변]", "", "■ 분석 요약", "", "분석 상태: partial", "노드 4 · 파드 43", "",
+                    "1. 노드 A", "2. 노드 B", "", "■ 수집 범위", "", "수집 범위 2건", "", "※ 관측값입니다."]
+        self.assertEqual(style.render(body, width=80).splitlines(), expected)
+        compact = style.render(body, width=80, spaced=False)
+        self.assertEqual(compact.splitlines(), ["", "[답변]", *body.splitlines()])
+
+    def test_branch_paths_and_code_are_contiguous_with_ansi_on_or_off(self):
+        import re
+        body = ("main.main [E-0123456789abcdef]\nL006 조건 경로\n- 참일 때\n  - 블록 `0x20`\n"
+                "    - L681 `helper` 호출\n- 거짓일 때\n  - 블록 `0x30`\n    - L007 `flag` 호출\n"
+                "│ L001  func main.main() {\n│ L002      rax = inspect(0x30)\n│ L003  }\n※ 관측값입니다.")
+        plain = style.render(body, width=70)
+        self.assertIn("L006 조건 경로\n\n- 참일 때\n  - 블록 `0x20`\n    - L681 `helper` 호출\n\n- 거짓일 때\n", plain)
+        self.assertIn("│ L001  func main.main() {\n│ L002      rax = inspect(0x30)\n│ L003  }\n\n※ 관측값입니다.", plain)
+        colored = style.render(body, color=True, width=70)
+        self.assertEqual(re.sub(r"\x1b\[[0-9;]*m", "", colored), plain)
+
+    def test_progress_colors_only_the_same_green_marker_on_every_line(self):
+        self.assertEqual(style.progress_line(9, "아직 질문 해석 중", True),
+                         "  \x1b[32m[*]\x1b[0m    9초  아직 질문 해석 중")
+        self.assertEqual(style.progress_line(9, "끝", True),
+                         "  \x1b[32m[*]\x1b[0m    9초  끝")
+        self.assertEqual(style.progress_line(9, "끝", False), "  [*]    9초  끝")
 
     def test_no_color_env(self):
         import os
@@ -235,6 +269,24 @@ class StyleTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def test_prints_a_gap_only_before_the_first_progress_stage(self):
+        import io
+        import cli
+
+        clock = iter((0, 0, 1, 2, 3, 4, 4, 5))
+        stream = io.StringIO()
+        progress = cli.Progress(stream=stream)
+        progress._time = lambda: next(clock)
+        progress.begin(separate=True)
+        progress("해석")
+        progress("조회")
+        progress.end()
+        progress.begin()
+        progress("다른 조회")
+        self.assertEqual(stream.getvalue().splitlines(), [
+            "", "  [*]    1초  해석", "  [*]    2초  조회", "  [*]    3초  끝", "  [*]    1초  다른 조회",
+        ])
+
     def test_cli_prints_with_color_on(self):
         import io
         from contextlib import redirect_stdout
@@ -244,7 +296,7 @@ class CLITests(unittest.TestCase):
             out = io.StringIO()
             with redirect_stdout(out):
                 cli._display({"status": "clarification", "message": "어떤 파드를 볼까요?"})
-                cli.Progress()._print("  ·    1초  질문 해석 중")
+                cli.Progress()._print(1, "질문 해석 중")
             self.assertIn("[확인 필요]", out.getvalue())
         finally:
             cli.LOOK.update(color=False)

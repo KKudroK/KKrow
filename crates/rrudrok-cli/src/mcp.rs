@@ -98,7 +98,7 @@ fn banner(out: &mut impl Write, color: bool, size: MascotSize) -> Result<()> {
         "rrudrok  /  MCP"
     };
     let description = "Kubernetes memory forensics";
-    let backend = "Local Ollama  ·  MCP over stdio";
+    let backend = "Ollama  ·  MCP over stdio";
     writeln!(out)?;
     match (size, color) {
         (MascotSize::Compact, true) => {

@@ -55,6 +55,7 @@ class MemoryGate:
     def __init__(self, config, *, directory=None, sample=capacity):
         self.model = config.model.name
         self.host = config.model.host.rstrip("/")
+        self.remote = getattr(config.model, "placement", "local") == "remote"
         self.policy = config.memory
         self.reserve = self.policy.reserve_mib * MIB
         self.sample = sample
@@ -102,7 +103,7 @@ class MemoryGate:
             return ""
 
     def _give_back(self):
-        if not self.policy.dedicated_ollama or not self.session or self._owner() != self.session:
+        if self.remote or not self.policy.dedicated_ollama or not self.session or self._owner() != self.session:
             return
         loaded = self.resident()
         if loaded is None:
@@ -115,7 +116,7 @@ class MemoryGate:
         self.owner_file.unlink(missing_ok=True)
 
     def release_idle(self, *, closing=False):
-        if not self.policy.dedicated_ollama or (not closing and time.monotonic() - self.last_model_use < 45):
+        if self.remote or not self.policy.dedicated_ollama or (not closing and time.monotonic() - self.last_model_use < 45):
             return
         mem = self.sample()
         if mem is None or mem.fits(self.reserve) or self._owner() != self.session:
@@ -137,6 +138,10 @@ class MemoryGate:
         OS process exit releases either lease, including on detached worker or terminal failure.
         """
         analysis = kind == "analysis"
+        # In a tunnel only requests cross this machine. The remote host owns the model memory.
+        if self.remote and not analysis:
+            yield not cancelled()
+            return
         conn = sqlite3.connect(self.lock_file, timeout=0, isolation_level=None)
         waiting = False
         last_message = None

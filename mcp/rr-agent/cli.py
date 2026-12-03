@@ -7,16 +7,17 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 from agent import InvestigationAgent
 from agent import style
 from agent.graph import starts_analysis
 from agent.router import safe_text
+from agent.screens import visible_pod_names
 from mcp_server.service import Service
 
-# Terminal look (12-01): set by main() from --color / --compact.
+# Terminal appearance is configured by --color and --compact.
 LOOK = {"color": False, "spaced": True}
 
 COMMANDS = {
@@ -67,8 +68,9 @@ def _display(result, tone=None):
     # Evidence screens and the input picker already group their rows.
     grouped = result.get("input_request") == "analysis_case" or result.get("evidence") or result.get("facts")
     spaced = LOOK["spaced"] and not grouped
-    print(style.render(text, color=LOOK["color"], spaced=spaced, tone=tone or style.tone_of(result),
-                       cats=style.categories(result)))
+    color = LOOK["color"]
+    print(style.render(text, color=color, spaced=spaced, tone=tone or style.tone_of(result),
+                       pod_names=visible_pod_names(result.get("evidence")) if color else frozenset()))
     print()
 
 
@@ -80,7 +82,7 @@ def _warm_up(agent, gate, stopped):
             if not stopped.is_set():
                 print(style.paint("Model on demand · memory reserved for your work", "progress", LOOK["color"]))
             return
-        print(style.paint("Preparing local model…", "progress", LOOK["color"]))
+        print(style.paint("Preparing model…", "progress", LOOK["color"]))
         ready = agent.warm_up()
     if stopped.is_set():
         return
@@ -110,26 +112,30 @@ class Progress:
         self.turn = None
         self.stage = None
         self.changed = None
+        self.separate = False
         self.stopped = threading.Event()
 
-    def _print(self, text):
-        print(style.paint(text, "progress", LOOK["color"] and self.stream is None), file=self.stream or sys.stdout, flush=True)
+    def _print(self, seconds, stage, *, separate=False):
+        line = style.progress_line(seconds, stage, LOOK["color"] and self.stream is None)
+        print("\n" + line if separate else line, file=self.stream or sys.stdout, flush=True)
 
-    def begin(self):
+    def begin(self, *, separate=False):
         with self.lock:
             self.turn, self.stage, self.changed = self._time(), None, self._time()
+            self.separate = separate
 
     def __call__(self, text):
         with self.lock:
             if self.turn is None:
                 return
+            first_stage = self.stage is None
             self.stage, self.changed = text, self._time()
-            self._print(f"  · {self.changed - self.turn:4.0f}초  {text}")
+            self._print(self.changed - self.turn, text, separate=first_stage and self.separate)
 
     def end(self):
         with self.lock:
             if self.turn is not None and self.stage is not None:
-                self._print(f"  · {self._time() - self.turn:4.0f}초  끝")
+                self._print(self._time() - self.turn, "끝")
             self.turn = self.stage = None
 
     def heartbeat(self):
@@ -148,7 +154,7 @@ class Progress:
                     memory = capacity()
                     if memory is not None:
                         detail += f" · {memory.available / (1024**3):.1f} GiB RAM available"
-                self._print(f"  · {now - self.turn:4.0f}초  {detail}")
+                self._print(now - self.turn, detail if waiting else f"아직 {detail}")
 
 
     def start(self):
@@ -254,8 +260,13 @@ def main(argv=None):
     parser.add_argument("--mcp", action="store_true", help="별도 MCP 서버와 stdio로 통신; 기본은 프로세스 내 진단 경로")
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
                         help="답 화면 색 (auto: 터미널일 때만, NO_COLOR가 있으면 끔)")
-    parser.add_argument("--compact", action="store_true", help="답의 줄 사이 빈 줄 없이 출력")
+    parser.add_argument("--compact", action="store_true", help="답변의 구역 사이에 자동으로 빈 줄을 넣지 않음")
     args = parser.parse_args(argv)
+    with ExitStack() as resources:
+        return _run(args, resources)
+
+
+def _run(args, resources):
     LOOK["color"] = style.use_color(args.color) and not args.json
     LOOK["spaced"] = not args.compact
     service = None
@@ -266,6 +277,11 @@ def main(argv=None):
             service = MCPClientService.from_config(args.config)
         else:
             service = Service.from_config(args.config)
+        if not args.offline and hasattr(service.config.model, "ssm"):
+            from mcp_server.aws_tunnel import model_tunnel
+            if not args.json:
+                print("Connecting to the model through AWS…", flush=True)
+            resources.enter_context(model_tunnel(service.config))
         agent = InvestigationAgent(service, offline=args.offline)
         if args.case:
             names = [entry["case_id"] for entry in service.call("list_dumps", {}).get("cases", [])]
@@ -315,7 +331,7 @@ def main(argv=None):
                 if args.json:
                     print(json.dumps(notification, ensure_ascii=False))
                 else:
-                    print("\n" + style.render(notification["message"], color=LOOK["color"], tone="notice"))
+                    print(style.render(notification["message"], color=LOOK["color"], spaced=LOOK["spaced"], tone="notice"))
 
     try:
         from prompt_toolkit.patch_stdout import patch_stdout
@@ -335,7 +351,7 @@ def main(argv=None):
                         break
                     if not question:
                         continue
-                    progress.begin()
+                    progress.begin(separate=LOOK["spaced"] and not args.json)
                     try:
                         if question.startswith("/case ") and question[6:].strip():
                             value = question[6:].strip()

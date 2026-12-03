@@ -11,7 +11,7 @@ EVIDENCE_ID = "E-0123456789abcdef"
 RUN_ID = "capture-a"
 
 
-def detail(lines=None, *, run_id=RUN_ID, code_sites=()):
+def detail(lines=None, *, run_id=RUN_ID, code_sites=(), code_flow=None):
     if lines is None:
         lines = ["func worker() {", "", "    if ready { goto loc_50 }", "    rax = rbx", "}"]
     return {
@@ -19,6 +19,7 @@ def detail(lines=None, *, run_id=RUN_ID, code_sites=()):
         "evidence": {"id": EVIDENCE_ID, "run_id": run_id, "view": "code", "data": {
             "unit": {"unit_id": "unit-a", "name": "worker", "comm": "worker-proc", "host_pid": 42, "node_id": "n1"},
             "status": "complete", "pseudocode": lines, "pseudocode_lines": len(lines), "code_sites": list(code_sites),
+            **({"code_flow": code_flow} if code_flow is not None else {}),
         }},
     }
 
@@ -193,3 +194,74 @@ class CodeFollowupTests(unittest.TestCase):
         self.assertIn("반환값은 `rax`입니다. [L006]", result["message"])
         self.assertNotIn("[L001]", result["message"])
         self.agent.model.chat.assert_not_called()
+
+    @staticmethod
+    def branch(line, source, true, false, condition="ready"):
+        return {"line": line, "condition": condition, "source": source, "pc": source,
+                "true": {"target": true, "status": "resolved"}, "false": {"target": false, "status": "resolved"}}
+
+    @staticmethod
+    def block(start, terminator, lines=(), next_block=None):
+        return {"start": start, "end": hex(int(start, 16) + 1), "terminator": terminator, "lines": list(lines),
+                "next": {"kind": terminator, "target": next_block, "status": "resolved"} if next_block else None}
+
+    def test_explicit_and_generic_flow_walk_both_arms_and_stop_at_a_loop_or_next_branch(self):
+        flow = {"branches": [self.branch(6, "0x10", "0x20", "0x30"), self.branch(13, "0x30", "0x40", "0x50")],
+                "blocks": [self.block("0x20", "jump", [{"line": 681, "text": "runtime.morestack_noctxt()",
+                                                          "callee": "runtime.morestack_noctxt"}], "0x10"),
+                           self.block("0x30", "conditional_jump", [{"line": 7, "text": "rax = flag.(*FlagSet).String()",
+                                                                     "callee": "flag.(*FlagSet).String"}])]}
+        result = detail(code_flow=flow)
+        capture(self.agent, result)
+        for question in ("L006 참·거짓 경로 보여 줘", "6번 줄 분기 흐름 알려 줘", "의사코드 흐름이 어떻게 돼?"):
+            with self.subTest(question=question):
+                value = answer(self.agent, question)
+                message = value["message"]
+                for phrase in ("- 참일 때", "- 거짓일 때", "L681 `runtime.morestack_noctxt` 호출", "`0x10` 블록으로 되돌아",
+                               "L007 `rax`에 `flag.(*FlagSet).String`", "다음 조건 분기 L013"):
+                    self.assertIn(phrase, message)
+                data = result["evidence"]["data"]
+                paths = [fact["path"] for fact in value["facts"]]
+                for fact in value["facts"]:
+                    self.assertEqual(fact["evidence_id"], EVIDENCE_ID)
+                    cited = data
+                    for part in fact["path"].split("/")[1:]:
+                        cited = cited[int(part)] if isinstance(cited, list) else cited[part]
+                self.assertIn("/code_flow/branches/0/true/target", paths)
+                self.assertIn("/code_flow/branches/0/false/target", paths)
+                self.assertIn("/code_flow/blocks/0/lines/0/text", paths)
+                self.assertIn("/code_flow/blocks/0/next/target", paths)
+        self.agent.model.chat.assert_not_called()
+        self.agent.call.assert_not_called()
+
+    def test_flow_separates_native_fallthrough_from_call_and_stops_at_verified_join(self):
+        flow = {"branches": [self.branch(13, "0x10", "0x20", "0x30")],
+                "blocks": [self.block("0x20", "fallthrough", [{"line": 679, "text": "runtime.panicBounds()",
+                                                                 "callee": "runtime.panicBounds"}], "0x21"),
+                           self.block("0x21", "jump", [{"line": 681, "text": "saved = rax"}], "0x40"),
+                           self.block("0x30", "jump", [{"line": 16, "text": "rax = flag.(*FlagSet).Parse()",
+                                                          "callee": "flag.(*FlagSet).Parse"}], "0x40"),
+                           self.block("0x40", "return", [{"line": 25, "text": "return secret_state"}])]}
+        capture(self.agent, detail(code_flow=flow))
+        value = answer(self.agent, "L013 참·거짓 경로 보여 줘")
+        text = value["message"]
+        self.assertIn("L679 `runtime.panicBounds` 호출", text)
+        self.assertIn("CFG `fallthrough`", text)
+        self.assertEqual(text.count("두 경로가 닿는 `0x40`"), 2)
+        self.assertNotIn("L025", text)
+        self.assertNotIn("secret_state", text)
+        self.assertIn("/code_flow/blocks/0/next/kind", [fact["path"] for fact in value["facts"]])
+        self.agent.call.assert_not_called()
+
+    def test_flow_shows_unavailable_body_and_does_not_guess_the_other_arm(self):
+        branch = self.branch(61, "0x10", "0x20", "0x30")
+        branch["false"]["status"] = "unresolved"
+        capture(self.agent, detail(code_flow={"branches": [branch], "blocks": [], "truncated": True}))
+        value = answer(self.agent, "L061 참·거짓 경로 보여 줘")
+        self.assertIn("`0x20`의 블록 본문은 보관한 근거에 없습니다", value["message"])
+        self.assertIn("기록된 대상 `0x30`", value["message"])
+        self.assertIn("연결을 확인할 수 없습니다", value["message"])
+        self.assertIn("일부 블록이나 구문", value["message"])
+        self.assertNotIn("반환으로 끝나는", value["message"])
+        self.agent.model.chat.assert_not_called()
+        self.agent.call.assert_not_called()

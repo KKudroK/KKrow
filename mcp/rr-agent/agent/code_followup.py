@@ -13,11 +13,13 @@ _EXPLAIN = re.compile(
     r"무슨(?:뜻|의미)(?:이야|이죠|이니|인가요|인지(?:설명해줘|알려줘))?"
     r"|(?:무슨|어떤)(?:일|역할|동작)(?:을)?(?:해|하니|하나요|하는지(?:설명해줘|알려줘)?)"
     r"|(?:뭐해|뭘해|뭐하는(?:코드야|거야)|(?:뭐|뭘)하는지(?:설명해줘|알려줘)?|어떻게동작해|설명(?:해줘|해봐|해주세요|해)?)"
-    r"|(?:제어)?흐름(?:이|은|을)?(?:어떻게돼|어떤지알려줘|보여줘|설명해줘|설명해주세요)"
+    r"|(?:제어|분기)?흐름(?:이|은|을)?(?:어떻게돼|어떤지알려줘|보여줘|설명해줘|설명해주세요)"
 )
 _EVIDENCE_ID = re.compile(r"E-[a-f0-9]{16}")
-_LINE = re.compile(r"^(?:이(?:함수|코드|의사코드)|의사코드)?(?:l0*(?P<label>[1-9][0-9]{0,2})|(?P<num>[1-9][0-9]{0,2})(?:번)?(?:째)?줄)(?:은|는|이|가|의|을|를|에서)?(?P<request>.*)$", re.I)
+_LINE = re.compile(r"^(?:이(?:함수|코드|의사코드)|의사코드)?(?:l0*(?P<label>[1-9][0-9]{0,4})|(?P<num>[1-9][0-9]{0,4})(?:번)?(?:째)?줄)(?:은|는|이|가|의|을|를|에서)?(?P<request>.*)$", re.I)
 _LINE_EXPLAIN = re.compile(r"(?:무슨일(?:을)?해|어떤동작(?:을)?해|무슨(?:뜻|의미)(?:이야|인가요)?|뭐야|뭐해|뭘해|뭐하는거야|어디에대입(?:해|하니|하나요)|(?:동작|뜻|내용)?(?:설명해줘|설명해|설명해주세요|알려줘|보여줘))")
+_BRANCH_REQUEST = re.compile(r"(?:(?:참[·/과와]?거짓|양쪽|두)(?:분기)?(?:경로|흐름)|(?:조건)?분기(?:경로|흐름)?)(?:을|를)?(?:보여줘|설명해줘|설명해주세요|알려줘|어떻게돼)")
+_ADDRESS = re.compile(r"0x[0-9a-fA-F]{1,16}")
 _VARIABLE = r"[A-Za-z_$][\w$]*(?:(?:\.[A-Za-z_$][\w$]*)|(?:\[[^\[\]{};]+\]))*"
 _ASSIGN = re.compile(rf"^(?:(?:let(?:\s+mut)?\s+)|(?:[A-Za-z_][\w:<>]*\s+){{0,3}})(?P<dest>\*?\s*{_VARIABLE}(?:\s*,\s*{_VARIABLE})*)(?:\s*:\s*[A-Za-z0-9_&*<>, :]+)?\s*(?::=|=(?!=))\s*(?P<rhs>.+)$")
 _INLINE_IF = re.compile(r"^if\s+(?P<cond>.+?)\s+(?P<brace>\{\s*)?goto\s+(?P<target>loc_[0-9a-fA-F]+)(?:\s*;)?\s*(?P<close>\})?$")
@@ -29,6 +31,8 @@ _MAX_SOURCE_BYTES = 6500
 _MAX_LINE_BYTES = 240
 _MAX_GROUPS = 3
 _MAX_GROUP_LINES = 3
+_MAX_PATH_BLOCKS = 4
+_MAX_ARM_LINES = 4
 _NO_SOURCE = "직전 화면에서 의사코드가 있는 함수 하나를 확인해야 합니다. 함수 후보가 여러 개면 번호를 골라 의사코드를 먼저 열어 주세요."
 _LIMIT = "메모리에서 복원된 의사코드의 해석입니다. 실제 실행·성공 여부는 행위나 세션 근거로 확인해야 합니다."
 
@@ -45,6 +49,7 @@ class _Source:
     partial: bool
     lines: tuple[tuple[int, str], ...]
     operations: tuple[_Operation, ...]
+    flow: dict | None
 
 
 @dataclass(frozen=True)
@@ -212,6 +217,7 @@ def capture(agent, result: dict) -> None:
         name=clean(unit.get("name") or unit["unit_id"], 100), process=clean(unit.get("comm") or "", 64),
         node=clean(unit.get("node_id") or "", 100), pid=pid if type(pid) is int and pid > 0 else None,
         partial=partial, lines=lines, operations=_operations(lines, data),
+        flow=data["code_flow"] if isinstance(data.get("code_flow"), dict) and data.get("mode") != "machine_listing" else None,
     )
 
 
@@ -243,19 +249,171 @@ def _groups(operations, *, flow):
     return sorted(chosen, key=lambda group: group[0].line)
 
 
+def _address(value):
+    return hex(int(value, 16)) if isinstance(value, str) and _ADDRESS.fullmatch(value) else None
+
+
+def _records(data, key):
+    rows = data.get(key)
+    return ((index, row) for index, row in enumerate(rows) if isinstance(row, dict)) if isinstance(rows, list) else ()
+
+
+def _flow_text(value):
+    if not isinstance(value, str):
+        return ""
+    shown = code_text(value).replace("<|", "< |").strip()
+    encoded = shown.encode("utf-8")
+    if len(encoded) > _MAX_LINE_BYTES:
+        return encoded[:_MAX_LINE_BYTES - 3].decode("utf-8", errors="ignore") + "…"
+    return shown
+
+
+def _trace(blocks, next_branches, branch_source, edge, edge_path):
+    """Follow verified, same-unit single hops in the retained projection."""
+    steps = []
+    visited = {branch_source}
+    while len(steps) < _MAX_PATH_BLOCKS:
+        address = _address(edge.get("target"))
+        if edge.get("status") != "resolved" or address is None:
+            # The edge status, not a syntactically valid address, authorizes a hop.
+            stop = {"external": "이 함수 밖 대상이라 따라가지 않았습니다.",
+                    "ambiguous": "다음 블록을 하나로 확정할 수 없습니다."}.get(edge.get("status"),
+                    "다음 블록의 연결을 확인할 수 없습니다.")
+            if address is not None:
+                stop = f"기록된 대상 {_backtick(address)}. " + stop
+            field = "status" if "status" in edge else "target" if "target" in edge else None
+            return steps, stop, edge_path + "/" + field if field else None
+        if address in visited:
+            return steps, f"{_backtick(address)} 블록으로 되돌아가는 경로입니다. 순환 지점에서 멈췄습니다.", edge_path + "/target"
+        visited.add(address)
+        if not blocks.get(address):
+            return steps, f"{_backtick(address)}의 블록 본문은 보관한 근거에 없습니다.", edge_path + "/target"
+        index, block = blocks[address]
+        prefix = f"/code_flow/blocks/{index}"
+        steps.append((address, prefix, block, edge_path, edge.get("kind")))
+        terminator = block.get("terminator")
+        if terminator == "conditional_jump":
+            next_branch = next_branches.get(address)
+            if next_branch:
+                index, row = next_branch
+                return steps, f"다음 조건 분기 L{row['line']:03d}에서 멈췄습니다.", f"/code_flow/branches/{index}/line"
+            return steps, "다음 조건 분기에서 멈췄습니다.", prefix + "/terminator"
+        if terminator == "return":
+            return steps, "반환으로 끝나는 블록에서 멈췄습니다.", prefix + "/terminator"
+        edge = block.get("next")
+        if not isinstance(edge, dict) or edge.get("kind") not in ("jump", "fallthrough"):
+            stop = {"tail_call": "함수 밖으로 이어지는 꼬리 호출에서 멈췄습니다.",
+                    "indirect_jump": "간접 분기의 다음 블록을 확정할 수 없습니다.",
+                    "trap": "트랩으로 끝나는 블록에서 멈췄습니다."}.get(terminator, "검증된 후속 블록이 없습니다.")
+            return steps, stop, prefix + "/terminator" if isinstance(terminator, str) else prefix + "/start"
+        edge_path = prefix + "/next"
+    return steps, "표시할 블록 수에 도달했습니다.", None
+
+
+def _walk_arm(name, trace, join):
+    steps, stop, stop_path = trace
+    rendered, paths = [], []
+    remaining = _MAX_ARM_LINES
+    for address, prefix, block, edge_path, kind in steps:
+        entry = edge_path + "/target"
+        paths.append(entry)
+        if address == join:
+            stop, stop_path = f"두 경로가 닿는 {_backtick(address)}에서 멈췄습니다.", entry
+            break
+        via = f" · CFG {_backtick(kind)}" if kind in ("jump", "fallthrough") else ""
+        if via:
+            paths.append(edge_path + "/kind")
+        rendered.append(f"  - 블록 {_backtick(address)}{via}")
+        for index, row in _records(block, "lines"):
+            text, line = _flow_text(row.get("text")), row.get("line")
+            if remaining == 0:
+                break
+            if not text or type(line) is not int or line < 1:
+                continue
+            op = _operation(line, text, row)
+            rendered.append(f"    - L{line:03d} {op.description if op else _backtick(text)}")
+            paths.append(f"{prefix}/lines/{index}/text")
+            remaining -= 1
+    rendered.append(f"  - {stop}")
+    if stop_path:
+        paths.append(stop_path)
+    return [f"- {name}일 때", *rendered], paths
+
+
+def _branch_answer(source, selected_line):
+    flow = source.flow or {}
+    branches = [(index, row) for index, row in _records(flow, "branches")
+                if type(row.get("line")) is int and row["line"] > 0 and _address(row.get("source"))
+                and _flow_text(row.get("condition")) and isinstance(row.get("true"), dict) and isinstance(row.get("false"), dict)]
+    if selected_line is not None:
+        branches = [(index, row) for index, row in branches if row["line"] == selected_line]
+    if not branches:
+        return None
+    if selected_line is not None and len(branches) != 1:
+        return None  # Multiple native branches cannot be identified by this line alone.
+    index, branch = min(branches, key=lambda pair: pair[1]["line"])
+    blocks = {}
+    for block_index, row in _records(flow, "blocks"):
+        address = _address(row.get("start"))
+        if address:
+            blocks[address] = (block_index, row) if address not in blocks else None
+    next_branches = {_address(row["source"]): (i, row) for i, row in _records(flow, "branches")
+                     if _address(row.get("source")) and type(row.get("line")) is int and row["line"] > 0}
+    prefix = f"/code_flow/branches/{index}"
+    paths = [prefix + "/line", prefix + "/condition"]
+    traces = []
+    for arm in ("true", "false"):
+        edge, edge_path = branch[arm], f"{prefix}/{arm}"
+        if _address(edge.get("target")):
+            paths.append(edge_path + "/target")
+        traces.append(_trace(blocks, next_branches, _address(branch["source"]), edge, edge_path))
+    reached = [{step[0]: pos for pos, step in enumerate(trace[0])} for trace in traces]
+    common = reached[0].keys() & reached[1].keys()
+    join = min(common, key=lambda address: (max(r[address] for r in reached), sum(r[address] for r in reached), address)) if common else None
+    rendered = [f"L{branch['line']:03d} 조건 {_backtick(_flow_text(branch['condition']))}의 복원된 정적 경로입니다."]
+    for name, trace in zip(("참", "거짓"), traces):
+        lines, refs = _walk_arm(name, trace, join)
+        rendered.extend(lines)
+        paths.extend(refs)
+    if flow.get("truncated") is True:
+        rendered.append("보관한 분기 자료는 일부 블록이나 구문으로 제한됩니다.")
+        paths.append("/code_flow/truncated")
+    return rendered, paths
+
+
+def _response(source, body, paths):
+    location = " · ".join(part for part in (source.process, f"PID {source.pid}" if source.pid else "", source.node) if part)
+    heading = f"{source.name} [{source.evidence_id}]" + (f" · {location}" if location else "")
+    rendered = [heading, *body]
+    if source.partial:
+        rendered.append("복원하거나 표시한 일부 줄을 기준으로 했습니다.")
+    rendered.append(_LIMIT)
+    return {"status": "ok", "answer_node": "fixed", "answer_mode": "code_followup",
+            "unit_id": source.unit_id, "evidence_ids": [source.evidence_id],
+            "facts": [{"evidence_id": source.evidence_id, "path": path} for path in dict.fromkeys(paths)],
+            "message": "\n".join(rendered)}
+
+
 def answer(agent, question: str) -> dict | None:
     """Handle explicit immediate references without invoking rrudrok or CodeAct."""
     q = re.sub(r"\s+", "", question.strip().rstrip("?!.？。"))
     selected_line = None
-    if (line_match := _LINE.fullmatch(q)) and _LINE_EXPLAIN.fullmatch(line_match["request"]):
-        selected_line = int(line_match["label"] or line_match["num"])
-    else:
+    wants_paths = False
+    if line_match := _LINE.fullmatch(q):
+        request = line_match["request"]
+        wants_paths = bool(_BRANCH_REQUEST.fullmatch(request))
+        if wants_paths or _LINE_EXPLAIN.fullmatch(request):
+            selected_line = int(line_match["label"] or line_match["num"])
+    if selected_line is None:
         subject = _SUBJECT.match(q)
         if not subject or not _EXPLAIN.fullmatch(q[subject.end():]):
             return None
+        wants_paths = "흐름" in q
     source = getattr(agent, "_code_followup", None)
     if source is None or source.run_id != agent.state.get("run_id"):
         return {"status": "clarification", "message": _NO_SOURCE}
+    if (wants_paths or selected_line is not None) and (branch := _branch_answer(source, selected_line)):
+        return _response(source, *branch)
 
     if selected_line is not None:
         by_line = dict(source.lines)
@@ -266,9 +424,7 @@ def answer(agent, question: str) -> dict | None:
     else:
         groups = _groups(source.operations, flow="흐름" in q)
         excerpts = [(n, line) for n, line in source.lines if line.strip()][:3]
-    location = " · ".join(part for part in (source.process, f"PID {source.pid}" if source.pid else "", source.node) if part)
-    heading = f"{source.name} [{source.evidence_id}]" + (f" · {location}" if location else "")
-    rendered = [heading]
+    rendered = ["보관한 근거로는 참·거짓 분기 경로를 확인할 수 없습니다."] if wants_paths else []
     if groups:
         rendered.extend(f"- {group[0].description} [{', '.join(op.key for op in group)}]" for group in groups)
         numbers = [op.line for group in groups for op in group]
@@ -276,10 +432,4 @@ def answer(agent, question: str) -> dict | None:
         rendered.append("선택한 줄에서 설명할 동작을 구분하기 어렵습니다. 복원 화면의 해당 줄입니다.")
         rendered.extend(f"- L{number:03d} {_backtick(line.lstrip())}" for number, line in excerpts)
         numbers = [number for number, _ in excerpts]
-    if source.partial:
-        rendered.append("복원하거나 표시한 일부 줄을 기준으로 했습니다.")
-    rendered.append(_LIMIT)
-    return {"status": "ok", "answer_node": "fixed", "answer_mode": "code_followup",
-            "unit_id": source.unit_id, "evidence_ids": [source.evidence_id],
-            "facts": [{"evidence_id": source.evidence_id, "path": f"/pseudocode/{n - 1}"} for n in numbers],
-            "message": "\n".join(rendered)}
+    return _response(source, rendered, [f"/pseudocode/{n - 1}" for n in numbers])

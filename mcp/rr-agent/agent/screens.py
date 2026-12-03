@@ -313,6 +313,13 @@ def display_rows(envelope: dict) -> list[tuple[str, dict]]:
     return rows[:ROWS]
 
 
+def visible_pod_names(evidence) -> frozenset[str]:
+    """Pod labels from the same bounded rows the answer can show."""
+    envelopes = evidence if isinstance(evidence, list) else [evidence]
+    return frozenset(label for env in envelopes for _, row in display_rows(env)
+                     for prefix in ("", "src_", "dst_", "origin_") if (label := pod_label(row, prefix)))
+
+
 def row_target(view: str, kind: str, row: dict) -> dict:
     """What a numbered row points at, for #n: its pod (by UID when known), and
     for a function row the function itself (cells/query_fixed.py)."""

@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from .audit import AuditStore
+from .code_flow import project_code_flow
 from .config import Config, confined, identifier
 from .digest import ALL_POD_LISTS, POD_LISTS, order, page, pod_label, pod_part, shown_lists, summarize
 from .rrudrok_cli import CLIError, GLOBAL_FILTERS, RrudrokCLI, error_text, option_arguments, selector
@@ -721,7 +722,7 @@ class Service:
         callers=[e.get("caller_name") for e in detail.get("incoming_edges") or [] if isinstance(e,dict) and isinstance(e.get("caller_name"),str)]
         keep=("unit_id","name","comm","node_id","host_pid","pod_name","pod_namespace","pod_uid","module_path","kind","dialect","start_addr","end_addr",
               "source_file","source_line","status")
-        return {"unit":{k:unit.get(k) for k in keep if unit.get(k) is not None},
+        compact = {"unit":{k:unit.get(k) for k in keep if unit.get(k) is not None},
                 "status":flow.get("status"),"mode":flow.get("pseudocode_mode"),"instruction_count":flow.get("instruction_count"),
                 "pseudocode":lines,"pseudocode_lines":len(every),
                 "code_sites":cls._code_sites(flow, lines),
@@ -729,6 +730,9 @@ class Service:
                 "literals":[l[:80] for l in literals[:12]],"literal_count":len(literals),
                 "callers":list(dict.fromkeys(callers))[:8],"incoming":len(detail.get("incoming_edges") or []),
                 "issues":[str(i)[:120] for i in (flow.get("issues") or [])[:4]]}
+        if code_flow := project_code_flow(flow, every, visible=len(lines)):
+            compact["code_flow"] = code_flow
+        return compact
 
     @staticmethod
     def _code_sites(flow, lines):

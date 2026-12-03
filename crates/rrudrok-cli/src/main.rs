@@ -59,7 +59,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Analyze a memory dump or open a saved result with local Ollama and MCP
+    /// Analyze a memory dump or open a saved result with Ollama and MCP
     #[command(long_flag = "mcp")]
     Mcp(mcp::Chat),
     /// Create an editable input bundle (existing files are preserved)
