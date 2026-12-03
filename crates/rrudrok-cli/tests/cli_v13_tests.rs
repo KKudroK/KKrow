@@ -1,4 +1,4 @@
-//! End-to-end Schema v13 CLI & MCP-friendliness integration tests for `rrudrok`.
+//! End-to-end Schema v13 CLI & MCP-friendliness integration tests for `kkrow`.
 //!
 //! Verifies:
 //! 1. `analyze --help` exposes zero compression flags and zero legacy `replay`/`mitre`/`control-sockets`/`share-host` commands.
@@ -28,7 +28,7 @@ use std::process::Command;
 use tempfile::TempDir;
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_rrudrok")
+    env!("CARGO_BIN_EXE_kkrow")
 }
 
 #[test]
@@ -270,6 +270,14 @@ fn help_exposes_no_compression_or_legacy_commands() {
     let top = Command::new(bin()).arg("--help").output().unwrap();
     assert!(top.status.success());
     let top_txt = String::from_utf8_lossy(&top.stdout);
+    for example in [
+        "kkrow init case.json",
+        "kkrow analyze --case case.json -o result",
+        "kkrow use result && kkrow show summary",
+        "kkrow mcp",
+    ] {
+        assert!(top_txt.contains(example), "Missing help example: {example}");
+    }
     assert!(!top_txt.to_ascii_lowercase().contains("replay"));
     assert!(!top_txt.to_ascii_lowercase().contains("mitre"));
 

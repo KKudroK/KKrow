@@ -1,4 +1,4 @@
-//! Command-line entrypoint for `rrudrok` (`init`, `use`, `analyze`, `show`).
+//! Command-line entrypoint for `kkrow` (`init`, `use`, `analyze`, `show`, `mcp`).
 
 mod analysis_progress;
 mod mcp;
@@ -24,10 +24,10 @@ use std::time::Instant;
 
 #[derive(Parser)]
 #[command(
-    name = "rrudrok",
+    name = "kkrow",
     version,
     about = "Kubernetes memory forensics",
-    after_help = "Start:   rrudrok init case.json\nAnalyze: rrudrok analyze --case case.json -o result\nBrowse:  rrudrok use result && rrudrok show summary\nChat:    rrudrok --mcp"
+    after_help = "Start:   kkrow init case.json\nAnalyze: kkrow analyze --case case.json -o result\nBrowse:  kkrow use result && kkrow show summary\nChat:    kkrow mcp"
 )]
 struct Cli {
     #[arg(long, global = true, help = "Emit machine-readable JSON")]
@@ -460,7 +460,7 @@ fn entry() {
 fn main() {
     // Match Linux's 8 MiB stack size on platforms (like Windows) with a 1 MiB default main stack.
     let handle = std::thread::Builder::new()
-        .name("rrudrok-main".into())
+        .name("kkrow-main".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(entry);
     match handle {

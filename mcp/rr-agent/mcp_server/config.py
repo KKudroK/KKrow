@@ -48,11 +48,11 @@ class Config:
         base = source.parent
         defaults = dict(dumps="data/dumps", runs="data/runs", reports="data/reports", state="data/state")
         defaults.update(raw.get("paths", {}))
-        paths = {k: (base / v).resolve() for k, v in defaults.items() if k != "rrudrok"}
-        executable = raw.get("paths", {}).get("rrudrok", "rrudrok")
+        paths = {k: (base / v).resolve() for k, v in defaults.items() if k not in ("kkrow", "rrudrok")}
+        executable = defaults.get("kkrow", defaults.get("rrudrok", "rrudrok"))
         if "/" in executable or "\\" in executable:
             executable = str((base / executable).resolve())
-        paths["rrudrok"] = executable
+        paths["kkrow"] = paths["rrudrok"] = executable
         roots = [paths[k] for k in ("dumps", "runs", "reports", "state")]
         for i, a in enumerate(roots):
             for b in roots[i + 1:]:

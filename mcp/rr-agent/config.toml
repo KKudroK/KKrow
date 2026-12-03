@@ -2,7 +2,8 @@
 [paths]
 # Optional: path to the rr-agent executable, relative to this file or absolute.
 # agent = "./venv/Scripts/rr-agent.exe"
-rrudrok = "rrudrok"
+# Use the kkrow binary on PATH. Both rrudrok and kkrow are accepted as keys.
+rrudrok = "kkrow"
 dumps = "./data/dumps"
 runs = "./data/runs"
 reports = "./data/reports"
@@ -47,7 +48,7 @@ output_bytes = 4096
 # Existing layouts: explicitly register the real case.json; no copying dumps.
 # [cases.worker-a]
 # case_file = "/evidence/trial/W1/case.json"
-# Existing result directories are read only through rrudrok show.
+# Existing result directories are read only through kkrow show.
 # [runs.previous-w1]
 # path = "/home/ubuntu/result-manual-20261120T042357Z"
 
