@@ -36,14 +36,9 @@ struct Cli {
     #[arg(long, global = true, help = "Suppress informational output")]
     quiet: bool,
 
-    #[arg(
-        long,
-        global = true,
-        default_value = "auto",
-        value_parser = ["auto", "always", "never"],
-        help = "Terminal color mode"
-    )]
-    color: String,
+    // Existing analyzer clients pass --color never to request plain output.
+    #[arg(long, global = true, hide = true, value_parser = ["auto", "always", "never"])]
+    color: Option<String>,
 
     #[arg(
         long,
@@ -407,10 +402,13 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: Colorizer)
 
 fn run(cli: Cli) -> Result<()> {
     terminal::configure(cli.width);
-    let col = Colorizer::from_mode(&cli.color);
+    let col = Colorizer::from_mode(cli.color.as_deref().unwrap_or("auto"));
 
     match cli.command {
-        Commands::Mcp(chat) => mcp::launch(chat, cli.json, cli.quiet, &cli.color),
+        Commands::Mcp(chat) => {
+            anyhow::ensure!(cli.color.is_none(), "--color is not supported in MCP mode.");
+            mcp::launch(chat, cli.json, cli.quiet)
+        }
         Commands::Init { path } => {
             workspace::init_case(&path)?;
             if cli.json {

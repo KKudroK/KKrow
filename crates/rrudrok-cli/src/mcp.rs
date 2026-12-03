@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Args, ValueEnum};
+use clap::Args;
 use serde::Deserialize;
 use std::env;
 use std::ffi::OsString;
@@ -21,17 +21,6 @@ pub struct Chat {
     /// Ask one question and exit
     #[arg(long)]
     once: Option<String>,
-    // Older launchers may still supply appearance flags. Keep the MCP help focused on inputs.
-    #[arg(long, value_enum, default_value = "compact", hide = true)]
-    mascot: MascotSize,
-    #[arg(id = "color", long = "color", hide = true, value_parser = ["auto", "always", "never"])]
-    legacy_color: Option<String>,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum MascotSize {
-    Compact,
-    Full,
 }
 
 fn default_config() -> Result<PathBuf> {
@@ -58,18 +47,8 @@ fn default_config() -> Result<PathBuf> {
     Ok(path)
 }
 
-#[derive(Deserialize)]
-struct Art {
-    ansi_halfblock_lines: Frames,
-}
-
-#[derive(Deserialize)]
-struct Frames {
-    idle: [String; 6],
-}
-
 #[cfg(windows)]
-fn terminal_supports_mascot_color() -> bool {
+fn enable_console_colors() {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Console::{
         GetConsoleMode, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
@@ -79,76 +58,26 @@ fn terminal_supports_mascot_color() -> bool {
     let mut mode = 0;
     // SAFETY: stdout owns this handle, and mode is a writable DWORD.
     unsafe {
-        GetConsoleMode(handle, &mut mode) != 0
-            && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0
-                || SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0)
+        if GetConsoleMode(handle, &mut mode) != 0 && mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0
+        {
+            SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
     }
 }
 
-#[cfg(not(windows))]
-fn terminal_supports_mascot_color() -> bool {
-    matches!(env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"))
-        || env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb")
-}
-
-fn banner(out: &mut impl Write, color: bool, size: MascotSize) -> Result<()> {
-    let title = if color {
-        "\x1b[1;38;2;77;163;255mrrudrok  /  MCP\x1b[0m"
-    } else {
-        "rrudrok  /  MCP"
-    };
-    let description = "Kubernetes memory forensics";
-    let backend = "Ollama  ·  MCP over stdio";
+fn banner(out: &mut impl Write) -> Result<()> {
+    let rows: [String; 5] =
+        serde_json::from_str(include_str!("../assets/rrudrok_mascot_compact.json"))?;
+    let labels = [
+        "",
+        "\x1b[1;38;2;77;163;255mrrudrok  /  MCP\x1b[0m",
+        "Kubernetes memory forensics",
+        "",
+        "Ollama  ·  MCP over stdio",
+    ];
     writeln!(out)?;
-    match (size, color) {
-        (MascotSize::Compact, true) => {
-            let rows: [String; 5] =
-                serde_json::from_str(include_str!("../assets/rrudrok_mascot_compact.json"))?;
-            for (row, label) in rows.iter().zip(["", title, description, "", backend]) {
-                writeln!(out, "  {row}   {label}")?;
-            }
-        }
-        (MascotSize::Full, true) => {
-            let art: Art =
-                serde_json::from_str(include_str!("../assets/rrudrok_mascot_a_sky_spec.json"))?;
-            for (row, label) in
-                art.ansi_halfblock_lines
-                    .idle
-                    .iter()
-                    .zip(["", title, description, "", backend, ""])
-            {
-                writeln!(out, "  {row}\x1b[0m   {label}")?;
-            }
-        }
-        (MascotSize::Compact, false) => {
-            for (row, label) in [
-                "╭──┬──────┬──╮",
-                "│  │      │  │",
-                "│  │ ▪  ▪ │  │",
-                "│  │      │  │",
-                "╰▀▀┴──────┴▀▀╯",
-            ]
-            .iter()
-            .zip(["", title, description, "", backend])
-            {
-                writeln!(out, "  {row}   {label}")?;
-            }
-        }
-        (MascotSize::Full, false) => {
-            for (row, label) in [
-                "╭────┬──────────┬────╮",
-                "│    │          │    │",
-                "│    │  ▪    ▪  │    │",
-                "│    │          │    │",
-                "╰────┴──────────┴────╯",
-                "  ▀▀              ▀▀  ",
-            ]
-            .iter()
-            .zip(["", title, description, "", backend, ""])
-            {
-                writeln!(out, "  {row}   {label}")?;
-            }
-        }
+    for (row, label) in rows.iter().zip(labels) {
+        writeln!(out, "  {row}   {label}")?;
     }
     writeln!(out)?;
     Ok(())
@@ -182,8 +111,7 @@ fn agent_executable(config: &Path, override_path: Option<OsString>) -> Result<Os
     Ok(OsString::from("rr-agent"))
 }
 
-pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
-    let color = chat.legacy_color.as_deref().unwrap_or(color);
+pub fn launch(chat: Chat, json: bool, quiet: bool) -> Result<()> {
     anyhow::ensure!(
         !json || chat.once.is_some(),
         "Use --once QUESTION with --json in MCP mode."
@@ -220,12 +148,11 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
     command
         .env("PATH", path)
         .env("PYTHONUTF8", "1")
+        .env_remove("NO_COLOR")
         .env_remove("RRUDROK_MCP_BANNER")
         .arg("--mcp")
         .arg("--config")
-        .arg(config)
-        .arg("--color")
-        .arg(color);
+        .arg(config);
     if let Some(run) = chat.run {
         command.arg("--run").arg(run);
     }
@@ -238,11 +165,10 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
     if let Some(question) = chat.once {
         command.arg("--once").arg(question);
     } else if !json && !quiet {
-        let capable = color != "never"
-            && (color == "always" || env::var_os("NO_COLOR").is_none())
-            && terminal_supports_mascot_color();
+        #[cfg(windows)]
+        enable_console_colors();
         let mut rendered = Vec::new();
-        banner(&mut rendered, capable || color == "always", chat.mascot)?;
+        banner(&mut rendered)?;
         let banner_text = String::from_utf8(rendered)?;
         let mut output = std::io::stdout().lock();
         output.write_all(banner_text.as_bytes())?;
@@ -261,17 +187,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn draws_the_character_with_and_without_terminal_color() {
-        for size in [MascotSize::Compact, MascotSize::Full] {
-            for color in [false, true] {
-                let mut output = Vec::new();
-                banner(&mut output, color, size).unwrap();
-                let text = String::from_utf8(output).unwrap();
-                assert_eq!(text.contains('\x1b'), color);
-                assert!(text.contains(if color { "▀" } else { "▪" }));
-                assert!(text.contains("Kubernetes memory forensics"));
-            }
-        }
+    fn draws_the_five_row_sky_blue_mascot() {
+        let mut output = Vec::new();
+        banner(&mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let rows: Vec<_> = text.lines().filter(|row| !row.is_empty()).collect();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|row| row.starts_with("  \x1b[")));
+        assert!(rows[0].contains("48;2;20;77;158m▀"));
+        assert!(rows[2].contains('▀'));
+        assert!(text.contains("Kubernetes memory forensics"));
     }
 
     #[test]

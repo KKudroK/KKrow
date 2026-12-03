@@ -26,7 +26,7 @@
 | `rrudrok analyze` | 단일·다중 노드 덤프를 분석해 독립 실행 가능한 Schema v13 `analysis.db` 생성 (내부 자동 LZ4 압축, 별도 압축 옵션 없음) | `--case <FILE>`, `-o/--out <DIR>`, `--check-inputs`, `--verify-hashes`, `--skip-aead-core-scan`, `--timeout <SEC>`, `--kernel-dump`, `--isf`, `--pod-manifest`, `--pod-core-dir`, `--container-core-manifest`, `--daemon-core`, `--control-socket-path` |
 | `rrudrok show [SUBCOMMAND]` | 저장된 Schema v13 증거·복원 코드·행위 프로비넌스를 읽기 전용으로 조회 (하위 명령 생략 시 `summary`) | 아래 공통 옵션 및 43개 하위 명령 참고 |
 
-전역 출력 옵션(모든 명령 공통): `--json`, `--quiet`, `--color <auto|always|never>`, `--width <40..500>`
+공통 출력 옵션은 `--json`, `--quiet`, `--width <40..500>`이다. `rrudrok --mcp` 대화창을 열면 하늘색 캐릭터가 표시된다.
 
 - `--skip-aead-core-scan`: Pod Core 전체의 정렬 간격 AEAD 암호문 탐색만 생략한다. 페이지 캐시·포인터 기반 암호문 검사, 세션, 자격 증명, 행위 분석은 그대로 수행한다.
 
