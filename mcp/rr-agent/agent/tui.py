@@ -38,7 +38,7 @@ THEME = Style.from_dict({
     "debug": "bold #111827 bg:#F59E0B", "live": "bold #0B1320 bg:#34D399",
     "ready": "#34D399", "amber": "bold #FBBF24", "hint": "#7DD3FC",
     "card": "bg:#0F1724 #CBD5E1", "card-border": "#2C4466",
-    "question": "bg:#172334 #F8FAFC", "you": "bold bg:#4DA3FF #0B111A",
+    "question": "bg:#172334 #F8FAFC",
     "author": "bold #E2E8F0", "reply": "#F1F5F9", "evidence": "#E2E8F0", "rail": "#273850", "rule": "#1C293B",
     "answer": "bold #7DD3FC bg:#132B45", "clarify": "bold #FDE68A bg:#3B2B0F",
     "error": "bold #FCA5A5 bg:#3F161D", "notice": "bold #6EE7B7 bg:#0E3328",
@@ -87,9 +87,10 @@ def display_width(text: str) -> int:
     return sum(_cell(char) for char in _plain(text))
 
 
-def _wrapped(fragments, width):
+def _wrapped(fragments, width, *, first_width=None):
     """Wrap styled cells, preferring word boundaries; keep styling across a break."""
     width = max(1, width)
+    limit = width if first_width is None else max(1, first_width)
     row, used, boundary = [], 0, 0
 
     def pack(cells):
@@ -100,12 +101,14 @@ def _wrapped(fragments, width):
         for char in text:
             if char == "\n":
                 yield pack(row)
+                limit = width
                 row, used, boundary = [], 0, 0
                 continue
             size = _cell(char)
-            if used and used + size > width:
+            if used and used + size > limit:
                 cut = boundary or len(row)
                 yield pack(row[:cut])
+                limit = width
                 row = row[cut:]
                 used = sum(n for _, _, n in row)
                 boundary = 0
@@ -208,11 +211,22 @@ def welcome_lines(cols, *, debug, version="1.0.1", mascot=FALLBACK_MASCOT, offli
 
 
 def question_lines(text, timestamp, cols):
-    width = max(1, min(MAX_BLOCK_WIDTH, cols - 4) - 3)  # Reserve three cells for "┃  ".
-    head = _sides([("class:you", " YOU ")], [("class:muted", timestamp + " ")], width)
-    body = [[("", row)] for row in wrap_display_lines(text, width)]
-    return [[("", "  "), ("class:question class:brand", "┃  ")] + _fit(row, width, "class:question")
-            for row in [head] + body]
+    width = max(0, min(MAX_BLOCK_WIDTH, cols - 4))
+    prompt = "┃  ❯ "[:width]
+    room = width - len(prompt)
+    clock = timestamp + " "
+    clock_width = display_width(clock)
+    # Leave at least eight cells for the question and two before the clock.
+    show_clock = bool(timestamp) and room >= 8 + 2 + clock_width
+    first_room = room - clock_width if show_clock else room
+    rows = _wrapped([("", _plain(text))], room, first_width=first_room - (2 if show_clock else 0))
+
+    accent = "class:question class:brand"
+    first = [("", "  "), (accent, prompt)] + _fit(next(rows), first_room, "class:question")
+    if show_clock:
+        first.append(("class:question class:muted", clock))
+    continuation = [("", "  "), (accent, "┃    "[:width])]
+    return [first] + [continuation + _fit(row, room, "class:question") for row in rows]
 
 
 def answer_lines(text, tone, elapsed, cols, pods=frozenset()):

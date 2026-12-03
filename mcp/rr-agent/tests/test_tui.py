@@ -88,18 +88,33 @@ class RenderTests(unittest.TestCase):
         self.assertEqual([plain(row)[5:10] for row in lines[2:-2]], art)
 
     def test_question_background_wrap_and_timestamp(self):
-        lines = tui.question_lines("한글 ABC 🙂 " * 8, "09:04:12", 35)
-        self.assertIn(" YOU ", plain(lines[0]))
-        self.assertTrue(plain(lines[0]).endswith("09:04:12 "))
-        self.assertGreater(len(lines), 2)
-        for row in lines:
-            self.assertEqual(tui.display_width(plain(row)), 33)
-            self.assertTrue(plain(row).startswith("  ┃  "))
-            self.assertTrue(all("class:question" in color for color, _ in row[1:]))
-        self.assertTrue(plain(lines[1]).startswith("  ┃  한글"))
-        answer = tui.answer_lines("한글", "ok", None, 35)
-        self.assertEqual(tui.THEME.get_attrs_for_style_str(lines[1][2][0]).bgcolor, "172334")
+        clock = "09:04:12"
+        # The next Korean character needs two cells, but only one is left before the gap.
+        lead = "A" * 95
+        rest = "한" + "b" * 105
+        lines = tui.question_lines(lead + rest + "\n\n끝", clock, 116)
+        self.assertEqual(list(map(plain, lines)), [
+            "  ┃  ❯ " + lead + "   " + clock + " ",
+            "  ┃    " + rest,
+            "  ┃    " + " " * 107,
+            "  ┃    끝" + " " * 105,
+        ])
+        self.assertEqual(lines[0][-1], ("class:question class:muted", clock + " "))
+        for i, row in enumerate(lines):
+            self.assertEqual(row[:2], [("", "  "), ("class:question class:brand", "┃    " if i else "┃  ❯ ")])
+            self.assertEqual(tui.display_width(plain(row)), 114)
+            self.assertNotIn("YOU", plain(row))
+            for color, _ in row[1:]:
+                self.assertIn("class:question", color.split())
+                self.assertEqual(tui.THEME.get_attrs_for_style_str(color).bgcolor, "172334")
+        answer = tui.answer_lines("한글", "ok", None, 116)
         self.assertEqual(tui.THEME.get_attrs_for_style_str(answer[1][1][0]).bgcolor, "0B111A")
+
+    def test_single_line_question_and_narrow_terminal(self):
+        for cols, expected in [(116, "  ┃  ❯ 한글 ABC" + " " * 90 + "09:04:12 "),
+                               (22, "  ┃  ❯ 한글 ABC" + " " * 5)]:
+            with self.subTest(cols=cols):
+                self.assertEqual(list(map(plain, tui.question_lines("한글 ABC", "09:04:12", cols))), [expected])
 
     def test_welcome_questions_and_turn_divider_share_edges(self):
         session = SimpleNamespace(debug=True, offline=False, stdio=True, busy=False,
@@ -114,7 +129,8 @@ class RenderTests(unittest.TestCase):
                 self.assertIn("  ╭" + "─" * (block_width - 2) + "╮", rows)
                 self.assertIn("  " + "─" * block_width, rows)
                 questions = [row for row in rows if row.startswith("  ┃")]
-                self.assertEqual(len(questions), 4)
+                self.assertEqual(len(questions), 2)
+                self.assertEqual([row.rstrip() for row in questions], ["  ┃  ❯ 첫 질문", "  ┃  ❯ 다음 질문"])
                 for row in questions:
                     self.assertEqual(tui.display_width(row[2:]), block_width)
 
@@ -310,6 +326,8 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[-2].text, "안녕, 파드를 보여 줘")
         self.assertTrue(re.search("[가-힣]", messages[-1].text))
         await self.until(lambda: messages[-1].text in self.screen())
+        self.assertIn("┃  ❯ 안녕, 파드를 보여 줘", self.screen())
+        self.assertNotIn("YOU", self.screen())
         self.assertIn("2 turns", self.screen())
         self.pipe.send_text("/clear\r")
         await self.until(lambda: not messages and "0 turns" in self.screen())
