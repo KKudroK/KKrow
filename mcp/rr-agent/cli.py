@@ -136,10 +136,20 @@ class Progress:
         while not self.stopped.wait(2):
             with self.lock:
                 now = self._time()
-                if (self.turn is not None and self.stage and now - self.changed >= self.every
-                        and not self.stage.startswith(("Waiting for ", "Question queued"))):
-                    self.changed = now
-                    self._print(f"  · {now - self.turn:4.0f}초  아직 {self.stage}")
+                if self.turn is None or not self.stage or self.stage.startswith("Question queued"):
+                    continue
+                waiting = self.stage.startswith("Waiting for ")
+                if now - self.changed < (max(60, self.every) if waiting else self.every):
+                    continue
+                self.changed = now
+                detail = self.stage
+                if self.stage.startswith("Waiting for memory"):
+                    from mcp_server.memory import capacity
+                    memory = capacity()
+                    if memory is not None:
+                        detail += f" · {memory.available / (1024**3):.1f} GiB RAM available"
+                self._print(f"  · {now - self.turn:4.0f}초  {detail}")
+
 
     def start(self):
         threading.Thread(target=self.heartbeat, name="rr-agent-progress", daemon=True).start()
@@ -196,6 +206,8 @@ def _case_input(service, value, names):
     path = Path(value).expanduser()
     if path.is_dir():
         path = path / "case.json"
+        if not path.is_file():
+            raise ValueError("No case.json in this folder. Enter the path to the JSON file that lists your dump inputs.")
     if not path.is_file():
         raise ValueError("Unknown dump name or missing case JSON file")
     selected = service.select_case_file(path.resolve())
@@ -205,13 +217,22 @@ def _case_input(service, value, names):
 
 
 def _pick_case(agent, request, read):
-    _display(request)
+    prompt = ("분석할 덤프의 case.json 경로나 그 파일이 든 폴더를 입력하세요.\n"
+              "현재 폴더는 .  ·  찾은 덤프 보기 /list  ·  취소 Enter")
+    _display({**request, "message": prompt})
+    names = request.get("cases", [])
     while True:
         value = read("dump> ").strip()
         if not value or value == "/cancel":
             return {"status": "cancelled", "message": "덤프 선택을 취소했습니다."}
+        if value == "/list":
+            if names:
+                print("\n".join("  " + ", ".join(names[i:i+4]) for i in range(0, len(names), 4)))
+            else:
+                print("No dumps found. Enter the path to your case.json or its folder.")
+            continue
         try:
-            case_id = _case_input(agent.service, value, request["cases"])
+            case_id = _case_input(agent.service, value, names)
         except (ValueError, OSError) as exc:
             print(style.render(safe_text(str(exc)), color=LOOK["color"]))
             continue

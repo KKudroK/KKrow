@@ -21,9 +21,11 @@ pub struct Chat {
     /// Ask one question and exit
     #[arg(long)]
     once: Option<String>,
-    /// Size of the welcome mascot
-    #[arg(long, value_enum, default_value = "compact")]
+    // Older launchers may still supply appearance flags. Keep the MCP help focused on inputs.
+    #[arg(long, value_enum, default_value = "compact", hide = true)]
     mascot: MascotSize,
+    #[arg(id = "color", long = "color", hide = true, value_parser = ["auto", "always", "never"])]
+    legacy_color: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -66,31 +68,47 @@ struct Frames {
     idle: [String; 6],
 }
 
-fn banner(mode: &str, size: MascotSize) -> Result<()> {
-    let color = mode == "always"
-        || (mode == "auto"
-            && std::io::stdout().is_terminal()
-            && env::var_os("NO_COLOR").is_none()
-            && (env::var_os("WT_SESSION").is_some()
-                || matches!(env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"))
-                || env::var("TERM").unwrap_or_default().contains("direct")));
-    if !color {
-        println!("rrudrok  /  MCP\nLocal memory investigation\n");
-        return Ok(());
+#[cfg(windows)]
+fn terminal_supports_mascot_color() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+    };
+    let output = std::io::stdout();
+    let handle = output.as_raw_handle();
+    let mut mode = 0;
+    // SAFETY: stdout owns this handle, and mode is a writable DWORD.
+    unsafe {
+        GetConsoleMode(handle, &mut mode) != 0
+            && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0
+                || SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0)
     }
-    let title = "\x1b[1;38;2;77;163;255mrrudrok  /  MCP\x1b[0m";
+}
+
+#[cfg(not(windows))]
+fn terminal_supports_mascot_color() -> bool {
+    matches!(env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"))
+        || env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb")
+}
+
+fn banner(out: &mut impl Write, color: bool, size: MascotSize) -> Result<()> {
+    let title = if color {
+        "\x1b[1;38;2;77;163;255mrrudrok  /  MCP\x1b[0m"
+    } else {
+        "rrudrok  /  MCP"
+    };
     let description = "Kubernetes memory forensics";
     let backend = "Local Ollama  ·  MCP over stdio";
-    println!();
-    match size {
-        MascotSize::Compact => {
+    writeln!(out)?;
+    match (size, color) {
+        (MascotSize::Compact, true) => {
             let rows: [String; 4] =
                 serde_json::from_str(include_str!("../assets/rrudrok_mascot_compact.json"))?;
             for (row, label) in rows.iter().zip([title, description, "", backend]) {
-                println!("  {row}   {label}");
+                writeln!(out, "  {row}   {label}")?;
             }
         }
-        MascotSize::Full => {
+        (MascotSize::Full, true) => {
             let art: Art =
                 serde_json::from_str(include_str!("../assets/rrudrok_mascot_a_sky_spec.json"))?;
             for (row, label) in
@@ -99,11 +117,39 @@ fn banner(mode: &str, size: MascotSize) -> Result<()> {
                     .iter()
                     .zip(["", title, description, "", backend, ""])
             {
-                println!("  {row}\x1b[0m   {label}");
+                writeln!(out, "  {row}\x1b[0m   {label}")?;
+            }
+        }
+        (MascotSize::Compact, false) => {
+            for (row, label) in [
+                "╭──┬──────┬──╮",
+                "│  │ ▪  ▪ │  │",
+                "│  │      │  │",
+                "╰▀▀┴──────┴▀▀╯",
+            ]
+            .iter()
+            .zip([title, description, "", backend])
+            {
+                writeln!(out, "  {row}   {label}")?;
+            }
+        }
+        (MascotSize::Full, false) => {
+            for (row, label) in [
+                "╭────┬──────────┬────╮",
+                "│    │          │    │",
+                "│    │  ▪    ▪  │    │",
+                "│    │          │    │",
+                "╰────┴──────────┴────╯",
+                "  ▀▀              ▀▀  ",
+            ]
+            .iter()
+            .zip(["", title, description, "", backend, ""])
+            {
+                writeln!(out, "  {row}   {label}")?;
             }
         }
     }
-    println!();
+    writeln!(out)?;
     Ok(())
 }
 
@@ -136,6 +182,7 @@ fn agent_executable(config: &Path, override_path: Option<OsString>) -> Result<Os
 }
 
 pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
+    let color = chat.legacy_color.as_deref().unwrap_or(color);
     anyhow::ensure!(
         !json || chat.once.is_some(),
         "Use --once QUESTION with --json in MCP mode."
@@ -189,8 +236,12 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
     if let Some(question) = chat.once {
         command.arg("--once").arg(question);
     } else if !json && !quiet {
-        banner(color, chat.mascot)?;
-        std::io::stdout().flush()?;
+        let capable = color != "never"
+            && (color == "always" || env::var_os("NO_COLOR").is_none())
+            && terminal_supports_mascot_color();
+        let mut output = std::io::stdout().lock();
+        banner(&mut output, capable || color == "always", chat.mascot)?;
+        output.flush()?;
     }
     let status = command.status().context("Cannot start rr-agent. Activate its Python environment or set paths.agent in the MCP configuration.")?;
     if !status.success() {
@@ -202,6 +253,20 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draws_the_character_with_and_without_terminal_color() {
+        for size in [MascotSize::Compact, MascotSize::Full] {
+            for color in [false, true] {
+                let mut output = Vec::new();
+                banner(&mut output, color, size).unwrap();
+                let text = String::from_utf8(output).unwrap();
+                assert_eq!(text.contains('\x1b'), color);
+                assert!(text.contains(if color { "▀" } else { "▪" }));
+                assert!(text.contains("Kubernetes memory forensics"));
+            }
+        }
+    }
 
     #[test]
     fn resolves_agent_from_override_config_or_path() {
