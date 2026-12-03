@@ -220,7 +220,8 @@ class Service:
         self._remember_inputs(case)
         return {"status": "ok", "case_id": case_id}
 
-    def _fingerprint(self,case_file):
+    @staticmethod
+    def _fingerprint(case_file):
         # The approval is bound to this exact case and input inventory, not an LLM plan.
         data=json.loads(case_file.read_text(encoding="utf-8"))
         paths=[case_file]
@@ -287,7 +288,8 @@ class Service:
                 with log.open("rb") as f:
                     f.seek(max(0,log.stat().st_size-2048))
                     tail=redact(f.read().decode("utf-8",errors="replace"),self.roots)
-            return {"run_id":run_id,"case_id":result.get("case_id"),"status":status,"exit_code":result.get("exit_code"),"log_tail":tail,"error":redact(result.get("error",""),self.roots)}
+            return {"run_id":run_id,"case_id":result.get("case_id"),"status":status,"exit_code":result.get("exit_code"),"log_tail":tail,"error":redact(result.get("error",""),self.roots),
+                    **({"wait_message":result["wait_message"]} if status=="starting" and result.get("wait_message") else {})}
         path=self._run(run_id)
         return {"run_id":run_id,"status":"complete" if (path/"analysis.db").is_file() else "missing","imported":True}
 

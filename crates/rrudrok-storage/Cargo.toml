@@ -20,3 +20,6 @@ sha2.workspace = true
 memmap2.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus"] }
+

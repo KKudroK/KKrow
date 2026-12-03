@@ -37,6 +37,8 @@ class Config:
     sandbox: SimpleNamespace
     cases: dict = field(default_factory=dict)
     runs: dict = field(default_factory=dict)
+    memory: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(
+        reserve_mib=1536, analysis_mib=8192, dedicated_ollama=False))
 
     @classmethod
     def load(cls, source: str | Path) -> "Config":
@@ -78,5 +80,13 @@ class Config:
         runs = {}
         for key, value in raw.get("runs", {}).items():
             runs[identifier(key)] = (base / value["path"]).resolve()
-        return cls(source, SimpleNamespace(**paths), SimpleNamespace(**model), SimpleNamespace(**limits), SimpleNamespace(**sandbox), cases, runs)
+        config = cls(source, SimpleNamespace(**paths), SimpleNamespace(**model), SimpleNamespace(**limits), SimpleNamespace(**sandbox), cases, runs)
+        for key, value in raw.get("memory", {}).items():
+            if key == "dedicated_ollama" and type(value) is bool:
+                config.memory.dedicated_ollama = value
+            elif key in ("reserve_mib", "analysis_mib") and type(value) is int and value > 0:
+                setattr(config.memory, key, value)
+            else:
+                raise ValueError(f"Invalid memory policy: {key}")
+        return config
 

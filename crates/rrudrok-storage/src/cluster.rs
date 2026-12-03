@@ -422,21 +422,11 @@ pub fn analyze_and_write_cluster_with_progress(
         stage.finish("complete");
     }
 
-    // Analyze every node in parallel in memory — zero intermediate sub-DBs!
-    let analyzed_nodes: Vec<AnalyzedNode> = node_plans
-        .par_iter()
-        .zip(preloaded_isfs.par_iter())
-        .map(|((slug, spec), isf_opt)| {
-            analyze_node_in_memory(
-                slug.clone(),
-                spec,
-                isf_opt.clone(),
-                &progress.for_node(slug),
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let db_path = out_dir.join("analysis.db");
+    // Later batches can fail. Publish only the sealed catalog, on the same filesystem.
+    let staging = tempfile::Builder::new()
+        .prefix(".rrudrok-")
+        .tempdir_in(out_dir)?;
+    let db_path = staging.path().join("analysis.db");
     let mut conn = init_v13_database(&db_path)?;
     let mut blobs = BlobWriter::new();
 
@@ -453,53 +443,72 @@ pub fn analyze_and_write_cluster_with_progress(
         ],
     )?;
 
-    let mut node_summaries: Vec<NodeRunSummary> = Vec::with_capacity(analyzed_nodes.len());
+    let mut node_summaries: Vec<NodeRunSummary> = Vec::with_capacity(node_plans.len());
     let mut overall_partial = false;
-    for node in analyzed_nodes {
-        let wp = WriteParams {
-            out_dir,
-            run_id: &cluster_run_id,
-            kernel_report: &node.kernel_report,
-            isf_path: &node.isf_path,
-            pod_manifests: &node.manifests,
-            pod_targets: &node.pod_targets,
-            pod_core_dirs: &node.pod_core_dirs,
-            runtime_results: &node.runtime_results,
-            verify_hashes: node.verify_hashes,
-            started_at: &node.started_at,
-            finished_at: &node.finished_at,
-        };
-        let tx = conn.transaction()?;
-        let outcome = ingest_node_into_v13(
-            &tx,
-            &mut blobs,
-            &wp,
-            &node.node_id,
-            node.skip_aead_core_scan,
-            &node.snapshot_pod_ips,
-            &progress.for_node(&node.node_id),
-        )?;
-        tx.commit()?;
-        // Release each node's in-memory buffers right after its commit without contending on
-        // the process heap lock during SQLite ingestion.
-        drop(node);
-        if outcome.overall_status != "complete" {
-            overall_partial = true;
+    let cap = std::env::var("RRUDROK_NODE_BATCH_SIZE")
+        .ok()
+        .map(|v| v.parse::<std::num::NonZeroUsize>())
+        .transpose()
+        .context("RRUDROK_NODE_BATCH_SIZE must be a positive integer")?
+        .map_or(usize::MAX, |n| n.get());
+    let mut offset = 0;
+    while offset < node_plans.len() {
+        let count = node_batch_size(available_memory(), (node_plans.len() - offset).min(cap));
+        let end = offset + count;
+        let analyzed_nodes = node_plans[offset..end]
+            .par_iter()
+            .zip(preloaded_isfs[offset..end].par_iter())
+            .map(|((slug, spec), isf)| {
+                analyze_node_in_memory(slug.clone(), spec, isf.clone(), &progress.for_node(slug))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for node in analyzed_nodes {
+            let wp = WriteParams {
+                out_dir,
+                run_id: &cluster_run_id,
+                kernel_report: &node.kernel_report,
+                isf_path: &node.isf_path,
+                pod_manifests: &node.manifests,
+                pod_targets: &node.pod_targets,
+                pod_core_dirs: &node.pod_core_dirs,
+                runtime_results: &node.runtime_results,
+                verify_hashes: node.verify_hashes,
+                started_at: &node.started_at,
+                finished_at: &node.finished_at,
+            };
+            let tx = conn.transaction()?;
+            let outcome = ingest_node_into_v13(
+                &tx,
+                &mut blobs,
+                &wp,
+                &node.node_id,
+                node.skip_aead_core_scan,
+                &node.snapshot_pod_ips,
+                &progress.for_node(&node.node_id),
+            )?;
+            tx.commit()?;
+            // Release each node's in-memory buffers right after its commit without contending on
+            // the process heap lock during SQLite ingestion.
+            drop(node);
+            if outcome.overall_status != "complete" {
+                overall_partial = true;
+            }
+            node_summaries.push(NodeRunSummary {
+                node_id: outcome.node_id,
+                node_name: outcome.node_name,
+                boot_id: outcome.boot_id,
+                kernel_release: outcome.kernel_release,
+                capture_policy: outcome.capture_policy,
+                overall_status: outcome.overall_status,
+                sub_output_dir: String::new(),
+                cross_node_link_count: 0,
+                isolation_status: outcome.isolation_status,
+            });
         }
-        node_summaries.push(NodeRunSummary {
-            node_id: outcome.node_id,
-            node_name: outcome.node_name,
-            boot_id: outcome.boot_id,
-            kernel_release: outcome.kernel_release,
-            capture_policy: outcome.capture_policy,
-            overall_status: outcome.overall_status,
-            sub_output_dir: String::new(),
-            cross_node_link_count: 0,
-            isolation_status: outcome.isolation_status,
-        });
+        offset = end;
     }
 
-    correlate_and_finalize_cluster(
+    let summary = correlate_and_finalize_cluster(
         &mut conn,
         &mut blobs,
         out_dir,
@@ -511,7 +520,72 @@ pub fn analyze_and_write_cluster_with_progress(
         },
         node_summaries,
         progress,
+    )?;
+    drop(conn);
+    fs::rename(&db_path, out_dir.join("analysis.db"))
+        .context("Failed to publish completed analysis.db")?;
+    Ok(summary)
+}
+
+// The four-node SSD runs peaked around 7 GiB. Leave room for SQLite, the OS and
+// other applications; these are admission estimates, not per-input upper bounds.
+fn node_batch_size(available: Option<u64>, remaining: usize) -> usize {
+    const GIB: u64 = 1 << 30;
+    available.map_or(remaining, |bytes| {
+        remaining.min((bytes.saturating_sub(2 * GIB) / (2 * GIB)).max(1) as usize)
+    })
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::node_batch_size;
+
+    #[test]
+    fn limits_parallel_nodes_without_stalling_the_last_node() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(node_batch_size(Some(0), 4), 1);
+        assert_eq!(node_batch_size(Some(6 * GIB), 4), 2);
+        assert_eq!(node_batch_size(Some(32 * GIB), 1), 1);
+        assert_eq!(node_batch_size(None, 4), 4);
+    }
+}
+
+#[cfg(windows)]
+fn available_memory() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut info = PERFORMANCE_INFORMATION::default();
+    let size = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: the writable struct has the layout and byte length required by Windows.
+    if unsafe { GetPerformanceInfo(&mut info, size) } == 0 {
+        return None;
+    }
+    let pages = info
+        .PhysicalAvailable
+        .min(info.CommitLimit.saturating_sub(info.CommitTotal));
+    Some(pages as u64 * info.PageSize as u64)
+}
+
+#[cfg(target_os = "linux")]
+fn available_memory() -> Option<u64> {
+    let info = fs::read_to_string("/proc/meminfo").ok()?;
+    let value = info.lines().find_map(|s| s.strip_prefix("MemAvailable:"))?;
+    let host = value.split_whitespace().next()?.parse::<u64>().ok()? * 1024;
+    let limit = fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let used = fs::read_to_string("/sys/fs/cgroup/memory.current")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    Some(
+        limit
+            .zip(used)
+            .map_or(host, |(max, used)| host.min(max.saturating_sub(used))),
     )
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn available_memory() -> Option<u64> {
+    None
 }
 
 /// Merge existing standalone Schema v13 node directories into one unified cluster `out_dir/analysis.db`

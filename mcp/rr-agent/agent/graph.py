@@ -21,6 +21,10 @@ _IOC_WORDS = re.compile(r"\bioc\b|\biocs\b|침해\s*지표|공개\s*지표|공�
 _CONTENT = re.compile(r"[0-9A-Za-z\u3131-\u318E\uAC00-\uD7A3]")
 
 
+def starts_analysis(question):
+    return re.fullmatch(r"(?:이\s*(?:메모리|덤프)\s*분석해\s*(?:줘|주세요)|분석\s*시작(?:해|해줘|해 주세요)?)[.!?]?", question.strip()) is not None
+
+
 class _GraphState(TypedDict, total=False):
     question: str
     decision: dict
@@ -71,6 +75,7 @@ class InvestigationAgent:
         self._graph = self._build_graph()
         self._graph_pending = False
         self.active_runs = set()
+        self._job_notices = {}
         self._sources = {}
         self._decision = None  # this turn's router decision, for the memo
         self.targets = {}      # this turn's resolved #refs and IOC values
@@ -233,7 +238,16 @@ class InvestigationAgent:
         command = parts[0]
         value = parts[1] if len(parts) == 2 else ""
         if command in ("/help", "/?"):
-            return {"status": "ok", "message": "/case NAME_OR_PATH · /use RUN_ID · /pod namespace/name (/pod 만 쓰면 선택 해제) · /clear · /quit"}
+            return {"status": "ok", "message": "/case NAME_OR_PATH · /use RUN_ID · /pod namespace/name (/pod 만 쓰면 선택 해제) · /status · /clear · /quit"}
+        if command == "/status":
+            run_id = self.state["run_id"]
+            if not run_id:
+                return {"status": "ok", "message": "No analysis selected."}
+            status = self.service.call("get_status", {"run_id": run_id})
+            if status.get("status") == "error":
+                return status
+            return {"status": "ok", "message": f"{safe_text(run_id)} · {safe_text(status['status'])}"
+                    + (f" · {safe_text(status['wait_message'])}" if status.get("wait_message") else "")}
         if command == "/clear":
             self.state = initial_state()
             return {"status": "ok", "message": "대화의 선택과 근거를 초기화했습니다."}
@@ -272,6 +286,11 @@ class InvestigationAgent:
 
     def _prepare(self, question):
         from .cells import lookup
+        # Input selection and analysis approval must also work before Ollama can fit.
+        if starts_analysis(question):
+            self.state["route"] = "analyze"
+            self._decision = RouteDecision("analyze", action="start_analysis")
+            return self._decision, None
         if prepared := lookup.plan(question):
             decision = RouteDecision("analyze", action="get_status") if prepared.get("status") else RouteDecision("query")
             self.state["route"] = decision.route
@@ -463,7 +482,12 @@ class InvestigationAgent:
         for run_id in tuple(self.active_runs):
             result = self.service.call("get_status", {"run_id": run_id})
             if result.get("status") in ("starting", "started", "running"):
+                message = result.get("wait_message")
+                if message and self._job_notices.get(run_id) != message:
+                    notifications.append({"run_id": run_id, "status": "starting", "message": message})
+                self._job_notices[run_id] = message
                 continue
+            self._job_notices.pop(run_id, None)
             self.active_runs.discard(run_id)
             from .presentation import status_label
             # 12-01: the notice printed rrudrok's raw "complete".

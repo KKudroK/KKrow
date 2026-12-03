@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
+import time
+import uuid
 from contextlib import nullcontext
 from pathlib import Path
 
 from agent import InvestigationAgent
 from agent import style
+from agent.graph import starts_analysis
 from agent.router import safe_text
 from mcp_server.service import Service
 
@@ -17,7 +21,8 @@ LOOK = {"color": False, "spaced": True}
 
 COMMANDS = {
     "/help": "Show commands", "/case ": "Select dump inputs", "/use ": "Open a saved analysis",
-    "/pod ": "Select a pod", "/clear": "Clear the conversation selection", "/quit": "Exit",
+    "/pod ": "Select a pod", "/status": "Show analysis status",
+    "/clear": "Clear the conversation selection", "/quit": "Exit",
 }
 
 
@@ -67,18 +72,25 @@ def _display(result, tone=None):
     print()
 
 
-def _warm_up(agent):
+def _warm_up(agent, gate, stopped):
     """Load the model in the background so the first question is not a cold start."""
-    import time
     started = time.monotonic()
-    ready = agent.warm_up()
+    with gate.admit("model", speculative=True, cancelled=stopped.is_set) as admitted:
+        if not admitted:
+            if not stopped.is_set():
+                print(style.paint("Model on demand · memory reserved for your work", "progress", LOOK["color"]))
+            return
+        print(style.paint("Preparing local model…", "progress", LOOK["color"]))
+        ready = agent.warm_up()
+    if stopped.is_set():
+        return
     seconds = time.monotonic() - started
     if not ready:
-        text = "모델을 미리 올리지 못했습니다. 첫 질문이 느릴 수 있습니다."
+        text = "Model will retry on the first question."
     elif seconds < 1:
-        text = "모델 준비 완료 (이미 메모리에 올라가 있었습니다)"  # 12-01: "0초" looked like an error
+        text = "Model ready"
     else:
-        text = f"모델 준비 완료 ({seconds:.0f}초)"
+        text = f"Model ready · {seconds:.0f}s"
     print("\n" + style.paint(text, "progress", LOOK["color"]))
 
 
@@ -124,7 +136,8 @@ class Progress:
         while not self.stopped.wait(2):
             with self.lock:
                 now = self._time()
-                if self.turn is not None and self.stage and now - self.changed >= self.every:
+                if (self.turn is not None and self.stage and now - self.changed >= self.every
+                        and not self.stage.startswith(("Waiting for ", "Question queued"))):
                     self.changed = now
                     self._print(f"  · {now - self.turn:4.0f}초  아직 {self.stage}")
 
@@ -142,6 +155,27 @@ def _ask(agent, question):
         return {"status": "error", "error": safe_text(str(exc))[:300],
                 "message": "요청을 처리하지 못했습니다. 다른 질문은 계속할 수 있습니다."
                            + (f" 원인: {safe_text(str(exc))[:200]}" if str(exc) else f" 원인: {type(exc).__name__}")}
+
+
+def _wait_for_run(agent, question, notice):
+    """Keep the submitted question bound to the selected run, including across worker exit."""
+    run_id = agent.state["run_id"]
+    if not run_id or question.startswith("/") or starts_analysis(question) or getattr(agent, "_completed_resource_run", None) == run_id:
+        return None
+    status = agent.service.call("get_status", {"run_id": run_id})
+    waiting = False
+    while status.get("status") in ("starting", "started", "running"):
+        if not waiting:
+            notice("Question queued · waiting for analysis · Ctrl+C to cancel")
+            waiting = True
+        time.sleep(1)
+        status = agent.service.call("get_status", {"run_id": run_id})
+    if status.get("status") != "complete":
+        return {"status": "error", "message": f"Analysis {run_id} ended with status {safe_text(str(status.get('status')))}. "
+                "The question could not be answered."}
+    if status.get("status") == "complete":
+        agent._completed_resource_run = run_id
+    return None
 
 
 def _close(service):
@@ -204,6 +238,7 @@ def main(argv=None):
     LOOK["color"] = style.use_color(args.color) and not args.json
     LOOK["spaced"] = not args.compact
     service = None
+    os.environ["RRUDROK_MEMORY_SESSION"] = uuid.uuid4().hex
     try:
         if args.mcp:
             from mcp_server.client import MCPClientService
@@ -223,17 +258,27 @@ def main(argv=None):
         return 2
     progress = Progress(stream=sys.stderr if args.json else None).start()
     agent.progress = progress
+    from mcp_server.memory import MemoryGate
+    gate = MemoryGate(service.config)
+    if agent.model is not None:
+        agent.model.memory_gate = gate
+        agent.model.memory_notice = progress
     if args.once is not None:
         try:
             progress.begin()
             try:
-                result = _ask(agent, args.once)
+                result = _wait_for_run(agent, args.once, progress) or _ask(agent, args.once)
+            except KeyboardInterrupt:
+                result = {"status": "cancelled", "message": "Question cancelled."}
             finally:
                 progress.end()
             print(json.dumps(result, ensure_ascii=False, indent=2)) if args.json else _display(result)
+            if result.get("status") == "cancelled":
+                return 130
             return 1 if result.get("status") == "error" else 0
         finally:
             progress.stopped.set()
+            gate.release_idle(closing=True)
             _close(service)
     print(style.paint("Type / for commands · /quit to exit", "title", LOOK["color"]))
     print("덤프에서 시작하려면 '이 메모리 분석해줘'라고 입력하세요.")
@@ -244,6 +289,8 @@ def main(argv=None):
 
     def monitor():
         while not stopped.wait(3):
+            if progress.turn is None:
+                gate.release_idle()
             for notification in agent.poll_notifications():
                 if args.json:
                     print(json.dumps(notification, ensure_ascii=False))
@@ -259,8 +306,7 @@ def main(argv=None):
         monitor_thread = threading.Thread(target=monitor, name="rr-agent-jobs", daemon=True)
         monitor_thread.start()
         if not args.offline:
-            print("모델을 메모리에 올리고 설명서를 미리 읽는 중입니다. 준비되기 전에 물어보면 첫 답이 늦을 수 있습니다.")
-            threading.Thread(target=_warm_up, args=(agent,), name="rr-agent-warmup", daemon=True).start()
+            threading.Thread(target=_warm_up, args=(agent, gate, stopped), name="rr-agent-warmup", daemon=True).start()
         try:
             while True:
                 try:
@@ -279,7 +325,11 @@ def main(argv=None):
                             except (ValueError, OSError) as exc:
                                 print(style.render(safe_text(str(exc)), color=LOOK["color"]))
                                 continue
-                        result = _ask(agent, question)
+                        try:
+                            result = _wait_for_run(agent, question, progress) or _ask(agent, question)
+                        except KeyboardInterrupt:
+                            print(style.paint("Question cancelled.", "progress", LOOK["color"]))
+                            continue
                         if result.get("input_request") == "analysis_case":
                             progress.end()
                             result = _pick_case(agent, result, read)
@@ -307,6 +357,7 @@ def main(argv=None):
             stopped.set()
             progress.stopped.set()
             monitor_thread.join(timeout=1)
+            gate.release_idle(closing=True)
             _close(service)
     return 0
 

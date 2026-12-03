@@ -25,6 +25,12 @@ result_bytes = 12000
 raw_result_bytes = 16777216
 approval_ttl_s = 300
 
+[memory]
+reserve_mib = 1536
+analysis_mib = 8192
+# Only enable on an Ollama endpoint reserved for this app.
+dedicated_ollama = false
+
 [sandbox]
 image = "rr-codeact-runner:1"
 timeout_s = 60

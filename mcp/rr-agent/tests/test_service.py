@@ -140,9 +140,11 @@ class ServiceTests(unittest.TestCase):
 
     def test_worker_records_failure_and_timeout(self):
         from mcp_server.worker import main
+        from mcp_server.memory import MemoryGate
+        gate = MemoryGate(self.service.config, directory=self.root, sample=lambda: None)
         for outcome,expected in ((subprocess.CompletedProcess([],2),"failed"),(subprocess.TimeoutExpired([],1),"timeout")):
             atomic_json(self.service.jobs/"test-job.json",{"case_file":str(self.service._case("worker-a")),"verify_hashes":False,"case_id":"worker-a","status":"starting"})
-            with patch("sys.argv",["worker",str(self.config_file),"test-job"]),patch("mcp_server.worker.subprocess.run",side_effect=outcome if isinstance(outcome,Exception) else None,return_value=outcome):
+            with patch("mcp_server.worker.MemoryGate", return_value=gate), patch("sys.argv",["worker",str(self.config_file),"test-job"]),patch("mcp_server.worker.subprocess.run",side_effect=outcome if isinstance(outcome,Exception) else None,return_value=outcome):
                 main()
             state=json.loads((self.service.jobs/"test-job.json").read_text())
             self.assertEqual(state["status"],expected)

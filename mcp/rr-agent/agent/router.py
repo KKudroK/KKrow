@@ -129,6 +129,9 @@ class OllamaClient:
         self.generate_url = host + "/api/generate"
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         self.last_stats = None
+        self.memory_gate = None
+        self.memory_notice = lambda _: None
+        self.small_batch = False
         # Keep the model resident between questions; reloading 10+ GB from disk
         # on CPU servers costs minutes. -1 means "never unload" in Ollama.
         self.keep_alive = getattr(config, "keep_alive", -1)
@@ -136,7 +139,10 @@ class OllamaClient:
             raise ValueError("Ollama keep_alive must be an integer (seconds, -1 = keep loaded) or a duration such as 30m")
 
     def _options(self, **extra):
-        return {"temperature": self.config.temperature, "num_ctx": self.config.num_ctx, **extra}
+        options = {"temperature": self.config.temperature, "num_ctx": self.config.num_ctx, **extra}
+        if self.small_batch:
+            options["num_batch"] = 64
+        return options
 
     def _post_generate(self, payload) -> bool:
         request = urllib.request.Request(self.generate_url, json.dumps(payload).encode(),
@@ -201,6 +207,21 @@ class OllamaClient:
         return "http", "모델 요청에 실패했습니다."
 
     def chat(self, messages: list[dict], schema: dict | None = None) -> str:
+        if self.memory_gate is None:
+            return self._chat(messages, schema)
+        try:
+            with self.memory_gate.admit("model", notice=self.memory_notice):
+                return self._chat(messages, schema)
+        except ModelError as exc:
+            if exc.code != "memory" or self.small_batch:
+                raise
+        # Only the failed inference is retried. The caller has not run tools yet.
+        self.small_batch = True
+        self.memory_notice("Memory is tight. Retrying with a smaller prompt batch.")
+        with self.memory_gate.admit("model", notice=self.memory_notice):
+            return self._chat(messages, schema)
+
+    def _chat(self, messages, schema):
         payload = {"model": self.config.name, "messages": messages, "stream": False,
                    "think": False, "keep_alive": self.keep_alive,
                    "options": self._options(num_predict=1024)}
