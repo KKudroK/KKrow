@@ -56,9 +56,9 @@ def create_server(service: Service, *, capability: str | None = None):
         return invoke("check_case", {"case_id": case_id})
 
     @server.tool()
-    def start_analysis(case_id: str, verify_hashes: bool = False) -> dict:
-        """Check inputs and request application approval to start analysis."""
-        return invoke("start_analysis", {"case_id": case_id, "verify_hashes": verify_hashes})
+    def start_analysis(case_id: str, verify_hashes: bool = False, fresh: bool = False) -> dict:
+        """Check inputs and request approval. With fresh=True only an overlapping run is reused."""
+        return invoke("start_analysis", {"case_id": case_id, "verify_hashes": verify_hashes, "fresh": fresh})
 
     @server.tool()
     def get_status(run_id: str) -> dict:

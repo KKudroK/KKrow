@@ -23,7 +23,7 @@ LOOK = {"color": False, "spaced": True}
 COMMANDS = {
     "/help": "Show commands", "/case ": "Select dump inputs", "/use ": "Open a saved analysis",
     "/pod ": "Select a pod", "/status": "Show analysis status",
-    "/clear": "Clear the conversation selection", "/quit": "Exit",
+    "/clear": "Clear the screen and conversation", "/quit": "Exit",
 }
 
 
@@ -56,6 +56,27 @@ def _reader(color=False):
                                                completer=commands if message == "rr> " else None)
     except ImportError:
         return lambda message: input(style.paint(message, "prompt", color))
+
+
+WELCOME_HINT = "Type / for commands · /quit to exit"
+
+
+def _clear_terminal(banner):
+    from prompt_toolkit.application import get_app_session
+
+    output = get_app_session().output
+    output.erase_screen()
+    output.cursor_goto(0, 0)
+    if sys.platform == "win32":
+        from prompt_toolkit.output.windows10 import is_win_vt100_enabled
+        ansi = is_win_vt100_enabled()
+    else:
+        ansi = os.environ.get("TERM") != "dumb"
+    if ansi:
+        output.write_raw("\x1b[3J")
+    output.write_raw(banner)
+    output.write(WELCOME_HINT + "\n")
+    output.flush()
 
 
 def _display(result, tone=None):
@@ -215,6 +236,12 @@ def _case_input(service, value, names):
         if not path.is_file():
             raise ValueError("No case.json in this folder. Enter the path to the JSON file that lists your dump inputs.")
     if not path.is_file():
+        from agent.resolve import match_case
+        hit, matches = match_case(value, names)
+        if hit:
+            return identifier(hit)
+        if len(matches) > 1:
+            raise ValueError("Choose a dump: " + ", ".join(matches))
         raise ValueError("Unknown dump name or missing case JSON file")
     selected = service.select_case_file(path.resolve())
     if selected.get("status") != "ok":
@@ -267,6 +294,7 @@ def main(argv=None):
 
 
 def _run(args, resources):
+    banner = os.environ.pop("RRUDROK_MCP_BANNER", "")
     LOOK["color"] = style.use_color(args.color) and not args.json
     LOOK["spaced"] = not args.compact
     service = None
@@ -317,7 +345,7 @@ def _run(args, resources):
             progress.stopped.set()
             gate.release_idle(closing=True)
             _close(service)
-    print(style.paint("Type / for commands · /quit to exit", "title", LOOK["color"]))
+    print(style.paint(WELCOME_HINT, "title", LOOK["color"]))
     if args.offline:
         print("offline: 모델 응답과 코드 생성을 사용하지 않습니다.")
     read = _reader(LOOK["color"])
@@ -350,6 +378,13 @@ def _run(args, resources):
                     if question in ("/quit", "/exit", "quit", "exit"):
                         break
                     if not question:
+                        continue
+                    if question == "/clear" and not args.json and sys.stdout.isatty():
+                        result = _ask(agent, question)
+                        if result.get("status") == "ok":
+                            _clear_terminal(banner)
+                        else:
+                            _display(result)
                         continue
                     progress.begin(separate=LOOK["spaced"] and not args.json)
                     try:

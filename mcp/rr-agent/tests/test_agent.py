@@ -285,6 +285,14 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(len(self.agent.poll_notifications()), 1)
         self.assertEqual(self.agent.poll_notifications(), [])
 
+    def test_memory_notice_clears_when_the_worker_starts_reading(self):
+        self.agent.active_runs.add("worker-a-1")
+        self.service.call = lambda *_: {"status": "starting", "wait_message": "Waiting for memory"}
+        self.assertEqual(self.agent.poll_notifications()[0]["status"], "starting")
+        self.service.call = lambda *_: {"status": "running"}
+        self.assertEqual(self.agent.poll_notifications()[0]["status"], "running")
+        self.assertEqual(self.agent.poll_notifications(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

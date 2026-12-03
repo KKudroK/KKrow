@@ -128,6 +128,17 @@ class MemoTests(unittest.TestCase):
 
 
 class MatchTests(unittest.TestCase):
+    def test_numbered_dump_names_come_from_the_available_cases(self):
+        from agent.resolve import match_case
+        names = ["lab014-morning", "lab140", "other14"]
+        self.assertEqual(match_case("L14", names), (names[0], [names[0]]))
+        self.assertEqual(match_case("lab14", names), (names[0], [names[0]]))
+        self.assertEqual(match_case("lab1", names), (None, []))
+        self.assertEqual(match_case("lab15", names), (None, []))
+        more = names + ["lab014-evening"]
+        self.assertEqual(match_case("l14", more), (None, [names[0], more[-1]]))
+        self.assertEqual(match_case("l14", more + ["l14"]), ("l14", ["l14"]))
+
     def test_match_order_and_ambiguity(self):
         names = ["drive-t1190-20261126", "drive-t1190-manual-20261126", "k3s-falco"]
         self.assertEqual(match("k3s-falco", names)[0], "k3s-falco")
@@ -147,6 +158,13 @@ class ResolveTests(unittest.TestCase):
 
     def tools(self):
         return [name for name, _ in self.service.calls if name not in ("list_dumps", "list_runs")]
+
+    def test_analysis_binds_typed_dump_when_router_only_identifies_the_action(self):
+        agent = self.agent(decision(route="analyze", view="none", action="start_analysis"))
+        self.service.cases = [{"case_id": "lab021-evening", "available": True}]
+        agent.handle("l21 덤프를 처음부터 살펴봐 주세요")
+        self.assertIn(("start_analysis", {"case_id": "lab021-evening", "verify_hashes": False,
+                                          "fresh": True}), self.service.calls)
 
     def test_off_topic_and_general_use_no_tool_and_no_answer_model(self):
         agent = self.agent(decision(scope="off", route="none", view="none"),

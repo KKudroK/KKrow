@@ -220,6 +220,7 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
     command
         .env("PATH", path)
         .env("PYTHONUTF8", "1")
+        .env_remove("RRUDROK_MCP_BANNER")
         .arg("--mcp")
         .arg("--config")
         .arg(config)
@@ -240,9 +241,13 @@ pub fn launch(chat: Chat, json: bool, quiet: bool, color: &str) -> Result<()> {
         let capable = color != "never"
             && (color == "always" || env::var_os("NO_COLOR").is_none())
             && terminal_supports_mascot_color();
+        let mut rendered = Vec::new();
+        banner(&mut rendered, capable || color == "always", chat.mascot)?;
+        let banner_text = String::from_utf8(rendered)?;
         let mut output = std::io::stdout().lock();
-        banner(&mut output, capable || color == "always", chat.mascot)?;
+        output.write_all(banner_text.as_bytes())?;
         output.flush()?;
+        command.env("RRUDROK_MCP_BANNER", banner_text);
     }
     let status = command.status().context("Cannot start rr-agent. Activate its Python environment or set paths.agent in the MCP configuration.")?;
     if !status.success() {

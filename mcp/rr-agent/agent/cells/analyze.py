@@ -84,4 +84,4 @@ def run_selected(agent, case_id, action):
     checked = agent.call("check_case", {"case_id": case_id})
     if action == "check_case" or checked.get("status") in ("error", "invalid", "failed") or checked.get("passed") is False:
         return checked
-    return agent.call("start_analysis", {"case_id": case_id, "verify_hashes": False})
+    return agent.call("start_analysis", {"case_id": case_id, "verify_hashes": False, "fresh": True})

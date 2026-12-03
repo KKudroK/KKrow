@@ -435,11 +435,13 @@ class InvestigationAgent:
         return dict(result, message=message, answer_node=source)
 
     def _finish(self, question, result, same_turn=False):
+        job_status = result.get("status")
         if result.get("status") == "existing_run" and isinstance(result.get("run"), dict):
             result = dict(result, run_id=result["run"].get("run_id"))
+            job_status = result["run"].get("status")
         if result.get("run_id") and result.get("status") not in ("error", "denied", "cancelled"):
             self._set_run(result["run_id"])
-            if result.get("status") in ("started", "running"):
+            if job_status in ("starting", "started", "running"):
                 self.active_runs.add(result["run_id"])
         # Commands and the no-LangGraph path reach the answer node here; graph
         # results already passed it and keep their text.
@@ -486,6 +488,9 @@ class InvestigationAgent:
                 message = result.get("wait_message")
                 if message and self._job_notices.get(run_id) != message:
                     notifications.append({"run_id": run_id, "status": "starting", "message": message})
+                elif self._job_notices.get(run_id) and result["status"] == "running":
+                    notifications.append({"run_id": run_id, "status": "running",
+                                          "message": f"Reading dump inputs · {run_id}"})
                 self._job_notices[run_id] = message
                 continue
             self._job_notices.pop(run_id, None)

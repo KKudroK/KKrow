@@ -61,6 +61,26 @@ def match(said: str, candidates: list[str]) -> tuple[str | None, list[str]]:
     return None, []
 
 
+def match_case(said: str, candidates: list[str]) -> tuple[str | None, list[str]]:
+    """Resolve a numbered case family against the live dump list."""
+    short = re.fullmatch(r"([a-z]+)([0-9]+)", said.strip(), re.I | re.ASCII)
+    if short is None or any(_norm(name) == _norm(said) for name in candidates):
+        return match(said, candidates)
+    matches = []
+    for candidate in candidates:
+        family = re.match(r"^([a-z]+)([0-9]+)(?:[._-]|$)", candidate, re.I | re.ASCII)
+        if (family and family[1].casefold().startswith(short[1].casefold())
+                and int(family[2]) == int(short[2])):
+            matches.append(candidate)
+    return (matches[0] if len(matches) == 1 else None), matches
+
+
+def _typed_cases(question: str, names: list[str]) -> list[str]:
+    tokens = re.findall(r"[a-zA-Z0-9]+(?:[_.-][a-zA-Z0-9]+)*", question)
+    return list(dict.fromkeys(token for token in tokens if token in names
+                              or re.fullmatch(r"[a-zA-Z]+[0-9]+", token)))
+
+
 def pod_rows(agent) -> list[dict]:
     """Every pod of the selected run: {uid, label, state, dumps, live}, most
     important first (pods with dumps, then live ones; the service orders them).
@@ -246,6 +266,15 @@ def resolve(agent, decision):
             pods[check_selection("pod", uid or label)] = (label or uid, agent.state.get("run_id"))
     question = agent.state.get("question") or ""
     mentions = dict(decision.mentions)
+    if decision.route == "analyze" and decision.action in ("start_analysis", "check_case"):
+        # The model can identify the action and omit the label or expand it
+        # to a catalogue name the analyst did not type. Bind the typed label.
+        known_cases = (agent.state.get("catalog") or {}).get("cases") or []
+        typed = _typed_cases(question, known_cases)
+        if len(typed) > 1:
+            return decision, {"status": "clarification", "message": "분석할 덤프를 하나 골라 주세요: " + ", ".join(typed)}
+        if typed:
+            mentions["case"] = typed[0]
     if decision.route == "query":
         # A pod-like name within a quoted search phrase is not the scope of the lookup.
         scope_question = re.sub(r'"[^"\r\n]*"|\'[^\'\r\n]*\'|`[^`\r\n]*`',
@@ -274,10 +303,11 @@ def resolve(agent, decision):
         if kind == "pod" and not agent.state.get("run_id"):
             return decision, agent.need_run()
         known = _candidates(agent, kind)
-        hit, found = match(said, known)
+        matcher = match_case if kind == "case" else match
+        hit, found = matcher(said, known)
         if hit is None and not found and kind != "pod":
             known = _candidates(agent, kind, refresh=True)  # added outside this session?
-            hit, found = match(said, known)
+            hit, found = matcher(said, known)
         if hit is None and kind == "pod" and not known and _POD.fullmatch(said):
             hit = said  # pod list unavailable: keep the old format-checked behaviour
         if hit is None and not found and kind == "pod" and not re.search(r"파드|\bpod\b", question, re.I):

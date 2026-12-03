@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -26,7 +27,7 @@ from .shaping import bounded, canonical, digest, redact, shape, view_metadata
 
 TOOL_ARGUMENTS = {
     "list_dumps": set(), "list_runs": set(), "server_status": set(),
-    "check_case": {"case_id"}, "start_analysis": {"case_id","verify_hashes"},
+    "check_case": {"case_id"}, "start_analysis": {"case_id","verify_hashes","fresh"},
     "get_status": {"run_id"}, "list_pods": {"run_id"},
     "get_result": {"run_id","view","pod","kind","query","section","option","limit","offset","pid","node","detail","unit","process_comm"},
     "find_rows": {"run_id","view","where","fields","limit","pod","kind","query","section","option","pid","node"},
@@ -345,14 +346,41 @@ class Service:
         with self.lock:self.pending[token]={"action":action,"details":details,"private":private,"expires":time.monotonic()+self.config.limits.approval_ttl_s}
         return {"status":"approval_required","approval":{"id":token,"action":action,"details":details}}
 
-    def start_analysis(self,case_id,verify_hashes=False):
+    def _matching_run(self, request):
+        matches = []
+        for path in self.jobs.glob("*.json"):
+            job = json.loads(path.read_text(encoding="utf-8"))
+            if job.get("case_file"):
+                if Path(job["case_file"]) != Path(request["case_file"]):
+                    continue
+            elif job.get("case_id") != request["case_id"]:
+                continue
+            if job.get("fingerprint") and job["fingerprint"] != request["fingerprint"]:
+                continue
+            if request["verify_hashes"] and not job.get("verify_hashes"):
+                continue
+            status = self.get_status(path.stem)
+            started = job.get("started_at", 0)
+            if status["status"] in {"starting", "running"} or (
+                    status["status"] == "complete" and started >= request["reuse_since"]):
+                matches.append((started, path.stem, status))
+        if matches:
+            return {"status": "existing_run", "run": max(matches)[2]}
+
+    def start_analysis(self,case_id,verify_hashes=False,fresh=False):
         if type(verify_hashes) is not bool:raise ValueError("verify_hashes must be boolean")
+        if type(fresh) is not bool:raise ValueError("fresh must be boolean")
+        reuse_since = time.time() if fresh else 0
         case=self._case(case_id)
-        existing=[r for r in self.list_runs()["runs"] if r.get("case_id")==case_id and r["status"] in {"starting","running","complete"}]
-        if existing:return {"status":"existing_run","run":existing[-1]}
+        request = {"case_id": case_id, "case_file": str(case), "verify_hashes": verify_hashes,
+                   "fingerprint": self._fingerprint(case), "reuse_since": reuse_since}
+        existing = self._matching_run(request)
+        if existing:
+            return existing
         check=self.check_case(case_id)
-        fingerprint=self._fingerprint(case)
-        return self._request("start_analysis",{"case_id":case_id,"check":check,"verify_hashes":verify_hashes,"estimated_time":"case-dependent; no measured estimate available"},{"case_id":case_id,"case_file":str(case),"verify_hashes":verify_hashes,"fingerprint":fingerprint})
+        if not check.get("passed"):
+            return check
+        return self._request("start_analysis",{"case_id":case_id,"check":check,"verify_hashes":verify_hashes,"estimated_time":"case-dependent; no measured estimate available"},request)
 
     def approve(self,approval_id,approved:bool):
         if type(approved) is not bool:raise ValueError("Approval must be a human boolean")
@@ -368,15 +396,20 @@ class Service:
                     elif item["action"]=="cleanup":result=self._cleanup(item["private"])
                     elif item["action"]=="lookup_iocs":result=self._lookup(item["private"])
                     else:raise ValueError("Unknown approval action")
-            except (ValueError,OSError,RuntimeError) as e:
+            except (ValueError,OSError,RuntimeError,sqlite3.Error) as e:
                 result={"status":"error","error":redact(str(e),self.roots)}
         self.audit.record("human_approval",{"action":item["action"],"approved":approved},result,status=result.get("status","ok"))
         return result
 
     def _start(self,p):
         if self._fingerprint(Path(p["case_file"]))!=p["fingerprint"]:raise ValueError("Inputs changed after preview; request approval again")
-        existing=[r for r in self.list_runs()["runs"] if r.get("case_id")==p["case_id"] and r["status"] in {"starting","running","complete"}]
-        if existing:return {"status":"existing_run","run":existing[-1]}
+        # Serialize the short check-and-launch step across independent CLI sessions.
+        with self.audit.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = self._matching_run(p)
+            return existing or self._launch(p)
+
+    def _launch(self,p):
         run_id=identifier(p["case_id"]+"-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-"+secrets.token_hex(3))
         job=self._job(run_id)
         atomic_json(job,{**p,"run_id":run_id,"status":"starting","started_at":time.time()})

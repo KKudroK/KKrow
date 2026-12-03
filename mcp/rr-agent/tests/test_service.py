@@ -98,6 +98,25 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(self.service.approve(two["approval"]["id"],True)["status"],"existing_run")
             self.assertEqual(launch.call_count,1)
 
+    def test_fresh_analysis_reuses_only_work_started_since_request(self):
+        other = Service(self.cfg, self.cli)
+        with patch("mcp_server.service.subprocess.Popen") as launch:
+            first = self.service.start_analysis("worker-a", fresh=True)
+            pending = other.start_analysis("worker-a", fresh=True)
+            result = self.service.approve(first["approval"]["id"], True)
+            run_id = result["run_id"]
+            case = other.select_case_file(self.service._case("worker-a"))["case_id"]
+            self.assertEqual(other.start_analysis(case, fresh=True)["run"]["run_id"], run_id)
+            job = self.service._job(run_id)
+            state = json.loads(job.read_text())
+            atomic_json(job, {**state, "status": "complete"})
+            self.assertEqual(other.approve(pending["approval"]["id"], True)["run"]["run_id"], run_id)
+            self.assertEqual(other.start_analysis("worker-a")["run"]["run_id"], run_id)
+            again = other.start_analysis("worker-a", fresh=True)
+            self.assertEqual(again["status"], "approval_required")
+            self.assertNotEqual(other.approve(again["approval"]["id"], True)["run_id"], run_id)
+            self.assertEqual(launch.call_count, 2)
+
     def test_query_is_readonly_redacted_and_persisted(self):
         result=self.service.call("get_result",{"run_id":"older","view":"secrets"})
         self.assertEqual(result["status"],"ok")
