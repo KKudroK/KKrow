@@ -195,7 +195,20 @@ def _previous_process(agent, run_id):
     return identities.pop() if len(identities) == 1 else None
 
 
+def _source_address(value):
+    if not isinstance(value, str) or "%" in value:
+        return None
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if address.is_unspecified or address.is_loopback or address.is_multicast or address.is_link_local:
+        return None  # link-local addresses need a network namespace or interface scope
+    return address
+
+
 def _endpoint_pod(agent, origin, selected):
+    """Resolve a current-run UID and, when unambiguous, its observed (node, IP)."""
     from ..resolve import match, pod_rows
 
     rows = pod_rows(agent)
@@ -211,32 +224,37 @@ def _endpoint_pod(agent, origin, selected):
             previous = (agent.state.get("memo") or {}).get("last_pod") or {}
             if previous.get("run_id") == agent.state["run_id"]:
                 candidates = [row for row in candidates if row["uid"] == previous.get("uid")]
-    if len({row["uid"] for row in candidates}) != 1:
+    uids = {row["uid"] for row in candidates}
+    if len(uids) != 1:
         return None, None
-
-    pod = candidates[0]
-    addresses = {row.get("pod_ip") for row in candidates}
-    nodes = {row.get("node") for row in candidates}
-    if len(addresses) != 1 or len(nodes) != 1 or not pod.get("node"):
-        return pod, None
-    try:
-        address = ipaddress.ip_address(pod.get("pod_ip"))
-    except ValueError:
-        return pod, None
-    if address.is_unspecified or address.is_loopback or address.is_multicast:
-        return pod, None
+    uid = uids.pop()
     catalog = agent.state.get("catalog") or {}
     if (catalog.get("pods_truncated") or {}).get(agent.state["run_id"]) is not False:
-        return pod, None
+        return uid, None
+
+    endpoints = set()
+    for row in candidates:
+        value = row.get("pod_ip")
+        if value is None or value == "":
+            continue  # This observation cannot establish a competing endpoint.
+        node = row.get("node")
+        address = _source_address(value)
+        if not isinstance(node, str) or not node.strip() or address is None:
+            return uid, None
+        endpoints.add((node, address))
+    if len(endpoints) != 1:
+        return uid, None
+
+    node, address = endpoints.pop()
     for row in rows:
-        if row["uid"] == pod["uid"] or row.get("node") != pod["node"]:
+        if row["uid"] == uid:
             continue
-        try:
-            if ipaddress.ip_address(row.get("pod_ip")) == address:
-                return pod, None
-        except ValueError:
+        other_node = row.get("node")
+        if isinstance(other_node, str) and other_node.strip() and other_node != node:
             continue
-    return pod, str(address)
+        if _source_address(row.get("pod_ip")) == address:
+            return uid, None
+    return uid, (node, str(address))
 
 
 def contextual_endpoint(agent, question, *, screens=()):
@@ -272,8 +290,8 @@ def contextual_endpoint(agent, question, *, screens=()):
     selected, scope = pod_scope(agent)
     if names_pod_source and scope.get("pinned"):
         selected = None
-    pod, source_ip = _endpoint_pod(agent, origin[1] if origin else None, selected) if names_pod_source or selected else (None, None)
-    if (names_pod_source or selected) and pod is None:
+    pod_uid, source = _endpoint_pod(agent, origin[1] if origin else None, selected) if names_pod_source or selected else (None, None)
+    if (names_pod_source or selected) and pod_uid is None:
         return {"status": "clarification", "message": "연결의 출발 파드를 하나 지정해 주세요."}
 
     deadline = time.monotonic() + MAX_SCAN_SECONDS
@@ -290,37 +308,46 @@ def contextual_endpoint(agent, question, *, screens=()):
 
     notes = []
     unresolved_reference = False
-    node_scope = {"node": pod["node"]} if pod and pod.get("node") else {}
-    uid_scope = {"pod": pod["uid"]} if pod else {}
+    node_scope = {"node": source[0]} if source else {}
+    uid_scope = {"pod": pod_uid} if pod_uid else {}
     tcp_scope = {"kind": "tcp"} if re.search(r"\bTCP\b", text, re.I) else {}
-    if pod is None or source_ip:
+    if pod_uid is None or source:
         sock_where = {"dst_ip": ip, "state": {"op": "ne", "value": "LISTEN"}}
         ct_where = {"orig_dst_ip": ip}
-        if source_ip:
-            sock_where["src_ip"] = source_ip
-            ct_where["orig_src_ip"] = source_ip
-            notes.append("같은 노드에서 파드 주소와 일치하는 출발지의 연결을 표시합니다.")
+        if source:
+            sock_where["src_ip"] = source[1]
+            ct_where["orig_src_ip"] = source[1]
+            notes.append("같은 run과 노드에서 파드 주소와 일치하는 출발 IP의 연결 흔적을 표시합니다.")
         sockets = find("sockets", sock_where, **tcp_scope, **node_scope)
-        rows = (_evidence(sockets) or {}).get("data")
+        socket_evidence = _evidence(sockets) or {}
+        rows = socket_evidence.get("data")
         rows = rows if isinstance(rows, list) else []
+        incomplete_owners = (socket_evidence.get("truncated") is True or sockets.get("complete") is False
+                             or type(sockets.get("matched")) is int and sockets["matched"] > len(rows))
         owners = [(entry.get("node_id") or row.get("node_id"), entry.get("host_pid"), entry.get("process_key"))
                   for row in rows if isinstance(row, dict) and isinstance(row.get("owners"), list)
                   for entry in row["owners"] if isinstance(entry, dict) and type(entry.get("host_pid")) is int
+                  and entry["host_pid"] > 0
                   and (not row.get("node_id") or entry.get("node_id") in (None, row["node_id"]))
-                  and (pod is None or entry.get("pod_uid") == pod["uid"])]
+                  and (pod_uid is None or entry.get("pod_uid") == pod_uid
+                       and isinstance(entry.get("process_key"), str) and entry["process_key"])]
         if owner and previous:
             identity = _previous_process(agent, run_id)
             if identity and identity in owners:
                 notes.append(f"직전 프로세스(PID {identity[1]})를 이 조건의 소켓 소유자에서 확인했습니다.")
             elif identity:
-                if type(sockets.get("matched")) is int and sockets["matched"] > len(rows):
+                if incomplete_owners:
                     unresolved_reference = True
                 notes.append(f"표시된 소켓에서 직전 프로세스(PID {identity[1]})와 일치하는 소유자는 확인되지 않았습니다.")
             else:
                 unresolved_reference = True
                 notes.append("직전 프로세스를 하나로 확인하지 못해 관측된 소켓 소유자를 표시합니다.")
         if owner and not owners:
-            notes.append("표시한 연결의 소유 프로세스는 확인되지 않았습니다.")
+            unresolved_reference = unresolved_reference or incomplete_owners
+            notes.append("표시된 소켓에서 해당 파드의 소유 프로세스는 확인되지 않았습니다." if pod_uid else
+                         "표시된 소켓에서 소유 프로세스는 확인되지 않았습니다.")
+        elif owner and pod_uid and not previous:
+            notes.append("해당 파드 UID와 일치하는 프로세스를 표시된 소켓의 소유자에서 확인했습니다.")
         if http and send or not owners:
             find("conntrack", ct_where, **tcp_scope, **node_scope)
     else:
@@ -330,15 +357,15 @@ def contextual_endpoint(agent, question, *, screens=()):
         find("sessions", {"remote_ip": ip, "direction": _OUTBOUND}, kind="http", **uid_scope, **node_scope)
     if send:
         send_where = {"object_label": {"op": "endpoint_ip", "value": ip}}
-        if pod:
-            send_where["subject_pod_uid"] = {"op": "eq", "value": pod["uid"]}
+        if pod_uid:
+            send_where["subject_pod_uid"] = {"op": "eq", "value": pod_uid}
         find("activities", send_where, kind="send", **uid_scope, **node_scope)
         notes.append("HTTP 요청과 전송 행위는 각 근거로 표시합니다. TCP 연결만으로 전송 성공을 판정할 수 없습니다.")
 
     result = _combine(results, notes=notes)
     if any(entry.get("status") != "ok" for entry in results):
         if not any(_evidence(entry) for entry in results):
-            if pod and not source_ip:
+            if pod_uid and not source:
                 return {"status": "limited", "answer_state": "partial", "message": notes[0]}
             return result
         return {**result, "status": "limited", "answer_state": "partial"}

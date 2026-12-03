@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent.cells.query import ground
+from agent.cells.query import _socket_owner_screen, ground
 from mcp_server.ioc import extract_iocs
 from mcp_server.rrudrok_cli import RrudrokCLI
 from mcp_server.shaping import bounded
@@ -268,6 +268,133 @@ class RoutedConditionTests(unittest.TestCase):
         self.assertEqual(result["answer_state"], "partial")
         self.assertIn("조회 시간 한도", result["message"])
         self.assertIn("/tmp/test", result["message"])
+
+
+class SocketOwnerTests(unittest.TestCase):
+    question = "192.0.2.20에 연결된 소켓을 보여 줘. 소유 프로세스와 파드도 같이 보여 줘."
+    screens = ({"view": "sockets", "query": "192.0.2.20"},
+               {"view": "processes", "query": "192.0.2.20"}, {"view": "pods"})
+
+    class Service(FakeService):
+        # The process and Pod fields are on the same owner inside the socket row.
+        owners = [{"comm": "worker", "host_pid": 61, "pod_name": "api-555", "pod_uid": "uid-1"}]
+        complete = True
+        truncated = False
+        zero = False
+        wrong_scope = False
+        missing_evidence = False
+
+        def call(self, name, args):
+            if name != "find_rows":
+                return super().call(name, args)
+            self.calls.append((name, args))
+            if self.missing_evidence:
+                return {"status": "ok"}
+            where = args["where"]
+            row = {"src_ip": where.get("src_ip", "10.0.1.2"), "src_port": 46001,
+                   "dst_ip": where.get("dst_ip", "10.0.1.3"), "dst_port": 8000,
+                   "state": "ESTABLISHED", "protocol": "TCP", "owners": self.owners}
+            selector = {key: value for key, value in args.items() if key not in ("run_id", "view")}
+            if self.wrong_scope:
+                selector = {**selector, "pod": "uid-other"}
+            data = [] if self.zero else [row]
+            return {"status": "ok" if self.complete else "limited",
+                    "complete": self.complete, "matched": len(data), "evidence": {
+                        "id": "E-0123456789abcdef", "view": "sockets", "run_id": args["run_id"],
+                        "data": data, "selector": selector, "truncated": self.truncated,
+                        "digest": {"total": len(data), "partial": not self.complete}}}
+
+    def ask(self, service, *, question=None, screens=None, need="investigate", pinned=False):
+        model = FakeModel([route(view="none"), json.dumps({"screens": screens or self.screens, "need": need})])
+        agent = InvestigationAgent(service, model_client=model)
+        agent.handle("/use drive-1")
+        if pinned:
+            agent.state["focus"] = {"pod": "uid-1", "pod_label": "app/api-555"}
+        result = agent.handle(question or self.question)
+        self.assertEqual(len(model.messages), 2)
+        self.assertIn("[메모]", model.messages[0][-1]["content"])
+        self.assertIn("[도구 고르기]", model.messages[1][-1]["content"])
+        calls = [(name, args) for name, args in service.calls if name in ("get_result", "find_rows")]
+        return result, calls
+
+    def test_same_socket_row_satisfies_show_and_investigate(self):
+        for need in ("show", "investigate"):
+            with self.subTest(need=need), patch("agent.cells.query_codeact.run", side_effect=AssertionError("unneeded CodeAct")):
+                result, calls = self.ask(self.Service(), need=need, pinned=True)
+                self.assertEqual([name for name, _ in calls], ["find_rows"])
+                args = calls[0][1]
+                self.assertEqual(args["pod"], "uid-1")
+                self.assertEqual(args["where"], {"dst_ip": "192.0.2.20", "state": {"op": "ne", "value": "LISTEN"}})
+                self.assertEqual(result["answer_state"], "complete")
+                self.assertEqual(result["answer_node"], "fixed")
+                self.assertIn("worker pid 61 api-555", result["message"])
+
+    def test_inbound_ipv6_uses_source_address_and_honors_protocol(self):
+        result, calls = self.ask(
+            self.Service(), question="[2001:db8::7]에서 들어온 TCP 소켓과 소유 프로세스 및 파드를 함께 알려줘.",
+            screens=({"view": "sockets", "kind": "tcp"}, {"view": "pods"}))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1]["kind"], "tcp")
+        self.assertEqual(calls[0][1]["where"]["src_ip"], "2001:db8::7")
+        self.assertNotIn("dst_ip", calls[0][1]["where"])
+
+    def test_missing_owner_pod_and_truncated_rows_keep_scoped_evidence(self):
+        for issue in ("empty_owners", "disjoint_owner_data", "truncated", "unfinished"):
+            with self.subTest(issue=issue):
+                service = self.Service()
+                if issue == "empty_owners":
+                    service.owners = []
+                elif issue == "disjoint_owner_data":
+                    service.owners = [{"host_pid": 61, "comm": "worker"}, {"pod_name": "other-pod"}]
+                elif issue == "truncated":
+                    service.truncated = True
+                else:
+                    service.complete = False
+                result, calls = self.ask(service)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(result["status"], "limited")
+                self.assertEqual(result["answer_state"], "partial")
+                self.assertIn("192.0.2.20:8000", result["message"])
+                self.assertIn("확인", result["message"])
+
+    def test_complete_scoped_zero_is_distinct_from_missing_evidence(self):
+        service = self.Service()
+        service.zero = True
+        result, calls = self.ask(service)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["answer_state"], "complete")
+        self.assertIn("소켓 0건", result["message"])
+        for issue in ("missing_evidence", "wrong_scope"):
+            with self.subTest(issue=issue):
+                service = self.Service()
+                setattr(service, issue, True)
+                result, calls = self.ask(service, pinned=True)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(result["status"], "unverified")
+                self.assertEqual(result["answer_state"], "mismatch")
+                self.assertNotIn("소켓 0건", result["message"])
+                self.assertNotIn("worker pid", result["message"])
+
+    def test_independent_clauses_and_explicit_screen_filters_are_not_pruned(self):
+        samples = (
+            ("192.0.2.20에 연결된 소켓과 소유 프로세스를 보여 줘. 프로세스 목록도 보여 줘.", self.screens),
+            ("192.0.2.20에 연결된 소켓과 소유 프로세스를 보여 줘. 그 파드 상세도 보여 줘.", self.screens),
+            ("192.0.2.20에 연결된 소켓 소유 프로세스와 변조를 엮어 원인을 알려 줘.", self.screens),
+            ("192.0.2.20와 연결된 소켓과 소유 프로세스를 보여 줘.", self.screens),
+            (self.question, ({"view": "sockets", "option": ["filters"]}, {"view": "processes"})),
+            (self.question, ({"view": "sockets"}, {"view": "processes", "query": "worker"})),
+            (self.question, ({"view": "sockets"}, {"view": "conntrack"})),
+        )
+        for question, screens in samples:
+            with self.subTest(question=question, screens=screens):
+                self.assertIsNone(_socket_owner_screen(screens, question))
+        question = "192.0.2.20에 연결된 소켓과 소유 프로세스가 어떤 변조를 했는지 이어서 조사해 줘."
+        with patch("agent.cells.query_codeact.run", return_value={"status": "ok", "message": "추가 조사"}) as run:
+            _, calls = self.ask(self.Service(), question=question,
+                                screens=({"view": "sockets"}, {"view": "drift"}))
+        run.assert_called_once()
+        self.assertEqual([args["view"] for _, args in calls], ["sockets", "drift"])
 
 
 if __name__ == "__main__":

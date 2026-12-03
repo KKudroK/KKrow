@@ -25,7 +25,7 @@ Korean prompt, and a choice called 분석 drew every answer to it (11-28 EC2).
 """
 from __future__ import annotations
 
-from ipaddress import IPv4Address, AddressValueError
+from ipaddress import IPv4Address, AddressValueError, ip_address
 import json
 import re
 
@@ -153,6 +153,18 @@ _PROCESS_SUBJECT = re.compile(
 _AMBIGUOUS = re.compile(r"말고|빼고|제외|아닌|없는\s+쪽|비교|또는|그리고\s+다른")
 _INVESTIGATION = re.compile(r"인과|교차|왜|원인|연관성을|어떻게\s+이어|전부\s+추적|그리고|추가로|그다음")
 _CACHING_FIELD = re.compile(r"캐시\s*(?:여부|상태|페이지|바이트)")
+_SHOW_ROWS = r"(?:보여\s*(?:줘(?:요)?|주세요)|알려\s*(?:줘(?:요)?|주세요))"
+_SOCKET_OWNER_REQUEST = re.compile(
+    r"\s*(?P<address>\[[0-9a-f:.]+\]|[0-9a-f:.]+)\s*"
+    r"(?:(?:에|으로|로)\s*(?:연결된|향한|향하는)|"
+    r"(?P<incoming>에서|로부터)\s*(?:들어온|받은|수신한))\s*"
+    r"(?:(?P<protocol>tcp|udp)\s+)?소켓(?:들)?(?:\s*목록)?"
+    rf"(?:을?\s*(?:{_SHOW_ROWS}|있(?:어(?:요)?|나요))\s*[.?!]\s*|\s*(?:과|이랑|및|,)\s*)"
+    r"(?:(?:그|해당)\s+)?(?:소켓의\s+)?소유\s*프로세스"
+    r"(?P<pod>\s*(?:와|및|랑|이랑|,)\s*(?:소유\s*)?(?:파드|pod))?"
+    rf"\s*(?:를|도)?\s*(?:같이|함께)?\s*{_SHOW_ROWS}\s*[.?!]?\s*",
+    re.I,
+)
 
 
 def _paths(question):
@@ -225,6 +237,82 @@ def _bind_request(screens, question, changes):
     if bound != screens:
         changes.append("질문에 명시한 대상과 범위를 조회에 적용")
     return bound, fixed
+
+
+def _socket_owner_screen(screens, question):
+    """Bind a direct, directional socket listing with row-local owner columns."""
+    request = _SOCKET_OWNER_REQUEST.fullmatch(question)
+    if not request:
+        return None
+    try:
+        address = str(ip_address(request["address"].strip("[]")))
+    except ValueError:
+        return None
+    protocol = request["protocol"].lower() if request["protocol"] else None
+    socket = next((screen for screen in screens if screen["view"] == "sockets"), None)
+    if socket is None:
+        return None
+    # Only discard unqualified companion views, or a process query that repeats
+    # the socket's peer. Distinct selectors or extra tasks need ordinary planning.
+    for screen in screens:
+        if screen["view"] == "pods" and screen.keys() == {"view"}:
+            continue
+        if (screen["view"] == "processes" and screen.keys() <= {"view", "query"}
+                and screen.get("query") in (None, address)):
+            continue
+        if screen is not socket or not screen.keys() <= {"view", "query", "kind"}:
+            return None
+        if screen.get("query") not in (None, address) or screen.get("kind") not in (None, protocol):
+            return None
+    endpoint = "src_ip" if request["incoming"] else "dst_ip"
+    where = {endpoint: address, "state": {"op": "ne", "value": "LISTEN"}}
+    return {"view": "sockets", "where": where, **({"kind": protocol} if protocol else {})}, bool(request["pod"])
+
+
+def _read_socket_owners(agent, decision, screen, include_pod):
+    from . import query_fixed
+
+    filters = {key: value for key, value in screen.items() if key != "view"}
+    _record(agent, decision, "fixed", "sockets", filters)
+    result = query_fixed.run(agent, decision, infer_pid=False)
+    if result.get("status") not in ("ok", "limited"):
+        return result
+    evidence = result.get("evidence") or {}
+    requirements = result.get("query_requirements") or []
+    selector = evidence.get("selector") if isinstance(evidence, dict) else None
+    if (not isinstance(evidence, dict)
+            or evidence.get("run_id") != agent.state["run_id"] or evidence.get("view") != "sockets"
+            or not isinstance(selector, dict) or not requirements
+            or any(selector.get(key) != value for key, value in requirements[0]["selector"].items())):
+        return {"status": "unverified", "answer_state": "mismatch",
+                "message": "요청한 run과 주소 조건에 맞는 소켓 근거를 확인하지 못했습니다."}
+
+    data = evidence.get("data")
+    rows = data if isinstance(data, list) else []
+    total = result.get("matched")
+    view_limited = (result.get("complete") is not True or evidence.get("truncated")
+                    or not isinstance(data, list) or type(total) is not int or total != len(rows))
+    owners_limited = any(not _socket_owners_visible(row, include_pod) for row in rows)
+    if not view_limited and not owners_limited:
+        return result
+    notes = list(result.get("notes") or [])
+    if view_limited:
+        notes.append("표시된 소켓에서 확인한 소유자만 보여 줍니다. 전체 소유자 목록은 확인하지 못했습니다.")
+    if owners_limited:
+        notes.append("일부 소켓은 소유 프로세스나 요청한 파드가 메모리 근거에 완전히 표시되지 않습니다.")
+    return {**result, "status": "limited", "notes": notes}
+
+
+def _socket_owners_visible(row, include_pod):
+    owners = row.get("owners") if isinstance(row, dict) else None
+    # The socket renderer displays up to three owners per row.
+    return isinstance(owners, list) and 0 < len(owners) <= 3 and all(
+        isinstance(owner, dict)
+        and (isinstance(owner.get("comm"), str) and bool(owner["comm"].strip())
+             or type(owner.get("host_pid")) is int and owner["host_pid"] > 0)
+        and (not include_pod or isinstance(owner.get("pod_name"), str) and bool(owner["pod_name"].strip()))
+        for owner in owners
+    )
 
 
 def _ports(text: str) -> set[str]:
@@ -552,6 +640,10 @@ def run(agent, decision):
         if endpoint is not None:
             _record(agent, decision, "fixed", screens[0]["view"], {})
             return endpoint
+        if direct := _socket_owner_screen(screens, question):
+            screen, include_pod = direct
+            plan.update(need=SHOW, mode="fixed", grounded_read=True, screens=[screen])
+            return _read_socket_owners(agent, decision, screen, include_pod)
     if plan["mode"] == "codeact":
         _record(agent, decision, "codeact", NO_VIEW, {})
         # The planned screens first: their digests are CodeAct's starting point.

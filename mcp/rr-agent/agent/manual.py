@@ -236,7 +236,7 @@ VIEW_MANUAL = """[화면 설명서] rrudrok 분석 결과 화면. 화면 하나�
 - objects: 복원된 런타임 객체의 유형과 출처 등 구조 메타데이터. query는 검색어.
 - bindings: 프로세스 및 런타임 객체의 커널 자원 연결. kind는 런타임(go, native, rust), query는 객체 ID. option socket은 소켓만, object_backed는 같은 노드와 수집 대상에 실제 객체가 기록된 연결만 고른다. 두 조건은 함께 쓸 수 있다.
 3단계 통신·데이터
-- sockets: 커널 소켓(프로토콜·주소·상태·소유 프로세스). query는 IP 또는 명시된 포트 번호. option: filters(소켓에 부착된 cBPF 등 필터 메타데이터), timewait(TIME_WAIT 소켓).
+- sockets: 커널 소켓(프로토콜·주소·상태·소유 프로세스와 그 파드). query는 IP 또는 명시된 포트 번호. option: filters(소켓에 부착된 cBPF 등 필터 메타데이터), timewait(TIME_WAIT 소켓).
 - conntrack: 커널에 남은 연결 추적 흐름과 상태. query는 IP 또는 명시된 포트 번호.
 - between: 파드 간·노드 간 확인된 통신 관계(직접 TCP, conntrack, Service VIP)와 상대. query는 상대 파드 이름·IP. option cross_node는 서로 다른 노드 사이만.
 - sessions: 메모리에서 복원한 HTTP·gRPC·TLS 복호화·K8s API 요청. kind: http, grpc, tls, k8s_api. query는 URI·호스트·SNI 검색어.
@@ -260,7 +260,7 @@ VIEW_MANUAL = """[화면 설명서] rrudrok 분석 결과 화면. 화면 하나�
 
 
 PICK_RULES = """[도구 고르기 규칙] [도구 고르기] 요청이 오면 바로 위 query 질문에 쓸 화면을 먼저 고르고, 그다음 처리 방식을 고른다.
-- screens: 답에 필요한 화면을 화면 설명서에서 1~3개 고른다. 질문에 나온 대상마다 그 대상을 보여 주는 화면을 넣는다.
+- screens: 답에 필요한 화면을 화면 설명서에서 1~3개 고른다. 한 행에서 함께 볼 수 있는 항목은 같은 화면으로 조회한다. 소켓의 소유 프로세스와 파드는 sockets에 함께 나온다. 별도의 프로세스 목록이나 파드 상세를 요청한 경우에 그 화면을 추가한다.
 - 질문이 직전 화면의 #번호를 가리키면 그 항목이 나온 화면을 넣는다. 파드를 가리키면 pod 화면이다.
 - kind·query는 질문에 그 종류나 검색어가 나올 때만 적는다(예: memfd 흔적 있어? → drift kind=memfd_fileless). 종류를 말하지 않은 질문에는 쓰지 않는다.
 - option도 질문이 해당 조건을 언급할 때만 적는다(소켓 필터 → sockets option=["filters"], 같은 토큰이 여러 파드에 있는지 → secrets option=["cross_pod","sightings"]). 포트를 지정한 질문에서 sockets·conntrack query는 포트 번호로 적는다.
