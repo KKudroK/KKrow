@@ -102,9 +102,9 @@ fn banner(out: &mut impl Write, color: bool, size: MascotSize) -> Result<()> {
     writeln!(out)?;
     match (size, color) {
         (MascotSize::Compact, true) => {
-            let rows: [String; 4] =
+            let rows: [String; 5] =
                 serde_json::from_str(include_str!("../assets/rrudrok_mascot_compact.json"))?;
-            for (row, label) in rows.iter().zip([title, description, "", backend]) {
+            for (row, label) in rows.iter().zip(["", title, description, "", backend]) {
                 writeln!(out, "  {row}   {label}")?;
             }
         }
@@ -123,12 +123,13 @@ fn banner(out: &mut impl Write, color: bool, size: MascotSize) -> Result<()> {
         (MascotSize::Compact, false) => {
             for (row, label) in [
                 "╭──┬──────┬──╮",
+                "│  │      │  │",
                 "│  │ ▪  ▪ │  │",
                 "│  │      │  │",
                 "╰▀▀┴──────┴▀▀╯",
             ]
             .iter()
-            .zip([title, description, "", backend])
+            .zip(["", title, description, "", backend])
             {
                 writeln!(out, "  {row}   {label}")?;
             }
