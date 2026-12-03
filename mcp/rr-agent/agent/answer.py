@@ -177,6 +177,40 @@ class AnswerNode:
     def __init__(self, agent):
         self.agent = agent
 
+    def assess(self, result: dict) -> dict:
+        """Check execution against the grounded question before rendering or remembering it."""
+        required = result.get("query_requirements") or []
+        if not required or result.get("status") not in ("ok", "limited"):
+            return result
+        evidence = result.get("evidence")
+        envelopes = evidence if isinstance(evidence, list) else [evidence]
+
+        def covers(envelope, requirement):
+            if not isinstance(envelope, dict) or envelope.get("view") != requirement["view"]:
+                return False
+            selector = envelope.get("selector") or {}
+            return all(selector.get(key) == value for key, value in requirement["selector"].items())
+
+        missing = [requirement for requirement in required if not any(covers(env, requirement) for env in envelopes)]
+        matched = [env for env in envelopes if any(covers(env, requirement) for requirement in required)]
+        if not matched:
+            return {**result, "evidence": [], "status": "unverified", "answer_state": "mismatch",
+                    "message": "요청에 지정한 대상과 조회 조건이 적용된 근거를 확인하지 못했습니다."}
+        limited = result.get("status") == "limited" or bool(result.get("failed")) or any(
+            (env.get("scope") or {}).get("unscoped_pod")
+            or (env.get("digest") or {}).get("partial") and not (env.get("digest") or {}).get("known_total")
+            for env in matched)
+        if missing or limited:
+            remaining = ", ".join(dict.fromkeys(safe_text(item["view"]) for item in missing))
+            note = (f"요청 조건을 확인하지 못한 조회는 {remaining}입니다." if remaining else
+                    "조회에 제한이 있어 확인한 항목과 범위만 표시합니다.")
+            notes = list(result.get("notes") or [])
+            assessed = {**result, "evidence": matched, "answer_state": "partial"}
+            if result.get("status") == "limited" and assessed.get("message"):
+                notes.append(str(assessed.pop("message")))
+            return {**assessed, "notes": [note, *notes]}
+        return {**result, "answer_state": "complete"}
+
     # ---- entry point -------------------------------------------------
     def compose(self, question: str, result: dict) -> tuple[str, str]:
         """Return (text, source); source is 'fixed', 'model' or 'cell'."""
@@ -186,7 +220,8 @@ class AnswerNode:
             ttl = getattr(getattr(getattr(self.agent.service, "config", None), "limits", None), "approval_ttl_s", None)
             return approval_prompt(result["approval"], ttl_s=ttl), "fixed"
         if status == "error":
-            explicit = (getattr(self.agent, "query_plan", None) or {}).get("explicit")
+            plan = getattr(self.agent, "query_plan", None) or {}
+            explicit = plan.get("explicit") or plan.get("grounded_read")
             return self._error(question, result, model_route and not explicit)
         if status == "ok" and result.get("answer_mode") in ("verified_facts", "source_excerpts"):
             # CodeAct: the app already read the values from the sources and wrote

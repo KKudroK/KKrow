@@ -107,6 +107,10 @@ class CLIError(RuntimeError):
     pass
 
 
+class CLITimeout(CLIError):
+    pass
+
+
 def error_text(raw: str) -> str:
     """The rrudrok error line ("error [code]: message") without the rest of stderr."""
     for line in raw.splitlines():
@@ -132,7 +136,7 @@ class RrudrokCLI:
             try:
                 p=subprocess.run([self.executable,"--json","--color","never",*map(str,args)],shell=False,stdout=stdout,stderr=stderr,timeout=self.timeout_s if timeout_s is None else timeout_s,env=env)
             except subprocess.TimeoutExpired as exc:
-                raise CLIError("rrudrok query timed out") from exc
+                raise CLITimeout("rrudrok query timed out") from exc
             except OSError as exc:
                 raise CLIError("rrudrok executable is unavailable; configure paths.rrudrok") from exc
             if stdout.tell()>self.max_bytes:
@@ -196,7 +200,7 @@ class RrudrokCLI:
         """Keep the native JSON list envelope and its pagination metadata."""
         return self.show(result_dir, view, _page=True, **kwargs)
 
-    def show(self, result_dir:Path, view:str, *, pod=None,kind=None,query=None,section=None,option=None,limit=50,offset=0,pid=None,node=None,detail=False,all=False,_page=False):
+    def show(self, result_dir:Path, view:str, *, pod=None,kind=None,query=None,section=None,option=None,limit=50,offset=0,pid=None,node=None,detail=False,all=False,_page=False,_timeout_s=None):
         if view not in COMMANDS:
             raise ValueError("Unsupported rrudrok view")
         if type(limit) is not int or not 1<=limit<=1000 or type(offset) is not int or offset<0:
@@ -231,7 +235,10 @@ class RrudrokCLI:
             raise ValueError("Only the pod view has sections")
         for flag, *values in option_arguments(view, option):
             args.extend((self._filter(view, flag), *values))
-        return self.run_json(args, profile=False) if _page else self.run_json(args)
+        options = {"profile": False} if _page else {}
+        if _timeout_s is not None:
+            options["timeout_s"] = min(self.timeout_s, _timeout_s)
+        return self.run_json(args, **options)
 
     def socket_entity(self, result_dir: Path, address: str, *, node: str):
         """Resolve an exact socket from a filter row, scoped to its node."""

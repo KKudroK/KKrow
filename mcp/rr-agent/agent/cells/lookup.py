@@ -1,6 +1,7 @@
 """Explicit read-only requests that can be resolved without a model."""
 import ipaddress
 import re
+import time
 
 from .. import memo
 from ..router import RouteDecision, safe_text
@@ -34,6 +35,11 @@ _CODE = re.compile(rf"(?P<comm>{_NAME})의\s+(?P<name>[A-Za-z_][\w./*()\-]+)\s+(
 _BINDINGS = re.compile(rf"(?P<comm>{_NAME})(?:의)?\s+Go\s+객체가\s+잡고\s+있는\s+소켓{_SHOW}", re.I)
 _COMPARE = re.compile(rf"노드(?:끼리|\s*간)\s+통신\s*관계{_SHOW}\s*\(?(?P<run>[\w.+-]{{1,96}})(?:과|와)\s+비교\)?")
 _STAGE = re.compile(r"s\d+|t(?:plus|\+)\d+", re.I)
+_DESTINATION = re.compile(rf"(?<![\w.:\[])({_ADDRESS})\s*(?:으로|로|에)\s*", re.I)
+_POD_SOURCE = re.compile(r"(?<![\w/.-])([a-z0-9][a-z0-9/.-]*)"
+                         r"(?:의?\s+(?:파드|pod)\s*(?:ip|주소)?)?(?:에서|로부터)\s*$", re.I)
+_PREVIOUS_PROCESS = re.compile(r"(?:방금|아까|직전(?:에)?)\s*(?:본|확인한|보여\s*준)?\s*프로세스")
+_OUTBOUND = ["outbound", "request", "client", "send", "write"]
 
 
 def _one(view, **selectors):
@@ -172,6 +178,171 @@ def _endpoint(agent, request):
     notes = (["연결 기록만으로 프로세스 소유자를 지정할 수 없습니다."] if view == "sockets" else
              ["TCP 연결 흔적으로 HTTP 요청이나 전송을 확인할 수 없습니다."])
     return _combine([primary, secondary], notes=notes)
+
+
+def _previous_process(agent, run_id):
+    targets = getattr(agent, "targets", None) or {}
+    rows = targets.get("items") or (agent.state.get("memo") or {}).get("items", [])
+    identities = set()
+    for item in rows:
+        target = item.get("target") or {}
+        process = target.get("process") or {}
+        if process.get("run_id", item.get("run_id")) != run_id:
+            continue
+        node, pid, key = process.get("node"), process.get("pid"), process.get("key") or process.get("process_key")
+        if isinstance(node, str) and node and type(pid) is int and pid > 0 and isinstance(key, str) and key:
+            identities.add((node, pid, key))
+    return identities.pop() if len(identities) == 1 else None
+
+
+def _endpoint_pod(agent, origin, selected):
+    from ..resolve import match, pod_rows
+
+    rows = pod_rows(agent)
+    candidates = [row for row in rows if row["uid"] == selected] if selected else []
+    if origin:
+        direct = [row for row in rows if row["uid"] == origin]
+        labels = list(dict.fromkeys(row["label"] for row in rows if row.get("label")))
+        label, _ = match(origin, labels)
+        candidates = direct or [row for row in rows if label and row.get("label") == label]
+        if selected:
+            candidates = [row for row in candidates if row["uid"] == selected]
+        elif len({row["uid"] for row in candidates}) > 1:
+            previous = (agent.state.get("memo") or {}).get("last_pod") or {}
+            if previous.get("run_id") == agent.state["run_id"]:
+                candidates = [row for row in candidates if row["uid"] == previous.get("uid")]
+    if len({row["uid"] for row in candidates}) != 1:
+        return None, None
+
+    pod = candidates[0]
+    addresses = {row.get("pod_ip") for row in candidates}
+    nodes = {row.get("node") for row in candidates}
+    if len(addresses) != 1 or len(nodes) != 1 or not pod.get("node"):
+        return pod, None
+    try:
+        address = ipaddress.ip_address(pod.get("pod_ip"))
+    except ValueError:
+        return pod, None
+    if address.is_unspecified or address.is_loopback or address.is_multicast:
+        return pod, None
+    catalog = agent.state.get("catalog") or {}
+    if (catalog.get("pods_truncated") or {}).get(agent.state["run_id"]) is not False:
+        return pod, None
+    for row in rows:
+        if row["uid"] == pod["uid"] or row.get("node") != pod["node"]:
+            continue
+        try:
+            if ipaddress.ip_address(row.get("pod_ip")) == address:
+                return pod, None
+        except ValueError:
+            continue
+    return pod, str(address)
+
+
+def contextual_endpoint(agent, question, *, screens=()):
+    """Use a chosen network view to satisfy explicit follow-ups after routing."""
+    from mcp_server.service import MAX_SCAN_SECONDS
+    from ..resolve import pod_scope
+
+    if not any(s.get("view") in {"sockets", "conntrack", "sessions", "activities"} for s in screens):
+        return None
+    if re.search(r"말고|대신|아닌|제외|비교|보고서|삭제|재분석|들어온|받은\s*연결|수신\s*연결", question):
+        return None
+    destinations = list(_DESTINATION.finditer(question))
+    if len(destinations) != 1:
+        return None
+    dest = destinations[0]
+    try:
+        ip = str(ipaddress.ip_address(dest[1].strip("[]")))
+    except ValueError:
+        return None
+    text = question[dest.end():]
+    previous = bool(_PREVIOUS_PROCESS.search(text))
+    owner = "소유" in text and "프로세스" in text
+    http = bool(re.search(r"\bhttp\s*(?:요청|세션)", text, re.I))
+    send = bool(re.search(r"(?:데이터\s*)?전송|유출", text))
+    connection = bool(re.search(r"\bTCP\b|연결|소켓", text, re.I))
+    origin_text = question[:dest.start()].rstrip()
+    origin = _POD_SOURCE.search(origin_text)
+    names_pod_source = bool(origin or re.search(r"(?:파드|pod)\s*(?:ip|주소)?\s*(?:에서|로부터)$", origin_text, re.I))
+    if not (connection and (owner and (previous or names_pod_source) or http and send)):
+        return None
+
+    run_id = agent.state["run_id"]
+    selected, scope = pod_scope(agent)
+    if names_pod_source and scope.get("pinned"):
+        selected = None
+    pod, source_ip = _endpoint_pod(agent, origin[1] if origin else None, selected) if names_pod_source or selected else (None, None)
+    if (names_pod_source or selected) and pod is None:
+        return {"status": "clarification", "message": "연결의 출발 파드를 하나 지정해 주세요."}
+
+    deadline = time.monotonic() + MAX_SCAN_SECONDS
+    results = []
+
+    def find(view, where, **filters):
+        if time.monotonic() >= deadline:
+            result = {"status": "limited"}
+        else:
+            result = agent.call("find_rows", {"run_id": run_id, "view": view, "where": where, "limit": 10, **filters})
+        result = {**result, "lookup_view": view}
+        results.append(result)
+        return result
+
+    notes = []
+    unresolved_reference = False
+    node_scope = {"node": pod["node"]} if pod and pod.get("node") else {}
+    uid_scope = {"pod": pod["uid"]} if pod else {}
+    tcp_scope = {"kind": "tcp"} if re.search(r"\bTCP\b", text, re.I) else {}
+    if pod is None or source_ip:
+        sock_where = {"dst_ip": ip, "state": {"op": "ne", "value": "LISTEN"}}
+        ct_where = {"orig_dst_ip": ip}
+        if source_ip:
+            sock_where["src_ip"] = source_ip
+            ct_where["orig_src_ip"] = source_ip
+            notes.append("같은 노드에서 파드 주소와 일치하는 출발지의 연결을 표시합니다.")
+        sockets = find("sockets", sock_where, **tcp_scope, **node_scope)
+        rows = (_evidence(sockets) or {}).get("data")
+        rows = rows if isinstance(rows, list) else []
+        owners = [(entry.get("node_id") or row.get("node_id"), entry.get("host_pid"), entry.get("process_key"))
+                  for row in rows if isinstance(row, dict) and isinstance(row.get("owners"), list)
+                  for entry in row["owners"] if isinstance(entry, dict) and type(entry.get("host_pid")) is int
+                  and (not row.get("node_id") or entry.get("node_id") in (None, row["node_id"]))
+                  and (pod is None or entry.get("pod_uid") == pod["uid"])]
+        if owner and previous:
+            identity = _previous_process(agent, run_id)
+            if identity and identity in owners:
+                notes.append(f"직전 프로세스(PID {identity[1]})를 이 조건의 소켓 소유자에서 확인했습니다.")
+            elif identity:
+                if type(sockets.get("matched")) is int and sockets["matched"] > len(rows):
+                    unresolved_reference = True
+                notes.append(f"표시된 소켓에서 직전 프로세스(PID {identity[1]})와 일치하는 소유자는 확인되지 않았습니다.")
+            else:
+                unresolved_reference = True
+                notes.append("직전 프로세스를 하나로 확인하지 못해 관측된 소켓 소유자를 표시합니다.")
+        if owner and not owners:
+            notes.append("표시한 연결의 소유 프로세스는 확인되지 않았습니다.")
+        if http and send or not owners:
+            find("conntrack", ct_where, **tcp_scope, **node_scope)
+    else:
+        notes.append("파드의 출발 IP와 노드를 유일하게 확인할 수 없어 소켓과 연결 추적의 파드 범위를 확인하지 못했습니다.")
+        results.extend({"status": "limited", "lookup_view": view} for view in ("sockets", "conntrack"))
+    if http:
+        find("sessions", {"remote_ip": ip, "direction": _OUTBOUND}, kind="http", **uid_scope, **node_scope)
+    if send:
+        send_where = {"object_label": {"op": "endpoint_ip", "value": ip}}
+        if pod:
+            send_where["subject_pod_uid"] = {"op": "eq", "value": pod["uid"]}
+        find("activities", send_where, kind="send", **uid_scope, **node_scope)
+        notes.append("HTTP 요청과 전송 행위는 각 근거로 표시합니다. TCP 연결만으로 전송 성공을 판정할 수 없습니다.")
+
+    result = _combine(results, notes=notes)
+    if any(entry.get("status") != "ok" for entry in results):
+        if not any(_evidence(entry) for entry in results):
+            if pod and not source_ip:
+                return {"status": "limited", "answer_state": "partial", "message": notes[0]}
+            return result
+        return {**result, "status": "limited", "answer_state": "partial"}
+    return {**result, "answer_state": "partial"} if unresolved_reference else result
 
 
 def _compare(agent, alias):

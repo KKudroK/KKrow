@@ -29,12 +29,12 @@ from ipaddress import IPv4Address, AddressValueError
 import json
 import re
 
-from mcp_server.rrudrok_cli import OPTIONS, OPTION_LIMIT
+from mcp_server.rrudrok_cli import GLOBAL_FILTERS, OPTIONS, OPTION_LIMIT
 
 from ..manual import (KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OPTION_WORDS, POD_SECTIONS, QUERY_VIEWS,
                       RELATED_QUERIES, REMOVED_SCREENS, SELECTORS, VIEW_WORDS, VIEWS)
 from ..router import NO_VIEW, ModelError, RouteDecision
-from .lookup import process_selectors
+from .lookup import comm_prefix, process_selectors
 
 SHOW, INVESTIGATE = NEEDS
 _ALL_KINDS = sorted({kind for kinds in KINDS.values() for kind in kinds})
@@ -143,6 +143,88 @@ _LIFECYCLE_IN_COMPOUND = {
 _IP_LITERAL = re.compile(r"(?<![a-z0-9_.:])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![a-z0-9_.])")
 _NAMESPACE = re.compile(r"(?<![\w./-])([a-z0-9][a-z0-9.-]{0,62})\s+(?:네임스페이스(?:의)?\s+)?파드\s*목록")
 _FIND_LITERAL = re.compile(r"(?<![\w./-])([A-Za-z0-9/][A-Za-z0-9_./:%-]{0,79})\s+전체\s*검색")
+_GROUP_BY_NODE = re.compile(r"노드\s*(?:별(?:로)?|단위로)|\bby node\b", re.I)
+_PATH_LITERAL = re.compile(r"(?<![\w:/.])(?:`(/[^`\r\n]+)`|(/[A-Za-z0-9_~.%+-][A-Za-z0-9_~.%+/?:=&@#-]*))")
+_FILE_NAME = re.compile(r"(?<![\w./-])([A-Za-z0-9_][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9_]{0,15})(?![\w./-])")
+_PROCESS_SUBJECT = re.compile(
+    r"(?:(?P<state>종료된|끝난|실행\s*중인|살아\s*있는)\s+프로세스\s+중(?:에서)?\s+"
+    r"`?(?P<member>[A-Za-z0-9_][A-Za-z0-9_.-]*)`?\s*(?:이|가|은|는)?\s*(?:있|찾|보여|알려)|"
+    r"`?(?P<name>[A-Za-z0-9_][A-Za-z0-9_.-]*)`?\s+프로세스\s*(?:가|는|이|은)?\s*(?:있|찾|보여|알려))", re.I)
+_AMBIGUOUS = re.compile(r"말고|빼고|제외|아닌|없는\s+쪽|비교|또는|그리고\s+다른")
+_INVESTIGATION = re.compile(r"인과|교차|왜|원인|연관성을|어떻게\s+이어|전부\s+추적|그리고|추가로|그다음")
+_CACHING_FIELD = re.compile(r"캐시\s*(?:여부|상태|페이지|바이트)")
+
+
+def _paths(question):
+    return list(dict.fromkeys(quoted or bare.rstrip("?.!") for quoted, bare in _PATH_LITERAL.findall(question)))
+
+
+def _bind_request(screens, question, changes):
+    """Validate complementary views and literal conditions after the model picked screens."""
+    from .query_fixed import explicit_pids
+    if _AMBIGUOUS.search(question):
+        return screens, False
+    chosen = {screen["view"] for screen in screens}
+    paths = _paths(question)
+    path = paths[0] if len(paths) == 1 else None
+    overview = not _INVESTIGATION.search(question)
+    file_names = list(dict.fromkeys(_FILE_NAME.findall(question))) if not paths else []
+    target = path or (file_names[0] if len(file_names) == 1 else None)
+    actions = {verb for verb, pattern in (("read", r"읽[은기었]|\bread\b"), ("write", r"쓴|쓰기|썼|\bwrite\b"))
+               if re.search(pattern, question, re.I)}
+    if target and len(actions) == 1 and overview and re.search(r"파일\s*흔적|파일\s*기록", question) and chosen & {"files", "activities"}:
+        verb = actions.pop()
+        rule = {"op": "eq" if path else "basename", "value": target}
+        changes.append("파일 흔적과 행위 기록을 같은 검색 대상으로 각각 조회")
+        return [{"view": "files", "where": {"path": rule}},
+                {"view": "activities", "kind": verb, "where": {"object_label": rule, "verb": {"op": "eq", "value": verb}}}], True
+
+    if path and overview and "sessions" in chosen and re.search(r"\bhttp\b", question, re.I) and re.search(r"요청|세션", question):
+        where = {"path_or_uri": path}
+        if re.search(r"보낸|보냈|송신|\boutbound\b", question, re.I):
+            where["direction"] = ["outbound", "request", "client", "send", "write"]
+        changes.append("질문에 명시한 HTTP 요청 경로로 조회")
+        return [{"view": "sessions", "kind": "http", "where": where}], True
+
+    pids = explicit_pids(question)
+    pid = next(iter(pids)) if len(pids) == 1 else None
+    pid_views = [s["view"] for s in screens if "pid" in GLOBAL_FILTERS.get(s["view"], ())]
+    if "code" in pid_views and function_name(question) and re.search(r"의사코드|\bcode\b", question, re.I):
+        pid_views = ["code"]  # owner of the requested function, not of auxiliary screens
+    proc = _PROCESS_SUBJECT.search(question)
+    bound = []
+    fixed = False
+    for original in screens:
+        screen = dict(original)
+        view = screen["view"]
+        if proc and (view == "processes" or view == "pod" and screen.get("section") in (None, "tree")):
+            screen = {"view": "processes", "query": comm_prefix(proc["member"] or proc["name"]),
+                      **({"kind": screen["kind"]} if screen.get("kind") else {})}
+            if proc["state"]:
+                screen["kind"] = "exited_slab" if proc["state"] in {"종료된", "끝난"} else "live"
+            fixed = len(screens) == 1 and overview
+        if pid and (pid_views == [view] or view == "drift" and path and "변조" in question):
+            screen["pid"] = pid
+        if path and view == "drift" and screen.get("pid"):
+            screen.pop("query", None)
+            # A syntactic parent directory remains a directory even when not written with a trailing slash.
+            exact = re.search(r"정확|특정\s*파일|파일\s*(?:의|자체)", question)
+            scope = "eq" if exact else "under"
+            screen["where"] = {"path": {"op": scope, "value": path}, "host_pid": screen["pid"]}
+            fixed = len(screens) == 1 and overview
+        if path and view == "files" and _CACHING_FIELD.search(question):
+            screen.pop("query", None)
+            if "option" in screen:
+                screen["option"] = [key for key in screen["option"] if key != "cached"]
+            screen["where"] = {"path": {"op": "eq", "value": path}}
+            fixed = len(screens) == 1 and overview
+        if view == "pods" and _GROUP_BY_NODE.search(question):
+            screen["group_by"] = "node"
+        if screen not in bound:
+            bound.append(screen)
+    if bound != screens:
+        changes.append("질문에 명시한 대상과 범위를 조회에 적용")
+    return bound, fixed
 
 
 def _ports(text: str) -> set[str]:
@@ -410,9 +492,23 @@ def _record(agent, decision, mode, view, filters):
 
 
 def run(agent, decision):
-    from . import query_codeact, query_fixed
+    from . import analyze, lookup, query_codeact, query_fixed
     if not agent.state["run_id"]:
         return agent.need_run()
+    question = agent.state.get("question", "")
+    if decision.action == "explain_code":
+        from .. import code_followup
+        target = dict((getattr(agent, "targets", None) or {}).get("code_unit") or {})
+        if decision.refs and not target:
+            return {"status": "clarification", "message": "가리킨 항목에 함수 의사코드가 없습니다. 설명할 함수를 선택해 주세요."}
+        pids = query_fixed.explicit_pids(question)
+        if len(pids) > 1 or pids and target.get("pid") is not None and target["pid"] not in pids:
+            return {"status": "clarification", "message": "설명할 함수의 PID를 하나 지정해 주세요."}
+        if pids:
+            target["pid"] = next(iter(pids))
+        if name := function_name(question):
+            target["name"] = name
+        return code_followup.answer_routed(agent, question, target=target)
     # Already decided (offline keyword router, explicit callers, tests).
     if decision.mode == "codeact":
         return query_codeact.run(agent, decision)
@@ -429,27 +525,47 @@ def run(agent, decision):
     _, scope = pod_scope(agent)
     try:
         plan = ground(pick(agent.model, _base_messages(agent), request(agent.state, matched, scope=scope)),
-                      agent.state.get("question", ""))
+                      question)
+        changes = plan.get("adjusted", [])
+        plan["screens"], grounded_read = _bind_request(plan["screens"], question, changes)
+        if changes:
+            plan["adjusted"] = changes
+        if grounded_read:
+            plan.update(need=SHOW, mode="fixed", grounded_read=True)
     except ModelError:
         raise  # the model is unavailable; CodeAct would fail the same way
     except (ValueError, TypeError, KeyError):
         plan = {"need": INVESTIGATE, "mode": "codeact", "screens": [], "invalid": True}
     agent.query_plan = plan
+    screens = plan["screens"]
+    if screens:
+        chosen = {screen["view"] for screen in screens}
+        pids = query_fixed.explicit_pids(question)
+        pid_bound = any("pid" in GLOBAL_FILTERS.get(view, ()) for view in chosen)
+        if pids and pid_bound and (len(pids) > 1 or re.search(r"말고|빼고|제외", question)):
+            return {"status": "clarification", "message": "어떤 PID를 조회할지 하나 지정해 주세요."}
+        if chosen <= {"summary", "nodes", "pods", "coverage", "diagnostics", "inputs"} and re.search(
+                r"수집\s*범위|커버리지|coverage|빠진\s*(?:노드|파드)|메모리를\s*어디까지", question, re.I):
+            _record(agent, decision, "fixed", "summary", {})
+            return analyze.read_coverage(agent)
+        endpoint = lookup.contextual_endpoint(agent, question, screens=screens)
+        if endpoint is not None:
+            _record(agent, decision, "fixed", screens[0]["view"], {})
+            return endpoint
     if plan["mode"] == "codeact":
         _record(agent, decision, "codeact", NO_VIEW, {})
         # The planned screens first: their digests are CodeAct's starting point.
         seed = []
         for screen in plan["screens"]:
             screen_decision = RouteDecision("query", view=screen["view"],
-                                            filters={key: screen[key] for key in SELECTORS if screen.get(key)})
-            result = query_fixed.run(agent, screen_decision)
+                                            filters={key: screen[key] for key in query_fixed.FIXED_SELECTORS if screen.get(key)})
+            result = query_fixed.run(agent, screen_decision, infer_pid=False)
             if result.get("status") == "ok" and isinstance(result.get("evidence"), dict):
                 seed.append(result)
         return query_codeact.run(agent, decision, seed=seed)
-    screens = plan["screens"]
     first = screens[0]
-    _record(agent, decision, "fixed", first["view"], {key: first[key] for key in SELECTORS if first.get(key)})
-    result = query_fixed.run(agent, decision) if len(screens) == 1 else query_fixed.run_screens(agent, screens)
+    _record(agent, decision, "fixed", first["view"], {key: first[key] for key in query_fixed.FIXED_SELECTORS if first.get(key)})
+    result = query_fixed.run(agent, decision, infer_pid=False) if len(screens) == 1 else query_fixed.run_screens(agent, screens)
     if plan.get("adjusted") and result.get("status") == "ok":
         result = dict(result, adjusted=plan["adjusted"])
     return result

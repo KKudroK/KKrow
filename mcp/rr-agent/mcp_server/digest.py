@@ -108,6 +108,19 @@ def pod_label(row: dict, prefix: str = "") -> str | None:
     return name
 
 
+def pod_node(row: dict) -> str:
+    """Use the node identity for grouping, with the legacy name as fallback."""
+    return _text(row.get("node_id"), 128) or _text(row.get("node_name"), 128) or "(노드 미기록)"
+
+
+def pod_dump_count(row: dict) -> int | None:
+    for key in ("target_dump_count", "target_count"):
+        count = row.get(key)
+        if type(count) is int and count >= 0:
+            return count
+    return None
+
+
 def _count(values) -> dict:
     """Counter as an ordered dict: most common first, then '기타'."""
     counter = Counter(v for v in values if v is not None)
@@ -142,7 +155,7 @@ def _rows_by_pod(rows, view):
 def pod_rank(row: dict) -> tuple:
     """Same preference as rrudrok's own pod selector: pods with dumps, then
     pods with live processes, then named pods, then the rest."""
-    dumps = row.get("target_dump_count") if type(row.get("target_dump_count")) is int else 0
+    dumps = pod_dump_count(row) or 0
     live = row.get("live_proc_count") if type(row.get("live_proc_count")) is int else 0
     state = str(row.get("state") or "").lower()
     return (dumps <= 0, live <= 0, "dead" in state or "residual" in state, not row.get("pod_name"))
@@ -300,7 +313,22 @@ def _list(view, rows):
     if groups:
         out["groups"] = groups
     if view == "pods":
-        out["with_dumps"] = sum(1 for r in rows if isinstance(r, dict) and type(r.get("target_dump_count")) is int and r["target_dump_count"] > 0)
+        node_counts = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            node = pod_node(row)
+            counts = node_counts.setdefault(node, {"observations": 0, "with_dumps": 0, "dump_unrecorded": 0})
+            dumps = pod_dump_count(row)
+            counts["observations"] += 1
+            counts["with_dumps"] += dumps is not None and dumps > 0
+            counts["dump_unrecorded"] += dumps is None
+        out["with_dumps"] = sum(counts["with_dumps"] for counts in node_counts.values())
+        # Keep the digest bounded even for clusters much larger than the displayed page.
+        nodes = sorted(node_counts, key=lambda node: (-node_counts[node]["with_dumps"],
+                                                      -node_counts[node]["observations"], node))
+        out["by_node"] = {node: node_counts[node] for node in nodes[:TOP]}
+        out["node_groups"] = len(nodes)
         out["live"] = sum(1 for r in rows if isinstance(r, dict) and type(r.get("live_proc_count")) is int and r["live_proc_count"] > 0)
         out["unnamed"] = sum(1 for r in rows if isinstance(r, dict) and not r.get("pod_name"))
         # Pods from earlier experiments on the same nodes stay in kernel memory
@@ -358,7 +386,7 @@ def _summary(data):
         out["diagnostics"] = {k: v for k, v in counts_known.items() if v} or counts_known
     nodes = data.get("nodes") if isinstance(data.get("nodes"), list) else []
     if nodes:
-        out["capture"] = [{"node": _text(n.get("node_name"), 60), "policy": _text(n.get("capture_policy"), 40),
+        out["capture"] = [{"node": _text(n.get("node_name") or n.get("node_id"), 60), "policy": _text(n.get("capture_policy"), 40),
                            "status": _text(n.get("overall_status"), 30),
                            "kernel": _text(n.get("kernel_release"), 60), "pods": n.get("pod_count"),
                            "processes": n.get("process_count"), "started": _text(n.get("capture_started_at"), 40),

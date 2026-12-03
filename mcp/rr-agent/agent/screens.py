@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 
-from mcp_server.digest import pod_label, process_flags
+from mcp_server.digest import pod_dump_count, pod_label, pod_node, process_flags
 from mcp_server.shaping import redact
 from .router import safe_evidence
 from .style import CODE_PREFIX
@@ -144,10 +144,12 @@ def line(view: str, row, kind: str | None = None) -> str:
         return v(row, 120) or "(확인 불가)"
     key = kind or view
     if key == "pods":
+        dumps = pod_dump_count(row)
+        node = v(row.get("node_name") or row.get("node_id"), 40)
         return _join(pod_label(row) or f"(이름 없음) {v(row.get('pod_uid'), 13)}", v(row.get("state"), 30),
-                     f"Pod 덤프 {row['target_dump_count']}" if type(row.get("target_dump_count")) is int and row["target_dump_count"] > 0 else None,
+                     f"Pod 덤프 {dumps}" if dumps else None,
                      f"살아 있는 프로세스 {row['live_proc_count']}" if type(row.get("live_proc_count")) is int and row["live_proc_count"] > 0 else None,
-                     v(row.get("pod_ip"), 40), f"노드 {v(row.get('node_name'), 40)}" if v(row.get("node_name"), 40) else None)
+                     v(row.get("pod_ip"), 40), f"노드 {node}" if node else None)
     if key in ("drift", "drift_files"):
         size = row.get("recovered_bytes") if type(row.get("recovered_bytes")) is int else row.get("size_bytes")
         return _join(v(row.get("drift_kind"), 30), v(row.get("path"), 70), _pid(row.get("host_pid")),
@@ -211,10 +213,11 @@ def line(view: str, row, kind: str | None = None) -> str:
         return _join(v(row.get("artifact_kind"), 28), _size(row.get("byte_length")),
                      v(row.get("carve_id"), 30), v(row.get("process_key"), 40), v(row.get("node_id"), 40))
     if key == "files":
-        pages = row.get("cached_pages")
+        pages, cached = row.get("cached_pages"), _size(row.get("cached_bytes"))
+        cache = _join(f"{pages}페이지" if type(pages) is int and pages >= 0 else None, cached, sep=" / ")
         return _join(v(row.get("path"), 75), v(row.get("fs_type"), 20), _size(row.get("size_bytes")),
                      "링크 해제" if row.get("unlinked") is True else None,
-                     f"캐시 {pages}페이지" if type(pages) is int else None, v(row.get("status"), 20))
+                     f"캐시 {cache}" if cache else None, v(row.get("status"), 20))
     if key == "open-files":
         fd = row.get("fd")
         return _join(f"fd {fd}" if type(fd) is int else None, v(row.get("kind"), 20),
@@ -229,6 +232,11 @@ def line(view: str, row, kind: str | None = None) -> str:
     if key == "diagnostics":
         return _join(v(row.get("severity"), 16), v(row.get("stage"), 26), v(row.get("code"), 36),
                      v(row.get("message"), 95), v(row.get("node_id"), 40))
+    if key == "coverage":
+        omitted = row.get("omitted_count")
+        return _join(v(row.get("node_id"), 40), v(row.get("subsystem"), 30), v(row.get("scope_kind"), 24),
+                     v(row.get("status"), 24), f"누락 {omitted}건" if type(omitted) is int and omitted >= 0 else None,
+                     "수집 한도 도달" if row.get("capped") is True else None, v(row.get("note"), 90))
     if key == "namespaces":
         inode = v(row.get("ns_inum"), 24)
         matches = row.get("matching_pods")
@@ -254,8 +262,9 @@ def line(view: str, row, kind: str | None = None) -> str:
                      _pid(row.get("host_pid")), pod_label(row))
     if key == "processes":
         proc = row.get("process") if isinstance(row.get("process"), dict) else row
+        parent = _join(_pid(proc.get("ppid")), v(proc.get("parent_comm"), 24), sep=" ")
         return _join(_join(_pid(proc.get("host_pid")), v(proc.get("comm"), 24), sep=" "), v(proc.get("exe_path"), 70),
-                     f"부모 pid {proc['ppid']}" if type(proc.get("ppid")) is int else None,
+                     f"부모 {parent}" if parent else None,
                      ", ".join(process_flags(proc)) or None, v(proc.get("lifecycle"), 16))
     if key in ("host-accesses", "host_accesses"):
         return _join(v(row.get("access_kind"), 24), v(row.get("severity"), 10),
@@ -296,7 +305,10 @@ def display_rows(envelope: dict) -> list[tuple[str, dict]]:
         return []
     data, view = envelope.get("data"), envelope.get("view")
     if isinstance(data, list):
-        return [(view, row) for row in data if isinstance(row, dict)][:ROWS]
+        rows = [(view, row) for row in data if isinstance(row, dict)][:ROWS]
+        if view == "pods" and envelope.get("group_by") == "node":
+            rows.sort(key=lambda entry: pod_node(entry[1]))
+        return rows
     if not isinstance(data, dict) or "partial_json_preview" in data:
         return []
     if view != "pod":
@@ -337,12 +349,41 @@ def row_target(view: str, kind: str, row: dict) -> dict:
         target["pod"] = label
     if uid:
         target["pod_uid"] = uid
+    process = _row_process(kind or view, row)
+    if process:
+        target["process"] = process
     if (kind or view) == "code" and isinstance(row.get("unit_id"), str):
         target["code_unit"] = row["unit_id"][:200]
         if type(row.get("host_pid")) is int:
             target["pid"] = row["host_pid"]
         if isinstance(row.get("node_id"), str):
             target["node"] = row["node_id"]
+    return target
+
+
+_IDENTITY = re.compile(r"[A-Za-z0-9_:.@-]{1,128}")
+
+
+def _row_process(kind, row):
+    if kind == "sockets":
+        owners = row.get("owners")
+        if not isinstance(owners, list) or len(owners) != 1:
+            return None
+        process = owners[0]
+    elif kind in ("processes", "drift", "drift_files"):
+        process = row.get("process", row) if kind == "processes" else row
+    else:
+        return None
+    if not isinstance(process, dict):
+        return None
+    node = process.get("node_id") or process.get("node_name")
+    pid = process.get("host_pid")
+    if not isinstance(node, str) or not _IDENTITY.fullmatch(node) or type(pid) is not int or pid <= 0:
+        return None
+    target = {"node": node, "pid": pid}
+    key = process.get("process_key")
+    if isinstance(key, str) and _IDENTITY.fullmatch(key):
+        target["key"] = key
     return target
 
 
@@ -559,6 +600,14 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
     table = envelope.get("digest") if isinstance(envelope.get("digest"), dict) else {}
     selector = envelope.get("selector") if isinstance(envelope.get("selector"), dict) else {}
     conditions = [f"{key}={v(selector[key], 40)}" for key in ("kind", "query", "section", "node", "pid") if selector.get(key)]
+    where = selector.get("where")
+    if isinstance(where, dict):
+        for key in ("path", "path_or_uri", "orig_src_ip", "orig_dst_ip", "src_ip", "dst_ip"):
+            value = where.get(key)
+            if isinstance(value, dict):
+                value = value.get("value")
+            if isinstance(value, str) and value:
+                conditions.append(f"{key}={v(value, 64)}")
     options = selector.get("option") or ()
     if isinstance(options, (list, tuple)) and options:
         conditions.append("option=" + "+".join(text for opt in options if (text := v(opt, 30))))
@@ -576,8 +625,22 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
     if view == "code" and isinstance(data, dict) and isinstance(data.get("pseudocode"), list):
         lines.extend(code_lines(data))
     rows = display_rows(envelope)
+    grouped_pods = view == "pods" and envelope.get("group_by") == "node"
+    if grouped_pods:
+        counts = table.get("by_node") or {}
+        for node, items in counts.items():
+            unknown = items["dump_unrecorded"]
+            missing = f" · 덤프 여부 미기록 {unknown}" if unknown else ""
+            lines.append(f"노드 {v(node, 64)} · 파드 관측 {items['observations']} · 덤프 대상 {items['with_dumps']}{missing}")
+        node_groups = table.get("node_groups")
+        if type(node_groups) is int and node_groups > len(counts):
+            lines.append(f"외 {node_groups - len(counts)}개 그룹의 집계는 생략했습니다.")
     depth = _depths(rows)
+    previous_node = None
     for number, (kind, row) in enumerate(rows, start):
+        if grouped_pods and (node := pod_node(row)) != previous_node:
+            lines.append(f"[{v(node, 64)}]")
+            previous_node = node
         indent = ("  " * (depth.get(id(row), 0) - 1) + "└ ") if depth.get(id(row), 0) > 0 else ""
         lines.append(f"{number}. {indent}{line(view, row, kind)}")
     total = table.get("total")
@@ -585,7 +648,7 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
         totals = table.get("lists") or {}
         total = sum(totals.get(k, 0) for k in [k for s in str(table.get("section") or "").split(",") if s in SECTIONS
                                                for k in SECTIONS[s][1]] if type(totals.get(k)) is int) or None
-    if type(total) is int and total == 0:
+    if type(total) is int and total == 0 and (not table.get("partial") or table.get("known_total")):
         if type(table.get("unfiltered_total")) is int:
             lines.append(f"조건 없이 보면 {COUNT_NAMES.get(view, TITLES.get(view, '결과'))} {table['unfiltered_total']}{UNITS.get(view, '건')}입니다.")
         lines.append("이 조건으로 조회된 항목이 0건입니다. 수집 범위 밖이었을 수 있으니 '없었다'는 뜻은 아닙니다.")

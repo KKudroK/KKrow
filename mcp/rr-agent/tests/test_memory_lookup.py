@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from agent import InvestigationAgent
-from agent.cells.lookup import plan
+from agent.cells.lookup import contextual_endpoint, plan
 from agent.cells.query import ground
 from mcp_server.rrudrok_cli import RrudrokCLI
 
@@ -94,6 +94,56 @@ class MemoryLookupTests(unittest.TestCase):
         self.assertIn("프로세스 소유자를 지정할 수 없습니다", result["message"])
         self.assertEqual([call.args[1]["view"] for call in self.service.call.call_args_list], ["sockets", "conntrack"])
         self.model.chat.assert_not_called()
+
+    def test_routed_socket_owner_uses_exact_previous_process_and_current_run(self):
+        self.agent.targets = {"items": [{"run_id": "collection-east-s2",
+                                        "target": {"process": {"node": "node-a", "pid": 81, "key": "81:3"}}}]}
+        self.service.call.side_effect = lambda name, args: observed(args, [
+            {"node_id": "node-a", "dst_ip": "192.0.2.21", "owners": [{"host_pid": 81, "process_key": "81:3"}]}
+        ])
+        question = "192.0.2.21에 연결된 소켓 있어? 방금 본 프로세스가 소유한 소켓인지 확인해 줘."
+        self.assertIsNone(plan(question))
+        result = contextual_endpoint(self.agent, question, screens=[{"view": "sockets"}])
+        self.assertIn("직전 프로세스(PID 81)", " ".join(result["notes"]))
+        self.assertEqual([c.args[1]["view"] for c in self.service.call.call_args_list], ["sockets"])
+        self.agent.targets["items"][0]["run_id"] = "collection-east-s1"
+        result = contextual_endpoint(self.agent, question, screens=[{"view": "sockets"}])
+        self.assertEqual(result["answer_state"], "partial")
+
+    def test_routed_pod_endpoint_separates_connection_http_and_send(self):
+        pods = [{"uid": "pod-a", "label": "shop/checkout-worker", "node": "node-a", "pod_ip": "10.2.0.15"},
+                {"uid": "pod-old", "label": "shop/checkout-worker", "node": "node-a", "pod_ip": "10.2.0.19"}]
+        self.agent.state["memo"]["last_pod"] = {"run_id": "collection-east-s2", "uid": "pod-a",
+                                                "label": "shop/checkout-worker"}
+
+        def response(name, args):
+            if name == "list_pods":
+                return {"status": "ok", "pods": pods, "truncated": False}
+            return observed(args, [{"orig_src_ip": "10.2.0.15", "orig_dst_ip": "192.0.2.21"}]
+                            if args["view"] == "conntrack" else [])
+
+        self.service.call.side_effect = response
+        question = ("checkout-worker에서 192.0.2.21로 나간 흔적을 보여 줘. "
+                    "TCP 연결, 복원된 HTTP 요청, 데이터 전송 중 어디까지 확인돼?")
+        self.assertIsNone(plan(question))
+        result = contextual_endpoint(self.agent, question, screens=[{"view": "sockets"}, {"view": "sessions"}])
+        self.assertEqual(result["status"], "ok")
+        reads = [c.args[1] for c in self.service.call.call_args_list if c.args[0] == "find_rows"]
+        self.assertEqual([r["view"] for r in reads], ["sockets", "conntrack", "sessions", "activities"])
+        self.assertEqual(reads[0]["where"], {"dst_ip": "192.0.2.21", "src_ip": "10.2.0.15",
+                                              "state": {"op": "ne", "value": "LISTEN"}})
+        self.assertEqual(reads[1]["where"], {"orig_dst_ip": "192.0.2.21", "orig_src_ip": "10.2.0.15"})
+        self.assertNotIn("pod", reads[1])
+        self.assertEqual(reads[2]["pod"], "pod-a")
+        self.assertEqual(reads[3]["where"]["subject_pod_uid"], {"op": "eq", "value": "pod-a"})
+
+        self.service.call.reset_mock()
+        pods.append({"uid": "pod-b", "label": "shop/other-worker", "node": "node-a", "pod_ip": "10.2.0.15"})
+        self.agent.state["catalog"]["pods"].clear()
+        result = contextual_endpoint(self.agent, question, screens=[{"view": "sockets"}])
+        self.assertEqual(result["status"], "limited")
+        reads = [c.args[1]["view"] for c in self.service.call.call_args_list if c.args[0] == "find_rows"]
+        self.assertEqual(reads, ["sessions", "activities"])
 
     def test_partial_syntax_http_and_file_queries_carry_the_same_target(self):
         self.service.call.side_effect = lambda name, args: observed(args, [], status="limited", partial=True)

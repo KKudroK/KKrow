@@ -20,7 +20,7 @@ from .audit import AuditStore
 from .code_flow import project_code_flow
 from .config import Config, confined, identifier
 from .digest import ALL_POD_LISTS, POD_LISTS, order, page, pod_label, pod_part, shown_lists, summarize
-from .rrudrok_cli import CLIError, GLOBAL_FILTERS, RrudrokCLI, error_text, option_arguments, selector
+from .rrudrok_cli import CLIError, CLITimeout, GLOBAL_FILTERS, RrudrokCLI, error_text, option_arguments, selector
 from .shaping import bounded, canonical, digest, redact, shape, view_metadata
 
 
@@ -62,7 +62,7 @@ ROW_FIELDS = {view: frozenset(names.split()) for view, names in {
     "vmas": "vma_id start_va end_va start_addr end_addr path perms flags file_offset inode_addr inode_number unlinked is_anonymous is_exec is_executable is_writable inode",
     "namespaces": "ns_kind ns_inum ns_addr ns_type kind is_host is_host_init host process_count owner_userns_inum affected_pod_uids",
     "open-files": "file_id fd file_kind kind path unlinked sock_addr inode inode_number mode flags",
-    "files": "file_id path fs_type inode inode_number size_bytes cached_pages cached_page_count unlinked status",
+    "files": "file_id path fs_type inode inode_number size_bytes cached_pages cached_page_count cached_bytes unlinked status",
     "pipes": "pipe_id pipe_addr inode inode_number fd size_bytes kind",
     "sockets": "sock_addr src_ip dst_ip src_port dst_port protocol family state fd file_addr inode_number netns_inum unix_path peer_sk_addr is_timewait bytes_sent bytes_received has_ktls owners owners.host_pid owners.comm owners.pod_uid owners.pod_name owners.process_key owners.fd filter_index filter_kind insn_count content_sha256",
     "conntrack": "ct_addr netns_inum zone_id protocol orig_src_ip orig_src_port orig_dst_ip orig_dst_port reply_src_ip reply_src_port reply_dst_ip reply_dst_port status_bits translated",
@@ -90,6 +90,14 @@ POD_VIEW_ALIASES = {"peer_relations": "between", "drift_files": "drift", "host_a
 IP_FIELDS = frozenset({"src_ip", "dst_ip", "orig_src_ip", "orig_dst_ip", "reply_src_ip", "reply_dst_ip", "remote_ip", "ip", "ip_addr"})
 ADDRESS_FIELDS = frozenset({"sock_addr", "socket_addr", "peer_sk_addr", "ct_addr", "neigh_addr", "file_addr", "vma_addr", "pipe_addr", "ns_addr", "start_addr", "end_addr", "start_va", "end_va", "inode_addr"})
 HIDDEN_SEARCH_FIELDS = frozenset({"content_preview"})
+ROW_OPERATORS = {
+    "eq": frozenset({"path", "object_label", "verb", "subject_pod_uid", "node_id", "process_key", "comm",
+                     "owners.pod_uid", "owners.host_pid", "owners.process_key"}),
+    "under": frozenset({"path", "object_label"}),
+    "basename": frozenset({"path", "object_label"}),
+    "ne": frozenset({"state"}),
+    "endpoint_ip": frozenset({"object_label"}),
+}
 
 
 def atomic_json(path: Path, value):
@@ -405,7 +413,7 @@ class Service:
         if commands and view not in commands:
             raise CLIError(f"rrudrok has no `show {view}`: unrecognized subcommand '{view}'")
 
-    def _native_page(self, path, view, offset, count, **selectors):
+    def _native_page(self, path, view, offset, count, *, deadline=None, **selectors):
         # An injected/legacy CLI without this method retains its existing data contract.
         if view not in PAGED_VIEWS or not callable(getattr(type(self.cli), "show_page", None)):
             return None
@@ -413,7 +421,8 @@ class Service:
             return None
         while True:
             try:
-                response = self.cli.show_page(path, view, offset=offset, limit=count, **selectors)
+                response = self.cli.show_page(path, view, offset=offset, limit=count, **selectors,
+                                              **self._scan_timeout(deadline))
             except CLIError as exc:
                 if count == 1 or "raw result limit" not in str(exc):
                     raise
@@ -431,20 +440,35 @@ class Service:
             raise CLIError("rrudrok returned inconsistent pagination metadata")
         return response
 
+    def _scan_timeout(self, deadline):
+        if deadline is None or not isinstance(self.cli, RrudrokCLI):
+            return {}
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise CLITimeout("rrudrok query timed out")
+        return {"_timeout_s": seconds}
+
     def _scan_list(self, path, view, **selectors):
         """Bound native scans by page count and elapsed time; keep completeness explicit."""
-        first = self._native_page(path, view, 0, PAGE_ROWS, **selectors)
-        if first is None:
-            # Older wrappers carry no paging metadata. A failed legacy all-row
-            # read is an error, never an empty result.
-            return self.cli.show(path, view, limit=1, offset=0, all=True, **selectors), True
+        deadline = time.monotonic() + MAX_SCAN_SECONDS
+        try:
+            first = self._native_page(path, view, 0, PAGE_ROWS, deadline=deadline, **selectors)
+            if first is None:
+                # Older wrappers carry no paging metadata. Other legacy failures
+                # still surface as errors; an elapsed budget is partial.
+                return self.cli.show(path, view, limit=1, offset=0, all=True, **selectors,
+                                     **self._scan_timeout(deadline)), True
+        except CLITimeout:
+            return [], False
         rows = list(first["items"])
         response = first
-        deadline = time.monotonic() + MAX_SCAN_SECONDS
         for _ in range(MAX_SCAN_PAGES - 1):
             if not response["has_more"] or time.monotonic() >= deadline:
                 break
-            response = self._native_page(path, view, len(rows), PAGE_ROWS, **selectors)
+            try:
+                response = self._native_page(path, view, len(rows), PAGE_ROWS, deadline=deadline, **selectors)
+            except CLITimeout:
+                return rows, False
             if response is None or response["total"] != first["total"]:
                 raise CLIError("rrudrok list changed while querying")
             rows.extend(response["items"])
@@ -852,10 +876,23 @@ class Service:
         if not 1 <= len(vals) <= 10:
             raise ValueError(f"Invalid search values for {key}")
         for item in vals:
+            operator = None
+            if isinstance(item, dict):
+                operator = item.get("op")
+                if (set(item) != {"op", "value"} or not isinstance(operator, str)
+                        or key not in ROW_OPERATORS.get(operator, ())):
+                    raise ValueError(f"Unsupported search operator for {key}")
+                item = item["value"]
             if type(item) not in (str, int, bool, float) or (isinstance(item,str) and
                     (not item or len(item)>512 or any(ord(c)<32 for c in item))):
                 raise ValueError(f"Invalid search value for {key}")
-            if key in IP_FIELDS:
+            if operator in {"under", "basename", "ne", "endpoint_ip"} and not isinstance(item, str):
+                raise ValueError(f"Expected text for {key}")
+            if operator == "under" and not item.startswith("/"):
+                raise ValueError(f"Expected an absolute directory for {key}")
+            if operator == "basename" and ("/" in item or item in {".", ".."}):
+                raise ValueError(f"Expected a file name for {key}")
+            if key in IP_FIELDS or operator == "endpoint_ip":
                 try:
                     if not isinstance(item,str) or "%" in item:
                         raise ValueError
@@ -873,6 +910,23 @@ class Service:
             return any(cls._matches_field(key,value,item) for item in wanted)
         if isinstance(value,list):
             return any(cls._matches_field(key,item,wanted) for item in value)
+        if isinstance(wanted, dict):
+            operand, operator = wanted["value"], wanted["op"]
+            if operator == "eq":
+                return type(value) is type(operand) and value == operand
+            if not isinstance(value, str):
+                return False
+            if operator == "ne":
+                return value.casefold() != operand.casefold()
+            if operator == "under":
+                directory = operand.rstrip("/") or "/"
+                return value == directory or value.startswith(directory.rstrip("/") + "/")
+            if operator == "basename":
+                return value.rsplit("/", 1)[-1] == operand
+            if operator == "endpoint_ip":
+                endpoint = value.removeprefix("tcp:").removeprefix("udp:")
+                return cls._endpoint_ip(endpoint) == ip_address(operand)
+            return False
         if key in IP_FIELDS:
             return cls._endpoint_ip(value) == ip_address(wanted)
         if key in ADDRESS_FIELDS:
@@ -908,7 +962,13 @@ class Service:
         for key in search_keys.get(view,()):
             value = where.get(key)
             # rrudrok's text predicates do not normalize IPv6 spellings.
-            if isinstance(value,str) and value.isascii() and not value.startswith("-") and (key not in IP_FIELDS or ":" not in value):
+            operator = value.get("op") if isinstance(value, dict) else None
+            if operator in {"eq", "under", "basename", "endpoint_ip"}:
+                value = value["value"]
+                if operator == "under":
+                    value = value.rstrip("/") or "/"
+            if (isinstance(value, str) and value.isascii() and not value.startswith("-")
+                    and (":" not in value or (key not in IP_FIELDS and operator != "endpoint_ip"))):
                 selectors["query"] = value
                 break
         return selectors
@@ -963,7 +1023,21 @@ class Service:
                 return self._field(row,"owners."+key)
             return self._field(row,key)
 
-        matched=[(name,r) for name,r in rows if all(self._matches_field(k,value(name,r,k),v) for k,v in where.items())]
+        owner_filters = {key: wanted for key, wanted in where.items() if key.startswith("owners.")}
+        regular_filters = {key: wanted for key, wanted in where.items() if key not in owner_filters}
+
+        def matches(name, row):
+            if not all(self._matches_field(key, value(name, row, key), wanted)
+                       for key, wanted in regular_filters.items()):
+                return False
+            # All owner conditions have to describe the same owner. Picking a
+            # PID from one row and a process key from another creates a false link.
+            owners = row.get("owners")
+            return not owner_filters or (isinstance(owners, list) and any(
+                all(self._matches_field(key, self._field(owner, key.removeprefix("owners.")), wanted)
+                    for key, wanted in owner_filters.items()) for owner in owners))
+
+        matched = [(name, row) for name, row in rows if matches(name, row)]
         def project(name,row):
             visible = self._row_fields(POD_VIEW_ALIASES.get(name,name)) - HIDDEN_SEARCH_FIELDS
             out=({k:value(name,row,k) for k in fields if k in visible}
@@ -992,10 +1066,13 @@ class Service:
         pods=[]
         for row in order("pods",rows if isinstance(rows,list) else []):
             if not isinstance(row,dict) or not isinstance(row.get("pod_uid"),str):continue
-            pods.append({"uid":row["pod_uid"],"label":pod_label(row),"state":row.get("state"),
-                         "dumps":row.get("target_dump_count") if type(row.get("target_dump_count")) is int else 0,
-                         "live":row.get("live_proc_count") if type(row.get("live_proc_count")) is int else 0,
-                         "node":row.get("node_name")})
+            entry = {"uid":row["pod_uid"],"label":pod_label(row),"state":row.get("state"),
+                     "dumps":row.get("target_dump_count") if type(row.get("target_dump_count")) is int else 0,
+                     "live":row.get("live_proc_count") if type(row.get("live_proc_count")) is int else 0,
+                     "node":row.get("node_name") or row.get("node_id")}
+            if isinstance(row.get("pod_ip"), str) and row["pod_ip"]:
+                entry["pod_ip"] = row["pod_ip"]
+            pods.append(entry)
         pods,truncated=bounded(redact(pods,self.roots),max(self.config.limits.result_bytes,32000))
         return {"status":"ok","run_id":run_id,"pods":pods,"truncated":truncated}
 

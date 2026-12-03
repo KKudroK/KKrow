@@ -7,6 +7,7 @@ text (at most MEMO_BUDGET bytes) instead of raw history:
 [되물은 말]  the question we asked back last turn, and what we were about to do
 [직전 질문] / [직전 처리]  previous question, where it went, how it ended
 [직전 화면]  up to 10 items the analyst just saw, numbered #1..#10 in screen order
+[직전 의사코드]  identity of the one displayed function, scoped to the current run
 [등록 덤프] / [최근 run]  real names, from the server (catalog)
 [이전 질문]  up to 4 older questions
 
@@ -125,6 +126,10 @@ def screen_items(result: dict, message: str = "", source: str | None = None) -> 
             for list_name, row in display_rows(env):
                 target = {"evidence_id": eid} if eid else {}
                 target.update(row_target(env.get("view"), list_name, row))
+                run_id = env.get("run_id")
+                process = target.get("process")
+                if isinstance(process, dict) and isinstance(run_id, str) and run_id:
+                    target["process"] = {**process, "run_id": run_id}
                 label = target.get("pod") if kind == "파드" and target.get("pod") else line(env.get("view"), row, list_name)
                 items.append({"kind": kind, "label": clean(label, NAME_LIMIT if kind == "파드" else 80),
                               "evidence_id": eid, "target": target})
@@ -207,6 +212,14 @@ def reset_screen(state: dict) -> None:
     memo = state.setdefault("memo", empty())
     memo["items"] = []
     memo.pop("last_pod", None)
+    memo.pop("last_code", None)
+
+
+def last_code(state: dict) -> dict | None:
+    code = (state.get("memo") or {}).get("last_code")
+    if isinstance(code, dict) and state.get("run_id") and code.get("run_id") == state["run_id"]:
+        return code
+    return None
 
 
 def remember_pod(state: dict, uid: str, label: str) -> None:
@@ -280,6 +293,13 @@ def build(state: dict) -> str:
         clean(run_id, NAME_LIMIT) if run_id else "없음",
         f"({_STATUS.get(run_status, clean(run_status, 12))})" if run_status else "",
         clean(pod, NAME_LIMIT) if pod else "없음"))
+    if code := last_code(state):
+        identity = [clean(code["name"], 100)]
+        if code["pid"] is not None:
+            identity.append(f"PID {code['pid']}")
+        if code["node"]:
+            identity.append(clean(code["node"], 100))
+        add(1, f"[직전 의사코드] {' · '.join(identity)} [{code['evidence_id']}]")
     last_pod = memo.get("last_pod") or {}
     if last_pod.get("run_id") == run_id and last_pod.get("uid") != focus.get("pod") and last_pod.get("label"):
         add(2, "[직전 파드 참조] " + clean(last_pod["label"], NAME_LIMIT))

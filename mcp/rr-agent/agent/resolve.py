@@ -24,7 +24,9 @@ _SCOPE_REPLY = {
 _WHAT = {"case": ("덤프", "/case 이름"), "run": ("분석 결과(run)", "/use RUN_ID"), "pod": ("파드", "/pod namespace/name")}
 _MIN_PARTIAL = 4  # shorter typed names must match exactly (no 'a' → everything)
 _POD_REFERENCE = re.compile(r"(?<!\w)(?:(?:그|이|해당)\s*파드|(?:that|this)\s+pod\b)", re.I)
-_NAMED_POD = re.compile(r"(?<![\w./-])([A-Za-z0-9][A-Za-z0-9./_-]*)\s+파드")
+_NAMED_POD = re.compile(r"(?<![\w./-])`?([A-Za-z0-9][A-Za-z0-9./_-]*)`?(?:의)?\s+파드")
+_PID_OWNER = re.compile(r"(?<![\w./-])`?([A-Za-z0-9][A-Za-z0-9./_-]*)`?의\s+(?:host\s+)?pid\s*[:=]?\s*[1-9][0-9]*", re.I)
+_POD_EXCLUSION = re.compile(r"파드(?:는|를|는\s*)?\s*(?:말고|빼고|제외)")
 
 
 def _norm(text: str) -> str:
@@ -76,6 +78,7 @@ def pod_rows(agent) -> list[dict]:
         except Exception:
             result = {}
         rows = result.get("pods") if isinstance(result, dict) and isinstance(result.get("pods"), list) else []
+        catalog.setdefault("pods_truncated", {})[run_id] = not isinstance(result, dict) or result.get("truncated") is not False
         pods[run_id] = [row for row in rows if isinstance(row, dict) and isinstance(row.get("uid"), str)
                         and _POD.fullmatch(row["uid"])]
     return pods[run_id]
@@ -100,13 +103,16 @@ def choose_pod(agent, said: str):
     by_uid = [row for row in rows if row["uid"] == said]
     if by_uid:
         return by_uid[0]["uid"], by_uid[0].get("label") or said, None
-    same = [row for row in rows if row.get("label") == said]
+    same = {}
+    for row in rows:
+        if row.get("label") == said:
+            same.setdefault(row["uid"], row)
     if not same:
         return None, said, None
-    best = same[0]
+    best = next(iter(same.values()))
     note = None
     if len(same) > 1:
-        states = ", ".join(str(row.get("state") or "?") for row in same)
+        states = ", ".join(str(row.get("state") or "?") for row in same.values())
         note = f"같은 이름 파드 {len(same)}개({states}) 중 {best.get('state') or '첫'} 파드를 봤습니다"
     return best["uid"], best.get("label") or said, note
 
@@ -228,7 +234,8 @@ def resolve(agent, decision):
             if target.get(kind):
                 _select(agent, kind, check_selection(kind, target[kind]))
         if isinstance(target.get("code_unit"), str):
-            targets["code_unit"] = {"unit": target["code_unit"], "pid": target.get("pid"), "node": target.get("node")}
+            targets["code_unit"] = {"unit": target["code_unit"], "pid": target.get("pid"),
+                                    "node": target.get("node"), "evidence_id": target.get("evidence_id")}
         if target.get("pod_uid") or target.get("pod"):
             uid = target.get("pod_uid")
             label = target.get("pod")
@@ -240,14 +247,26 @@ def resolve(agent, decision):
     question = agent.state.get("question") or ""
     mentions = dict(decision.mentions)
     if decision.route == "query":
-        if _POD_REFERENCE.search(question) and not _POD.fullmatch(mentions.get("pod", "")):
+        # A pod-like name within a quoted search phrase is not the scope of the lookup.
+        scope_question = re.sub(r'"[^"\r\n]*"|\'[^\'\r\n]*\'|`[^`\r\n]*`',
+                                lambda span: " " if "파드" in span[0] else span[0], question)
+        if _POD_EXCLUSION.search(scope_question):
+            return decision, {"status": "clarification", "message": "조회할 파드나 run 전체 중 어느 범위를 볼지 지정해 주세요."}
+        if (mentions.get("pod") and not said_in(mentions["pod"], scope_question)) or (
+                _POD_REFERENCE.search(scope_question) and not _POD.fullmatch(mentions.get("pod", ""))):
             mentions.pop("pod", None)
-        if not mentions.get("pod"):
-            named = list(dict.fromkeys(_NAMED_POD.findall(question)))
-            if len(named) > 1:
-                return decision, {"status": "clarification", "message": "조회할 파드를 하나 지정해 주세요."}
-            if named:
-                mentions["pod"] = named[0]
+        named = list(dict.fromkeys(_NAMED_POD.findall(scope_question)))
+        if len(named) > 1:
+            return decision, {"status": "clarification", "message": "조회할 파드를 하나 지정해 주세요."}
+        if named:
+            mentions["pod"] = named[0]
+        elif not mentions.get("pod") and (owner := _PID_OWNER.search(scope_question)):
+            previous = (agent.state.get("memo") or {}).get("last_pod") or {}
+            if previous.get("run_id") == agent.state.get("run_id") and previous.get("label"):
+                hit, _ = match(owner[1], _pods(agent))
+                if hit == previous["label"]:
+                    # The possessive name is the confirmed pod from this run, not a guessed process name.
+                    pods[previous["uid"]] = (hit, previous["run_id"])
     for kind in ("case", "run", "pod"):
         said = mentions.get(kind)
         if not said or not said_in(said, question):

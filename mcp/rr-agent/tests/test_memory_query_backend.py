@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from mcp_server.rrudrok_cli import RrudrokCLI
-from mcp_server.service import PAGE_ROWS, Service
+from mcp_server.rrudrok_cli import CLITimeout, RrudrokCLI
+from mcp_server.service import MAX_SCAN_SECONDS, PAGE_ROWS, Service
 
 
 class PagedCLI:
@@ -85,6 +85,49 @@ class MemoryQueryBackendTests(unittest.TestCase):
         self.assertFalse(result["complete"])
         self.assertEqual(result["scanned"], PAGE_ROWS)
         self.assertEqual(service.find_rows("run", "processes", where={"comm": "target"})["matched"], 1)
+
+    def test_typed_paths_preserve_exact_directory_and_basename_semantics(self):
+        cli = PagedCLI([{"path": "/tmp/agent.conf", "cached_bytes": 0},
+                        {"path": "/tmp2/agent.conf"}, {"path": "/TMP/agent.conf"},
+                        {"path": "/tmp/agent.conf.bak"}])
+        service = make_service(cli)
+        specific = service.find_rows("run", "files", where={"path": {"op": "eq", "value": "/tmp/agent.conf"}})
+        self.assertEqual(specific["evidence"]["data"], [{"path": "/tmp/agent.conf", "cached_bytes": 0}])
+        self.assertEqual(cli.pages[-1][3]["query"], "/tmp/agent.conf")
+        below = service.find_rows("run", "files", where={"path": {"op": "under", "value": "/tmp/"}})
+        self.assertEqual(below["matched"], 2)
+        self.assertEqual(cli.pages[-1][3]["query"], "/tmp")
+        name = service.find_rows("run", "files", where={"path": {"op": "basename", "value": "agent.conf"}})
+        self.assertEqual(name["matched"], 3)
+        self.assertEqual(service.find_rows("run", "files", where={"path": "agent.conf"})["matched"], 4)
+        with self.assertRaises(ValueError):
+            service.find_rows("run", "files", where={"node_id": {"op": "under", "value": "/tmp"}})
+
+    def test_owner_constraints_are_exact_and_correlated_within_one_owner(self):
+        cli = PagedCLI([
+            {"sock_addr": "0x1", "owners": [{"host_pid": 12, "process_key": "12:9"}, {"host_pid": 13, "process_key": "12:8"}]},
+            {"sock_addr": "0x2", "owners": [{"host_pid": 12, "process_key": "112:8"}]},
+            {"sock_addr": "0x3", "owners": [{"host_pid": 12, "process_key": "12:8"}]},
+        ])
+        result = make_service(cli).find_rows("run", "sockets", where={"owners.host_pid": 12,
+                                                "owners.process_key": {"op": "eq", "value": "12:8"}})
+        self.assertEqual([row["sock_addr"] for row in result["evidence"]["data"]], ["0x3"])
+
+    def test_send_endpoint_operator_does_not_match_similar_addresses_or_text(self):
+        cli = PagedCLI([{"object_label": "tcp:192.0.2.21:443"}, {"object_label": "tcp:192.0.2.210:443"},
+                        {"object_label": "config:/tmp/192.0.2.21"}])
+        result = make_service(cli).find_rows("run", "activities", kind="send",
+                                             where={"object_label": {"op": "endpoint_ip", "value": "192.0.2.21"}})
+        self.assertEqual(result["evidence"]["data"], [{"object_label": "tcp:192.0.2.21:443"}])
+
+    def test_native_scan_budget_includes_first_read_and_reports_timeout_as_partial(self):
+        cli = RrudrokCLI(timeout_s=60)
+        service = make_service(cli)
+        service._check_view = Mock()
+        with patch.object(cli, "run_json", side_effect=CLITimeout("rrudrok query timed out")) as run:
+            result = service.find_rows("run", "sockets", where={"dst_ip": "192.0.2.5"})
+        self.assertEqual((result["status"], result["complete"], result["scanned"]), ("limited", False, 0))
+        self.assertLessEqual(run.call_args.kwargs["timeout_s"], MAX_SCAN_SECONDS)
 
     def test_code_process_is_filtered_before_paging_and_detail_keeps_node(self):
         rows = [{"name": "main.main", "comm": "other", "unit_id": "other"}] * PAGE_ROWS

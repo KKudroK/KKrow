@@ -9,8 +9,10 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-from agent import memo
+from agent import memo, screens
+from agent.cells.analyze import read_coverage
 from agent.presentation import render_result
 from mcp_server.config import Config
 from mcp_server.service import Service
@@ -69,11 +71,12 @@ class RrudrokJSON:
     """Answers like `rrudrok --json show ... --all`; records the arguments."""
     def __init__(self):
         self.calls = []
+        self.pods = PODS
 
     def show(self, path, view, **kwargs):
         self.calls.append((view, kwargs))
         if view == "pods":
-            rows = PODS
+            rows = self.pods
         elif view == "drift":
             rows = [r for r in DRIFT if not kwargs.get("kind") or r["drift_kind"] == kwargs["kind"]]
         elif view == "summary":
@@ -134,6 +137,69 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(len(pods), 27)
         self.assertEqual(pods[0], {"uid": "uid-victim", "label": "attack-lab/t1190-victim", "state": "target",
                                    "dumps": 3, "live": 2, "node": "worker-1"})
+
+    def test_grouped_pods_count_the_whole_result_and_keep_screen_refs(self):
+        legacy_dump = pod("left", "target", "left")
+        legacy_dump.pop("target_dump_count")
+        self.cli.pods = [
+            dict(pod("right", "target", "right", dumps=1), node_id="node-b"),
+            dict(legacy_dump, node_id="node-a", target_count=2),
+            dict(pod("active", "active", "active", live=1), node_id="node-b"),
+            dict(pod("old", "dead", "old"), node_id="node-a"),
+        ]
+        result = self.get("pods", limit=3)
+        result["evidence"]["group_by"] = "node"
+        text = render_result(result)
+        self.assertEqual([view for view, _ in self.cli.calls], ["pods"])
+        self.assertIn("노드 node-a · 파드 관측 2 · 덤프 대상 1", text)
+        self.assertIn("노드 node-b · 파드 관측 2 · 덤프 대상 1", text)
+        self.assertIn("[node-a]\n1. attack-lab/left · target · Pod 덤프 2", text)
+        self.assertIn("[node-b]\n2. attack-lab/right", text)
+        self.assertEqual([item["target"]["pod_uid"] for item in memo.screen_items(result)], ["left", "right", "active"])
+
+    def test_coverage_empty_is_unrecorded_and_unavailable_is_separate(self):
+        agent = SimpleNamespace(state={"run_id": "r1"}, call=self.service.call)
+        result = read_coverage(agent)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["coverage_state"], "not_recorded")
+        self.assertEqual([view for view, _ in self.cli.calls], ["summary", "coverage"])
+        self.assertIn("수집 범위 기록이 없습니다", result["message"])
+
+        def without_coverage(name, args):
+            if args.get("view") == "coverage":
+                return {"status": "error"}
+            return self.service.call(name, args)
+
+        result = read_coverage(SimpleNamespace(state=agent.state, call=without_coverage))
+        self.assertEqual(result["coverage_state"], "unavailable")
+        self.assertIn("수집 범위를 조회하지 못했습니다", result["message"])
+        self.assertNotIn("기록이 없습니다", result["message"])
+
+        def partial_coverage(name, args):
+            if args.get("view") == "coverage":
+                return {"status": "limited", "evidence": {"id": "E-coverage", "view": "coverage",
+                                                           "data": [], "digest": {"total": 0, "partial": True}}}
+            return self.service.call(name, args)
+
+        result = read_coverage(SimpleNamespace(state=agent.state, call=partial_coverage))
+        self.assertEqual(result["coverage_state"], "partial")
+        self.assertIn("일부입니다", result["message"])
+        self.assertNotIn("기록이 없습니다", result["message"])
+
+    def test_process_refs_use_one_observed_owner_and_show_parent(self):
+        owner = {"node_id": "n", "host_pid": 6190, "process_key": "6190:0123"}
+        drift = screens.row_target("drift", "drift", owner)
+        self.assertEqual(drift["process"], {"node": "n", "pid": 6190, "key": "6190:0123"})
+        socket = screens.row_target("sockets", "sockets", {"owners": [owner]})
+        self.assertEqual(socket["process"], drift["process"])
+        ambiguous = {"owners": [owner, {**owner, "host_pid": 777}]}
+        self.assertNotIn("process", screens.row_target("sockets", "sockets", ambiguous))
+        self.assertIn("부모 pid 2303 parent", screens.line("processes", {**owner, "ppid": 2303, "parent_comm": "parent"}))
+
+    def test_file_cache_bytes_distinguish_zero_from_missing(self):
+        row = {"path": "/tmp/app", "cached_pages": 0, "status": "cached"}
+        self.assertIn("캐시 0페이지 / 0바이트", screens.line("files", {**row, "cached_bytes": 0}))
+        self.assertNotIn("0바이트", screens.line("files", row))
 
     def test_memfd_question_is_one_screen_with_zero_and_the_drift_total(self):
         empty = render_result(self.get("drift", kind="memfd_fileless"))

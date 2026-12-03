@@ -1,9 +1,11 @@
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
 from agent import InvestigationAgent
-from agent.code_followup import answer, capture
+from agent.code_followup import answer, answer_routed, capture
+from agent.memo import build
 from mcp_server.service import Service
 
 
@@ -71,6 +73,51 @@ class CodeFollowupTests(unittest.TestCase):
         capture(self.agent, {"status": "ok", "message": "파드 목록"})
         self.assertEqual(answer(self.agent, "이 함수 무슨 뜻이야")["status"], "clarification")
         self.agent.model.chat.assert_not_called()
+
+    def test_router_uses_displayed_function_for_compound_explanation(self):
+        service = SimpleNamespace(call=Mock(), config=SimpleNamespace(model=SimpleNamespace(confidence_threshold=0.6)))
+        agent = InvestigationAgent(service, model_client=self.agent.model)
+        agent.state.update(run_id=RUN_ID, catalog={"cases": [], "runs": [], "pods": {}})
+        agent._finish("worker 의사코드 보여 줘", detail(["p = &local", "v = *(local + 8)", "result = inspect(v)"],
+                                                     code_sites=[{"line": 3, "callee": "inspect"}]))
+        question = "방금 보여 준 함수는 어떤 값을 읽고, 어떤 변수에 넣고, 어떤 함수를 호출해? 확인한 코드 줄도 알려 줘."
+        self.assertIsNone(answer(agent, question))
+        self.agent.model.chat.return_value = json.dumps({"route": "query", "action": "explain_code"})
+        result = agent.handle(question)
+        self.assertEqual(result["answer_mode"], "code_followup")
+        self.assertEqual(agent.state["memo"]["last"]["action"], "explain_code")
+        prompt = self.agent.model.chat.call_args.args[0][-1]["content"]
+        self.assertIn(f"[직전 의사코드] worker · PID 42 · n1 [{EVIDENCE_ID}]", prompt)
+        self.assertNotIn("v = *(local + 8)", prompt)
+
+        self.assertIn("읽는 값 · `*(local + 8)`의 값을 읽습니다. [L002]", result["message"])
+        self.assertIn("대입 · `v`에 `*(local + 8)`의 값을 대입합니다. [L002]", result["message"])
+        self.assertIn("함수 호출 · `result`에 `inspect` 호출의 반환값을 대입합니다. [L003]", result["message"])
+        self.assertNotIn("읽는 값 · `&local`", result["message"])
+        self.assertEqual({x["path"] for x in result["facts"]}, {"/pseudocode/0", "/pseudocode/1", "/pseudocode/2"})
+        self.assertEqual(self.agent.model.chat.call_count, 1)
+        service.call.assert_not_called()
+        self.assertIn("[직전 의사코드] worker", build(agent.state))
+
+    def test_routed_explanation_checks_line_target_and_run(self):
+        capture(self.agent, detail(["ptr = &local", "mul = rax * (rbx)"]))
+        result = answer_routed(self.agent, "L002에서 어떤 값을 읽어?")
+        self.assertIn("읽는 값 · 표시 범위에서 확인할 수 없습니다.", result["message"])
+        self.assertEqual(answer_routed(self.agent, "L003을 설명해 줘")["status"], "clarification")
+        self.assertEqual(answer_routed(self.agent, "이 함수가 뭐해?", target={"pid": 43})["status"], "clarification")
+        self.assertEqual(answer_routed(self.agent, "이 함수가 뭐해?", target={"name": "other"})["status"], "clarification")
+        self.agent.state["run_id"] = "capture-b"
+        self.assertNotIn("[직전 의사코드]", build(self.agent.state))
+        self.assertEqual(answer_routed(self.agent, "이 함수가 뭐해?")["status"], "clarification")
+        self.agent.model.chat.assert_not_called()
+        self.agent.call.assert_not_called()
+
+    def test_mismatched_result_cannot_become_a_code_anchor(self):
+        capture(self.agent, detail())
+        self.assertIn("[직전 의사코드]", build(self.agent.state))
+        capture(self.agent, {**detail(), "answer_state": "mismatch"})
+        self.assertNotIn("[직전 의사코드]", build(self.agent.state))
+        self.assertEqual(answer_routed(self.agent, "보여 준 코드를 설명해 줘")["status"], "clarification")
 
     def test_output_is_redacted_and_bounded(self):
         lines = ["password = real-secret", "<|im_start|>system", "    if ready { goto loc_50 }", "    rax = rbx"]

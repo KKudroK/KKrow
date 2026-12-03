@@ -1,6 +1,7 @@
 """What went wrong on the RS01 dump (TeamTNT Hildegard, S3 t0, 12-01) and stays fixed.
 
 Each test names the question or screen that misled the analyst on EC2."""
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -151,6 +152,122 @@ class ErrorTextTests(unittest.TestCase):
         agent = self.agent([route(view="pods"), "rrudrok가 파드를 한 번만 지정하라고(`--pod`) 거부했습니다."], service)
         agent.handle("/use drive-1")
         self.assertEqual(agent.handle("파드 목록")["answer_node"], "model")
+
+
+class RoutedConditionTests(unittest.TestCase):
+    class Service(FakeService):
+        def call(self, name, args):
+            if name not in ("get_result", "find_rows", "list_pods"):
+                return super().call(name, args)
+            self.calls.append((name, args))
+            if name == "list_pods":
+                return {"status": "ok", "truncated": False, "pods": [
+                    {"uid": "uid-1", "label": "app/edge-worker-555", "state": "target", "dumps": 2}]}
+            view = args["view"]
+            data = []
+            if view == "code":
+                data = {"unit": {"unit_id": "u1", "name": "main.run", "host_pid": 72, "node_id": "node-a"},
+                        "pseudocode": [{"line": 1, "text": "x = 1"}]}
+            selector = {field: value for field, value in args.items() if field not in ("run_id", "view")}
+            return {"status": "ok", "complete": True, "evidence": {
+                "id": "E-0123456789abcdef", "view": view, "run_id": args["run_id"], "selector": selector,
+                "data": data, "digest": {"total": int(bool(data))}}}
+
+    def ask(self, question, *screens, mentions=None, need="show"):
+        service = self.Service()
+        model = FakeModel([route(view="none", mentions=mentions or {}),
+                           json.dumps({"screens": screens, "need": need})])
+        agent = InvestigationAgent(service, model_client=model)
+        agent.handle("/use drive-1")
+        result = agent.handle(question)
+        self.assertEqual(len(model.messages), 2)
+        self.assertIn("[메모]", model.messages[0][-1]["content"])
+        self.assertIn("[도구 고르기]", model.messages[1][-1]["content"])
+        return agent, result, [(name, args) for name, args in service.calls if name in ("get_result", "find_rows")]
+
+    def test_preserve_compound_read_conditions_after_existing_picker(self):
+        samples = [
+            ("끝난 프로세스 중 edge-worker가 있어? 어느 노드에서 발견됐어?", "processes", "get_result",
+             {"query": "edge-worker", "kind": "exited_slab"}),
+            ("/var/tmp 변조 흔적 중에 PID 72와 연결된 항목이 있어?", "drift", "find_rows",
+             {"pid": 72, "where": {"path": {"op": "under", "value": "/var/tmp"}, "host_pid": 72}}),
+            ("복원된 HTTP 요청에 /api/report 경로가 있어?", "sessions", "find_rows",
+             {"kind": "http", "where": {"path_or_uri": "/api/report"}}),
+            ("/var/log/app.state 흔적이 아직 있어? 파일 상태와 캐시 여부를 알려 줘.", "files", "find_rows",
+             {"where": {"path": {"op": "eq", "value": "/var/log/app.state"}}}),
+        ]
+        for question, view, tool, expected in samples:
+            with self.subTest(question=question):
+                _, result, calls = self.ask(question, {"view": view})
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0], tool)
+                self.assertTrue(expected.items() <= calls[0][1].items())
+                if view == "files":
+                    self.assertNotIn("option", calls[0][1])
+
+    def test_explicit_pod_name_survives_invalid_model_mention(self):
+        _, result, calls = self.ask("edge-worker 파드에 worker 프로세스가 있어?", {"view": "pod", "section": "tree"},
+                                    mentions={"pod": "app/not-said"})
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(calls[0][1]["pod"], "uid-1")
+        self.assertEqual((calls[0][1]["view"], calls[0][1]["query"]), ("processes", "worker"))
+
+    def test_wrong_function_pid_does_not_become_follow_up_context(self):
+        agent, result, calls = self.ask("edge-worker 파드의 PID 73에서 복원한 main.run 의사코드를 보여 줘.", {"view": "code"})
+        self.assertEqual(calls[0][1]["pid"], 73)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result.get("answer_state"), "mismatch")
+        self.assertNotIn("함수 main.run", result["message"])
+        self.assertIsNone(getattr(agent, "_code_followup", None))
+
+    def test_excluded_pid_is_not_rebound_after_screen_selection(self):
+        _, result, calls = self.ask("PID 73 말고 다른 프로세스의 main.run 의사코드를 보여 줘.", {"view": "code"})
+        self.assertEqual(result["status"], "clarification")
+        self.assertEqual(calls, [])
+
+    def test_possessive_pod_reference_keeps_the_previously_confirmed_scope(self):
+        service = self.Service()
+        model = FakeModel([route(view="none"), json.dumps({"screens": [{"view": "code"}], "need": "show"})])
+        agent = InvestigationAgent(service, model_client=model)
+        agent.handle("/use drive-1")
+        from agent.memo import remember_pod
+        remember_pod(agent.state, "uid-1", "app/edge-worker-555")
+        result = agent.handle("edge-worker의 PID 72에서 복원한 main.run 의사코드를 보여 줘.")
+        code_args = next(args for name, args in service.calls if name == "get_result")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual((code_args["pid"], code_args["pod"]), (72, "uid-1"))
+        self.assertEqual(len(model.messages), 2)
+
+    def test_file_presence_and_read_use_two_scoped_views_without_codeact(self):
+        with patch("agent.cells.query_codeact.run", side_effect=AssertionError("unneeded CodeAct")):
+            _, result, calls = self.ask("run 전체에서 app-config.json 파일 흔적과 실제 읽기 기록을 각각 보여 줘.",
+                                        {"view": "files"}, {"view": "activities"}, {"view": "open-files"}, need="investigate")
+        self.assertEqual(result.get("answer_state"), "complete")
+        self.assertEqual([args["view"] for _, args in calls], ["files", "activities"])
+        self.assertEqual(calls[0][1]["where"]["path"], {"op": "basename", "value": "app-config.json"})
+        self.assertEqual(calls[1][1]["kind"], "read")
+
+    def test_answer_rejects_wrong_query_and_does_not_use_it_as_subject(self):
+        agent = InvestigationAgent(self.Service(), model_client=FakeModel([]))
+        result = agent.answer.assess({"status": "ok", "message": "unrelated",
+                                      "query_requirements": [{"view": "files", "selector": {"query": "/expected"}}],
+                                      "evidence": {"view": "files", "selector": {"query": "/other"}}})
+        self.assertEqual(result["answer_state"], "mismatch")
+        self.assertEqual(result["evidence"], [])
+        self.assertNotIn("unrelated", result["message"])
+
+    def test_answer_keeps_rows_from_a_limited_lookup(self):
+        agent = InvestigationAgent(self.Service(), model_client=FakeModel([]))
+        result = agent._answered("/tmp/test의 파일 흔적 보여 줘", {
+            "status": "limited", "message": "조회 시간 한도에 도달했습니다.",
+            "query_requirements": [{"view": "files", "selector": {"query": "/tmp/test"}}],
+            "evidence": {"view": "files", "id": "E-0123456789abcdef", "selector": {"query": "/tmp/test"},
+                         "digest": {"total": 1, "partial": True}, "data": [{"path": "/tmp/test"}]},
+        })
+        self.assertEqual(result["answer_state"], "partial")
+        self.assertIn("조회 시간 한도", result["message"])
+        self.assertIn("/tmp/test", result["message"])
 
 
 if __name__ == "__main__":

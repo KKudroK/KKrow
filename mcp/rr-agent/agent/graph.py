@@ -430,6 +430,7 @@ class InvestigationAgent:
 
     def _answered(self, question, result):
         """Run the answer node once and record which path wrote the text."""
+        result = self.answer.assess(result)
         message, source = self.answer.compose(question, result)
         return dict(result, message=message, answer_node=source)
 

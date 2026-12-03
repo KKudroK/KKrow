@@ -7,8 +7,10 @@ from ..manual import SELECTORS
 from ..resolve import pod_scope
 from ..router import VIEWS, RouteDecision, safe_text
 
+FIXED_SELECTORS = (*SELECTORS, "process_comm", "pid", "where", "group_by")
+_PID_END = r"(?=$|[\s`?!,)]|\.(?![0-9])|(?:에서|으로|에게|부터|까지|번|의|와|과|을|를|이|가|은|는|도|만)(?=$|[\s?!.,)]))"
 _PID_LABELS = (
-    re.compile(r"(?<![\w-])(?:host\s+)?pid\b\s*[:=]?\s*([1-9][0-9]{0,9})(?![\w.:/])", re.I),
+    re.compile(rf"(?<![\w-])(?:host\s+)?pid\b\s*[:=]?\s*`?([1-9][0-9]{{0,9}}){_PID_END}", re.I),
     re.compile(r"(?<![\w.:/])([1-9][0-9]{0,9})\s*(?:번\s*)?pid\b", re.I),
 )
 _OWNER = re.compile(
@@ -30,13 +32,32 @@ def _which_pod(agent):
             "message": f"어떤 파드를 볼까요? 있는 파드: {shown}. 이름을 넣어 다시 말씀하거나 /pod namespace/name 으로 골라 주세요."}
 
 
-def _process_scope(agent, args, process_comm=None):
+def explicit_pids(question):
+    """Match labelled PIDs, excluding quoted text and numeric URI components."""
+    text = re.sub(r'"[^"\n]*"|\'[^\'\n]*\'|`[^`\n]*[a-zA-Z][^`\n]*`', " ", question or "")
+    return {int(pid) for pattern in _PID_LABELS for pid in pattern.findall(text) if int(pid) <= 2**31 - 1}
+
+
+def _code_row_matches(row, args):
+    if not isinstance(row, dict):
+        return False
+    for key, field in (("pid", "host_pid"), ("node", "node_id"), ("unit", "unit_id")):
+        if key in args and row.get(field) != args[key]:
+            return False
+    pod, uid = args.get("pod"), row.get("pod_uid")
+    if pod and uid:
+        from mcp_server.digest import pod_label
+        return pod in (uid, row.get("pod_name"), pod_label(row))
+    return True
+
+
+def _process_scope(agent, args, process_comm=None, *, infer_pid=True):
     """Use an explicit PID, or resolve a named owner to one observed process."""
     view = args["view"]
     if "pid" not in GLOBAL_FILTERS.get(view, ()):
         return None
     question = agent.state.get("question") or ""
-    pids = {int(pid) for pattern in _PID_LABELS for pid in pattern.findall(question) if int(pid) <= 2**31 - 1}
+    pids = explicit_pids(question) if infer_pid and "pid" not in args else set()
     if len(pids) > 1:
         return {"status": "clarification", "message": "조회할 PID를 하나 골라 주세요."}
     if pids:
@@ -87,7 +108,7 @@ def _process_scope(agent, args, process_comm=None):
     return None
 
 
-def run(agent, decision, *, run_id=None, whole_run=False):
+def run(agent, decision, *, run_id=None, whole_run=False, infer_pid=True):
     run_id = run_id or agent.state["run_id"]
     if not run_id:
         return agent.need_run()
@@ -100,18 +121,22 @@ def run(agent, decision, *, run_id=None, whole_run=False):
         value = decision.filters.get(key)
         if value:
             args[key] = value
+    if "pid" in decision.filters and "pid" in GLOBAL_FILTERS.get(decision.view, ()):
+        args["pid"] = decision.filters["pid"]
     pod, scope = pod_scope(agent, decision.view, run_id=run_id, options=args.get("option", ()), whole_run=whole_run)
     if pod:
         args["pod"] = pod
     if decision.view == "pod" and "pod" not in args:
         return _which_pod(agent)
     process_comm = decision.filters.get("process_comm")
-    early = _process_scope(agent, args, process_comm)
+    early = _process_scope(agent, args, process_comm, infer_pid=infer_pid)
     if early is not None:
         return early
     unit = (getattr(agent, "targets", None) or {}).get("code_unit")
     if decision.view == "code" and isinstance(unit, dict) and unit.get("unit"):
         # "2번 코드 보여 줘" after a list of functions: that function, in that process.
+        if args.get("pid") is not None and args["pid"] != unit.get("pid"):
+            return {"status": "clarification", "message": "질문에 지정한 PID와 가리킨 함수의 PID가 다릅니다. 어느 쪽을 볼까요?"}
         args.pop("query", None)
         args["unit"] = unit["unit"]
         if type(unit.get("pid")) is int:
@@ -120,11 +145,36 @@ def run(agent, decision, *, run_id=None, whole_run=False):
             args["node"] = unit["node"]
     elif decision.view == "code" and process_comm:
         args["process_comm"] = process_comm
-    result = agent.call("get_result", args)
-    if decision.view == "code" and "unit" not in args and not process_comm:
+    where = decision.filters.get("where")
+    if where:
+        if decision.view == "drift" and "host_pid" in where and re.search(r"방금|직전", agent.state.get("question", "")):
+            from .lookup import _previous_process
+            identity = _previous_process(agent, run_id)
+            if identity and identity[1] == args.get("pid"):
+                args["node"] = identity[0]
+                where = {**where, "process_key": {"op": "eq", "value": identity[2]}}
+        args.pop("offset")
+        args["where"] = where
+        result = agent.call("find_rows", args)
+    else:
+        result = agent.call("get_result", args)
+    if decision.view == "code" and "unit" not in args and "pid" not in args and not process_comm:
         result = _code_by_process(agent, args, result)
-    if scope and isinstance(result.get("evidence"), dict):
-        result["evidence"]["scope"] = scope
+    env = result.get("evidence")
+    if isinstance(env, dict):
+        if scope:
+            env["scope"] = scope
+        if decision.view == "pods" and decision.filters.get("group_by") == "node":
+            env["group_by"] = "node"
+        if decision.view == "code" and ("pid" in args or "unit" in args):
+            data = env.get("data")
+            code_rows = [data.get("unit")] if isinstance(data, dict) and data.get("unit") else data if isinstance(data, list) else []
+            if not all(_code_row_matches(row, args) for row in code_rows):
+                return {"status": "unverified", "answer_state": "mismatch",
+                        "message": "조회 결과의 함수 소유 프로세스나 함수 식별자가 요청과 일치하지 않습니다."}
+        if where or "pid" in decision.filters or (decision.view == "processes" and args.get("kind") and args.get("query")):
+            expected = {key: args[key] for key in ("kind", "query", "where", "pid", "pod", "node") if key in args}
+            result = {**result, "query_requirements": [{"view": decision.view, "selector": expected}]}
     return result
 
 
@@ -134,10 +184,12 @@ def _code_by_process(agent, args, result):
     env = result.get("evidence") if isinstance(result, dict) else None
     if not isinstance(env, dict) or type((env.get("digest") or {}).get("same_name")) is not int:
         return result
-    question = (agent.state.get("question") or "").lower()
+    from ..resolve import _NAMED_POD
+    question = _NAMED_POD.sub(" ", (agent.state.get("question") or "").lower())
     rows = [r for r in env.get("data") or [] if isinstance(r, dict)]
     named = {(r.get("comm"), r.get("host_pid")) for r in rows
-             if isinstance(r.get("comm"), str) and len(r["comm"]) >= 3 and r["comm"].lower() in question
+             if isinstance(r.get("comm"), str) and len(r["comm"]) >= 3
+             and re.search(r"(?<![a-z0-9_.-])" + re.escape(r["comm"].lower()) + r"(?![a-z0-9_.-])", question)
              and type(r.get("host_pid")) is int}
     if len(named) != 1:
         return result
@@ -159,17 +211,22 @@ def run_screens(agent, screens, *, whole_run=False):
     results = []
     for screen in screens:
         decision = RouteDecision("query", view=screen["view"],
-                                 filters={key: screen[key] for key in (*SELECTORS, "process_comm") if screen.get(key)})
-        result = run(agent, decision, whole_run=whole_run)
+                                 filters={key: screen[key] for key in FIXED_SELECTORS if screen.get(key)})
+        result = run(agent, decision, whole_run=whole_run, infer_pid=False)
         if result.get("status") == "clarification":
             return result  # e.g. which pod: one question, before any partial answer
         results.append((screen, result))
     shown = [(screen, result) for screen, result in results
-             if result.get("status") == "ok" and isinstance(result.get("evidence"), dict)]
+             if result.get("status") in ("ok", "limited") and isinstance(result.get("evidence"), dict)]
     if not shown:
         return results[0][1]
     combined = {"status": "ok", "evidence": [result["evidence"] for _, result in shown],
                 "views": [screen["view"] for screen, _ in shown]}
+    requirements = [item for _, result in results for item in result.get("query_requirements", [])]
+    if requirements:
+        combined["query_requirements"] = requirements
+    if any(result.get("status") == "limited" for _, result in shown):
+        combined["status"] = "limited"
     failed = [{"view": screen["view"], "status": result.get("status"),
                "error": safe_text(str(result.get("error") or ""))[:200]}
               for screen, result in results if (screen, result) not in shown]

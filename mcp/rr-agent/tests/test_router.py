@@ -99,6 +99,10 @@ class RouterRegressionTests(unittest.TestCase):
                 self.assertFalse(validator.is_valid({**good, **changes}))
         self.assertTrue(validator.is_valid({**good, "route": "server", "action": "server_status"}))
         self.assertTrue(validator.is_valid({**good, "scope": "off", "route": "none"}))
+        explain = {**good, "action": "explain_code"}
+        self.assertTrue(validator.is_valid(explain))
+        self.assertFalse(validator.is_valid({**explain, "route": "server"}))
+        self.assertFalse(Draft202012Validator(RouteDecision.schema(has_code=False)).is_valid(explain))
         # The interpretation is generated before every choice in every branch.
         self.assertEqual(list(schema["properties"])[:3], ["understood", "scope", "route"])
         for branch in schema["oneOf"]:

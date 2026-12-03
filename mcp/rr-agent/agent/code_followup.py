@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from .memo import clean
+from .memo import clean, empty
 from .screens import code_text
 
 
@@ -26,6 +26,12 @@ _INLINE_IF = re.compile(r"^if\s+(?P<cond>.+?)\s+(?P<brace>\{\s*)?goto\s+(?P<targ
 _JUMP = re.compile(r"^goto\s+(?P<target>loc_[0-9a-fA-F]+|\*.+)$")
 _CONTROL_HEADER = re.compile(r"^(?P<kind>if|while|for)\s+(?P<cond>.+)\s*\{$")
 _RETURN = re.compile(r"^return(?:\s+(?P<value>.+))?$")
+_DEREFERENCE = re.compile(r"\*\s*(?:\((?P<address>.+)\)|(?P<name>[A-Za-z_$][\w$]*))")
+_FACET_WORDS = (
+    ("읽는 값", "read", re.compile(r"읽(?:는|어|고|을|기|니|나|은)|로드|역참조")),
+    ("대입", "assignment", re.compile(r"대입|할당|저장|(?:변수|어디).{0,16}넣")),
+    ("함수 호출", "call", re.compile(r"호출|콜 사이트|call sites?", re.I)),
+)
 _MAX_SOURCE_LINES = 120
 _MAX_SOURCE_BYTES = 6500
 _MAX_LINE_BYTES = 240
@@ -57,6 +63,9 @@ class _Operation:
     line: int
     kind: str
     description: str
+    read: str | None = None
+    assignment: bool = False
+    call: bool = False
 
     @property
     def key(self) -> str:
@@ -155,20 +164,24 @@ def _operation(number, line, site):
         if value is None:
             return _Operation(number, "return", "함수에서 반환합니다.")
         if quoted_call and _is_call(value, callee):
-            return _Operation(number, "return", f"{quoted_call} 호출의 결과를 반환합니다.")
+            return _Operation(number, "return", f"{quoted_call} 호출의 결과를 반환합니다.", call=True)
         if _complete(value):
             return _Operation(number, "return", f"반환값은 {_backtick(value)}입니다.")
     if text.startswith(("if ", "while ", "goto ", "return ", "func ", "fn ", "for ", "switch ", "case ")):
         return None
     if quoted_call and _is_call(text, callee):
-        return _Operation(number, "call", f"{quoted_call} 호출이 있습니다.")
+        return _Operation(number, "call", f"{quoted_call} 호출이 있습니다.", call=True)
     if match := _ASSIGN.fullmatch(text):
         dest, rhs = match["dest"].strip(), match["rhs"]
         if not _complete(rhs):
             return None
         if quoted_call and _is_call(rhs, callee):
-            return _Operation(number, "call", f"{_backtick(dest)}에 {quoted_call} 호출의 반환값을 대입합니다.")
-        return _Operation(number, "assignment", f"{_backtick(dest)}에 {_backtick(rhs)}의 값을 대입합니다.")
+            return _Operation(number, "call", f"{_backtick(dest)}에 {quoted_call} 호출의 반환값을 대입합니다.",
+                              assignment=True, call=True)
+        dereference = _DEREFERENCE.fullmatch(rhs)
+        read = rhs if dereference and (dereference["name"] or _complete(dereference["address"])) else None
+        return _Operation(number, "assignment", f"{_backtick(dest)}에 {_backtick(rhs)}의 값을 대입합니다.",
+                          read=read, assignment=True)
     return None
 
 
@@ -185,11 +198,15 @@ def capture(agent, result: dict) -> None:
     """Replace the previous referent on every turn, including run changes."""
     run_id = agent.state.get("run_id")
     previous = getattr(agent, "_code_followup", None)
-    if (previous and previous.run_id == run_id and result.get("answer_mode") == "code_followup"
+    accepted = result.get("status") == "ok" and result.get("answer_state") != "mismatch"
+    if (previous and previous.run_id == run_id and accepted
+            and result.get("answer_mode") == "code_followup"
             and result.get("evidence_ids") == [previous.evidence_id]):
         return
     agent._code_followup = None
-    if not run_id or result.get("status") != "ok":
+    memo = agent.state.setdefault("memo", empty())
+    memo.pop("last_code", None)
+    if not run_id or not accepted:
         return
     evidence = result.get("evidence")
     envelopes = evidence if isinstance(evidence, list) else [evidence]
@@ -203,7 +220,8 @@ def capture(agent, result: dict) -> None:
     if not isinstance(data, dict) or not isinstance(data.get("unit"), dict):
         return
     unit, rows = data["unit"], data.get("pseudocode")
-    if not isinstance(rows, list) or not isinstance(unit.get("unit_id"), str) or not unit["unit_id"].strip():
+    if (not isinstance(rows, list) or any(not isinstance(line, str) for line in rows)
+            or not isinstance(unit.get("unit_id"), str) or not unit["unit_id"].strip()):
         return
     lines, clipped = _excerpt(rows)
     if not any(line.strip() for _, line in lines):
@@ -212,13 +230,16 @@ def capture(agent, result: dict) -> None:
     partial = clipped or bool(env.get("truncated")) or (type(total) is int and total > len(rows))
     partial |= data.get("status") not in (None, "complete")
     pid = unit.get("host_pid")
-    agent._code_followup = _Source(
+    source = _Source(
         run_id=run_id, evidence_id=eid, unit_id=clean(unit["unit_id"], 200),
         name=clean(unit.get("name") or unit["unit_id"], 100), process=clean(unit.get("comm") or "", 64),
         node=clean(unit.get("node_id") or "", 100), pid=pid if type(pid) is int and pid > 0 else None,
         partial=partial, lines=lines, operations=_operations(lines, data),
         flow=data["code_flow"] if isinstance(data.get("code_flow"), dict) and data.get("mode") != "machine_listing" else None,
     )
+    agent._code_followup = source
+    memo["last_code"] = {"run_id": run_id, "name": source.name, "pid": source.pid, "node": source.node,
+                         "evidence_id": source.evidence_id}
 
 
 def _groups(operations, *, flow):
@@ -394,6 +415,57 @@ def _response(source, body, paths):
             "message": "\n".join(rendered)}
 
 
+def answer_routed(agent, question: str, *, target=None) -> dict:
+    """Explain the displayed unit after the router selected a code follow-up."""
+    source = getattr(agent, "_code_followup", None)
+    if source is None or source.run_id != agent.state.get("run_id"):
+        return {"status": "clarification", "message": _NO_SOURCE}
+    actual = {"unit": source.unit_id, "name": source.name, "pid": source.pid, "node": source.node,
+              "evidence_id": source.evidence_id}
+    if target and any(target.get(key) is not None and target[key] != value for key, value in actual.items()):
+        return {"status": "clarification", "message": "지정한 함수와 직전 의사코드가 서로 다릅니다. 설명할 함수의 의사코드를 먼저 열어 주세요."}
+    q = re.sub(r"\s+", "", question.strip().rstrip("?!.？。"))
+    line_match = _LINE.fullmatch(q)
+    selected_line = int(line_match["label"] or line_match["num"]) if line_match else None
+    if selected_line is not None and selected_line not in dict(source.lines):
+        return {"status": "clarification", "message": f"표시한 의사코드 범위에 {selected_line}번 줄이 없습니다."}
+    facets = [(label, field) for label, field, pattern in _FACET_WORDS if pattern.search(question)]
+    wants_paths = "흐름" in q or (line_match is not None and _BRANCH_REQUEST.fullmatch(line_match["request"]) is not None)
+    if facets:
+        result = _describe_facets(source, facets, selected_line=selected_line, wants_paths=wants_paths)
+    else:
+        result = _describe(source, selected_line=selected_line, wants_paths=wants_paths, flow="흐름" in q)
+    # The routed result still passes through the existing answer node.
+    result.pop("answer_node", None)
+    return result
+
+
+def _describe_facets(source, facets, *, selected_line, wants_paths):
+    operations = [op for op in source.operations if selected_line is None or op.line == selected_line]
+    body, paths = [], []
+    if wants_paths:
+        if branch := _branch_answer(source, selected_line):
+            body, paths = branch
+        else:
+            body.append("보관한 근거로는 참·거짓 분기 경로를 확인할 수 없습니다.")
+    for facet, field in facets:
+        relevant = [op for op in operations if getattr(op, field)]
+        if field == "assignment":
+            groups = _groups([op for op in relevant if op.kind == "assignment"], flow=False)
+            groups.extend(_groups([op for op in relevant if op.kind == "call"], flow=False)[:_MAX_GROUPS - len(groups)])
+        else:
+            groups = _groups(relevant, flow=False)
+        if not groups:
+            body.append(f"- {facet} · 표시 범위에서 확인할 수 없습니다.")
+            continue
+        for group in groups:
+            first = group[0]
+            text = f"{_backtick(first.read)}의 값을 읽습니다." if field == "read" else first.description
+            body.append(f"- {facet} · {text} [{', '.join(op.key for op in group)}]")
+            paths.extend(f"/pseudocode/{op.line - 1}" for op in group)
+    return _response(source, body, paths)
+
+
 def answer(agent, question: str) -> dict | None:
     """Handle explicit immediate references without invoking rrudrok or CodeAct."""
     q = re.sub(r"\s+", "", question.strip().rstrip("?!.？。"))
@@ -412,6 +484,10 @@ def answer(agent, question: str) -> dict | None:
     source = getattr(agent, "_code_followup", None)
     if source is None or source.run_id != agent.state.get("run_id"):
         return {"status": "clarification", "message": _NO_SOURCE}
+    return _describe(source, selected_line=selected_line, wants_paths=wants_paths, flow="흐름" in q)
+
+
+def _describe(source, *, selected_line, wants_paths, flow):
     if (wants_paths or selected_line is not None) and (branch := _branch_answer(source, selected_line)):
         return _response(source, *branch)
 
@@ -422,7 +498,7 @@ def answer(agent, question: str) -> dict | None:
         groups = [[op] for op in source.operations if op.line == selected_line]
         excerpts = [(selected_line, by_line[selected_line])]
     else:
-        groups = _groups(source.operations, flow="흐름" in q)
+        groups = _groups(source.operations, flow=flow)
         excerpts = [(n, line) for n, line in source.lines if line.strip()][:3]
     rendered = ["보관한 근거로는 참·거짓 분기 경로를 확인할 수 없습니다."] if wants_paths else []
     if groups:

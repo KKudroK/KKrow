@@ -28,9 +28,9 @@ NO_ROUTE = "none"
 # view "none": the screen is not chosen yet (the query cell's tool choice picks
 # it) or the question goes to CodeAct.
 NO_VIEW = "none"
-# Query cells select their tool from view/mode, never from an action string.
+# The query cell chooses the view. A displayed-code explanation names no tool.
 _ROUTE_ACTIONS = {route: (None, *tools) for route, tools in TOOLS.items()}
-_ROUTE_ACTIONS["query"] = (None,)
+_ROUTE_ACTIONS["query"] = (None, "explain_code")
 _ROUTE_ACTIONS[NO_ROUTE] = (None,)
 _MENTIONS = ("case", "run", "pod", "ioc")
 _FILTERS = ("query", "kind", "section")
@@ -326,15 +326,16 @@ class RouteDecision:
     mentions: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def schema(cls, refs=None):
+    def schema(cls, refs=None, *, has_code=True):
         """refs: the #numbers the memo actually shows (None = all, for tests)."""
         refs = list(_REFS) if refs is None else [r for r in refs if r in _REFS]
+        actions = _ROUTE_ACTIONS if has_code else {**_ROUTE_ACTIONS, "query": (None,)}
         props = {
             "understood": {"type": "string", "maxLength": 160},
             "scope": {"type": "string", "enum": list(SCOPES)},
             "route": {"type": "string", "enum": [*ROUTES, NO_ROUTE]},
             "action": {"type": ["string", "null"], "enum": list(dict.fromkeys(
-                action for actions in _ROUTE_ACTIONS.values() for action in actions))},
+                action for choices in actions.values() for action in choices))},
             # Only numbers that exist: an empty memo screen allows no #ref at all.
             "refs": ({"type": "array", "maxItems": min(3, len(refs)), "items": {"type": "string", "enum": refs}}
                      if refs else {"type": "array", "maxItems": 0}),
@@ -350,7 +351,7 @@ class RouteDecision:
             narrowed = {
                 "scope": {"enum": ["project"]} if route != NO_ROUTE else {"enum": ["general", "off"]},
                 "route": {"const": route},
-                "action": {"enum": list(_ROUTE_ACTIONS[route])},
+                "action": {"enum": list(actions[route])},
             }
             # Same key order in every branch: generation follows property order.
             return {"type": "object", "additionalProperties": False, "required": required,
@@ -441,7 +442,8 @@ _SYSTEM = (
     "인사·잡담·다른 주제면 off. general/off이면 route=none, action=null.\n"
     "- '분석'이라는 단어만으로 새 분석을 시작하지 않는다. run 여러 건의 목록은 끝난 것이어도 server의 list_runs, "
     "run 한 건의 진행 상태만 물으면 analyze의 get_status, 빠진 수집 범위·진단 오류 등 끝난 결과 안의 내용은 query다.\n"
-    "- action은 칸 설명서에 적힌 도구 이름만 쓴다. query는 항상 null.\n"
+    "- action은 칸 설명서에 적힌 도구 이름만 쓴다. query는 보통 null. [직전 의사코드]에 나온 함수의 동작이나 코드 줄 설명만 물으면 "
+    "explain_code와 refs=[]를 쓴다. 새 코드 조회나 추가 조사도 요구하면 null.\n"
     "- refs: 질문이 [직전 화면]의 항목을 가리킬 때만 그 #번호. 아니면 [].\n"
     "- mentions: 질문에 새로 나온 덤프(case)·run·pod·IOC 이름을 사용자가 쓴 그대로 넣는다. 목록에 없어도 고치거나 "
     "비슷한 이름으로 바꾸지 않는다. 없으면 {}.\n"
@@ -477,6 +479,9 @@ _EXAMPLES = (
     ("lab-b-2 결과에서 파드들 볼래", None, _answer("lab-b-2 결과의 파드 목록", "project", "query", mentions={"run": "lab-b-2"})),
     ("방금 그 세션이 뭘 했는지 엮어서 봐 줘", _EXAMPLE_MEMO_ITEMS,
      _answer("직전 화면 #2 세션(sess:3:tls)이 한 일을 조사", "project", "query", refs=["#2"])),
+    ("지금 본 함수에서 값이 어디에 대입되는지와 호출 줄을 설명해 줘",
+     "[직전 의사코드] worker · PID 42 · n1 [E-aaaaaaaaaaaaaaaa]",
+     _answer("직전 worker 함수의 대입과 호출 설명", "project", "query", action="explain_code")),
     ("관측된 공개 IP의 외부 평판을 조회해", None, _answer("공개 IP 외부 평판 조회", "project", "ioc", action="lookup_iocs")),
     ("이 근거로 HTML 보고서를 생성해", None, _answer("HTML 보고서 생성", "project", "report", action="build_report")),
     ("주말에 뭐 하지?", None, _answer("덤프 분석과 관계없는 잡담", "off", NO_ROUTE)),
@@ -508,12 +513,14 @@ class Router:
         return [*cls.prefix(), {"role": "user", "content": user_message(question, build(state))}]
 
     def route(self, question: str, state: dict) -> RouteDecision:
+        from .memo import last_code
+
         self.last_turn = None
         if self.offline:
             return self._offline(question, state)
         messages = self.messages(question, state)
         shown = [item.get("ref") for item in (state.get("memo") or {}).get("items", [])]
-        raw = self.model.chat(messages, RouteDecision.schema(refs=shown))
+        raw = self.model.chat(messages, RouteDecision.schema(refs=shown, has_code=last_code(state) is not None))
         decision = RouteDecision.parse(raw)
         self.last_turn = {"question": question,
                           "messages": [*messages, {"role": "assistant", "content": raw}]}
