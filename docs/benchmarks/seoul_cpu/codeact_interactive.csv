@@ -1,0 +1,7 @@
+case,kind,before_codeact_s,deciding_next_step_s,executing_code_and_lookup_s,terminal_end_s
+rs01_s3,difference,42,194,6,242
+rs01_s3,most_processes,36,147,6,189
+rs07_s3,difference,42,163,3,208
+rs07_s3,most_processes,36,144,3,183
+rs09_s3,difference,41,151,6,198
+rs09_s3,most_processes,36,182,2,220

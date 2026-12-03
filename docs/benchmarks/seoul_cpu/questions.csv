@@ -1,0 +1,10 @@
+case,question_type,question,seconds,status,correct,sandbox_calls,sandbox_completed,tool_errors,local_gpu_baseline_seconds,model_state
+rs01_s3,cross_view,"노드 목록과 전체 요약을 각각 조회하고 비교해줘. 모든 노드의 이름과 커널 버전, 전체 고루틴 수를 근거와 함께 알려줘.",260.931,ok,True,0,0,0,11.329,first_load
+rs01_s3,difference,전체 Go 소켓 바인딩과 실제 Go 객체에 연결된 소켓 바인딩을 각각 조회해서 두 수와 그 차이를 계산해줘. 여러 조회를 조합해 근거와 함께 알려줘.,341.515,ok,False,1,1,0,87.647,resident
+rs01_s3,most_processes,"노드 목록과 프로세스 목록을 함께 조회한 뒤, 프로세스가 가장 많이 관측된 노드의 이름과 개수를 계산해줘. 동률이면 모두 알려줘.",231.303,ok,False,1,1,0,54.839,resident
+rs07_s3,cross_view,"노드 목록과 전체 요약을 각각 조회하고 비교해줘. 모든 노드의 이름과 커널 버전, 전체 고루틴 수를 근거와 함께 알려줘.",88.196,ok,True,0,0,0,10.616,resident
+rs07_s3,difference,전체 Go 소켓 바인딩과 실제 Go 객체에 연결된 소켓 바인딩을 각각 조회해서 두 수와 그 차이를 계산해줘. 여러 조회를 조합해 근거와 함께 알려줘.,269.339,ok,False,1,1,2,98.133,resident
+rs07_s3,most_processes,"노드 목록과 프로세스 목록을 함께 조회한 뒤, 프로세스가 가장 많이 관측된 노드의 이름과 개수를 계산해줘. 동률이면 모두 알려줘.",236.319,ok,False,1,1,0,13.452,resident
+rs09_s3,cross_view,"노드 목록과 전체 요약을 각각 조회하고 비교해줘. 모든 노드의 이름과 커널 버전, 전체 고루틴 수를 근거와 함께 알려줘.",88.407,ok,True,0,0,0,11.137,resident
+rs09_s3,difference,전체 Go 소켓 바인딩과 실제 Go 객체에 연결된 소켓 바인딩을 각각 조회해서 두 수와 그 차이를 계산해줘. 여러 조회를 조합해 근거와 함께 알려줘.,230.956,ok,False,1,1,0,60.919,resident
+rs09_s3,most_processes,"노드 목록과 프로세스 목록을 함께 조회한 뒤, 프로세스가 가장 많이 관측된 노드의 이름과 개수를 계산해줘. 동률이면 모두 알려줘.",238.197,ok,False,1,1,0,12.714,resident

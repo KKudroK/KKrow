@@ -1,0 +1,47 @@
+{
+  "open_seconds": [
+    3.885028599994257,
+    2.9086565000470728,
+    3.571870099985972,
+    3.0134459999972023,
+    5.409172799962107
+  ],
+  "inference": [
+    {
+      "trial": 1,
+      "wall_s": 6.741705599997658,
+      "server_s": 6.691704635,
+      "outside_server_ms": 50.00096499765849,
+      "eval_tokens": 15,
+      "prompt_tokens": 72,
+      "load_s": 0.001513788
+    },
+    {
+      "trial": 2,
+      "wall_s": 3.223660999967251,
+      "server_s": 3.19683164,
+      "outside_server_ms": 26.829359967250888,
+      "eval_tokens": 15,
+      "prompt_tokens": 72,
+      "load_s": 0.0008061
+    },
+    {
+      "trial": 3,
+      "wall_s": 3.249662599992007,
+      "server_s": 3.197719373,
+      "outside_server_ms": 51.94322699200704,
+      "eval_tokens": 15,
+      "prompt_tokens": 72,
+      "load_s": 0.000652944
+    },
+    {
+      "trial": 4,
+      "wall_s": 3.2498703000019304,
+      "server_s": 3.197596669,
+      "outside_server_ms": 52.273631001930276,
+      "eval_tokens": 15,
+      "prompt_tokens": 72,
+      "load_s": 0.000784835
+    }
+  ]
+}

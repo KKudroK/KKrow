@@ -1,0 +1,18 @@
+{
+  "windows_process_tree": {
+    "samples": 287,
+    "interval_s": 2,
+    "duration_between_first_and_last_s": 599.4,
+    "private_mib_median": 166.3,
+    "private_mib_max": 181.0,
+    "sum_rss_mib_max": 302.5,
+    "machine_available_mib_min": 5965.0
+  },
+  "server": {
+    "n": 60,
+    "cpu_median_pct": 50.1,
+    "cpu_peak_pct": 51.2,
+    "available_ram_min_mib": 16964.4
+  },
+  "model_resident_mib": 13381.849998474121
+}
