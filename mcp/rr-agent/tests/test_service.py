@@ -150,6 +150,23 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(state["status"],expected)
             self.assertEqual(state["worker_pid"],os.getpid())
 
+    def test_worker_honors_parallel_node_limit_on_a_healthy_machine(self):
+        from mcp_server.memory import Capacity, MemoryGate, MIB
+        from mcp_server.worker import main
+        with self.config_file.open("a", encoding="utf-8") as config:
+            config.write("\n[memory]\nmax_parallel_nodes = 1\n")
+        cfg = Config.load(self.config_file)
+        gate = MemoryGate(cfg, directory=self.root, sample=lambda: Capacity(32000 * MIB, None))
+        job = self.service.jobs / "node-limit.json"
+        atomic_json(job, {"case_file": str(self.service._case("worker-a")), "verify_hashes": False, "status": "starting"})
+        with patch("sys.argv", ["worker", str(self.config_file), "node-limit"]), \
+                patch.dict(os.environ, {"RRUDROK_NODE_BATCH_SIZE": "4"}), \
+                patch("mcp_server.worker.MemoryGate", return_value=gate), \
+                patch("mcp_server.worker.subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as native:
+            main()
+        self.assertEqual(native.call_args.kwargs["env"]["RRUDROK_NODE_BATCH_SIZE"], "1")
+        self.assertEqual(json.loads(job.read_text())["max_parallel_nodes"], 1)
+
 
 class ShapingTests(unittest.TestCase):
     def test_payload_hash_verified_preserves_only_the_exact_boolean_field(self):

@@ -36,6 +36,12 @@ def main():
             if state.get("wait_message") and Service._fingerprint(Path(state["case_file"])) != state.get("fingerprint"):
                 raise ValueError("Cannot match the waiting job to its approved inputs. Request analysis again.")
             env = os.environ.copy()
+            cap = cfg.memory.max_parallel_nodes
+            if cap is not None:
+                requested = int(env.get("RRUDROK_NODE_BATCH_SIZE", cap))
+                if requested < 1:
+                    raise ValueError("RRUDROK_NODE_BATCH_SIZE must be a positive integer")
+                env["RRUDROK_NODE_BATCH_SIZE"] = str(min(cap, requested))
             mem = gate.sample()
             if mem and not mem.fits(gate.reserve + cfg.memory.analysis_mib * MIB):
                 env["RRUDROK_NODE_BATCH_SIZE"] = "1"
@@ -47,6 +53,8 @@ def main():
                 env["RAYON_NUM_THREADS"] = str(min(threads, os.cpu_count() or 1))
             state.pop("wait_message", None)
             state.update(status="running", execution_started_at=time.time())
+            if "RRUDROK_NODE_BATCH_SIZE" in env:
+                state["max_parallel_nodes"] = int(env["RRUDROK_NODE_BATCH_SIZE"])
             atomic_json(job, state)
             process=subprocess.run(args,shell=False,stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,env=env,timeout=cfg.limits.analysis_timeout_s+30)
         code=process.returncode

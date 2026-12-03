@@ -28,6 +28,8 @@ approval_ttl_s = 300
 [memory]
 reserve_mib = 1536
 analysis_mib = 8192
+# Optional upper limit for an approved analysis. A node can still use several CPU cores.
+# max_parallel_nodes = 1
 # Only enable on an Ollama endpoint reserved for this app.
 dedicated_ollama = false
 
