@@ -1,6 +1,7 @@
-//! Command-line entrypoint for `rrudrok` (`init`, `use`, `analyze`, `show`).
+//! Command-line entrypoint for `rrudrok`.
 
 mod analysis_progress;
+mod ioc;
 mod mcp;
 mod progress_view;
 mod render;
@@ -10,7 +11,8 @@ mod terminal;
 mod workspace;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::error::ContextKind;
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use render::{render_cluster_analyze, render_single_analyze, Colorizer};
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::load_pod_manifest_detailed;
@@ -25,6 +27,7 @@ use std::time::Instant;
 #[derive(Parser)]
 #[command(
     name = "rrudrok",
+    bin_name = "rrudrok",
     version,
     about = "Kubernetes memory forensics",
     after_help = "Start:   rrudrok init case.json\nAnalyze: rrudrok analyze --case case.json -o result\nBrowse:  rrudrok use result && rrudrok show summary\nChat:    rrudrok --mcp"
@@ -62,12 +65,14 @@ enum Commands {
         #[arg(default_value = "case.json")]
         path: PathBuf,
     },
-    /// Select a Schema v13 result directory for subsequent `show` commands
+    /// Select a Schema v13 result for subsequent `show` and `ioc search` commands
     Use { path: PathBuf },
     /// Analyze one node or multiple nodes into a standalone Schema v13 analysis.db
     Analyze(Box<AnalyzeCmd>),
     /// Read saved Schema v13 memory evidence, reconstructed code, and provenance activities
     Show(Box<ShowCmd>),
+    /// Register a VirusTotal key or select an analysis result for IoC lookup
+    Ioc(ioc::IocArgs),
 }
 
 #[derive(Args)]
@@ -441,11 +446,33 @@ fn run(cli: Cli) -> Result<()> {
         }
         Commands::Analyze(cmd) => handle_analyze(&cmd, cli.json, cli.quiet, col),
         Commands::Show(cmd) => handle_show(&cmd, cli.json, col),
+        Commands::Ioc(args) => ioc::run(args, cli.json, cli.quiet),
     }
 }
 
 fn entry() {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.use_stderr() {
+            // Clap may quote a key pasted into an IoC command. The usage also
+            // identifies `help ioc`, while invalid option values may have no usage.
+            let ioc_usage = error.get(ContextKind::Usage).is_some_and(|usage| {
+                usage
+                    .to_string()
+                    .split_whitespace()
+                    .take(3)
+                    .eq(["Usage:", "rrudrok", "ioc"])
+            });
+            if ioc_usage
+                || Cli::command()
+                    .ignore_errors(true)
+                    .try_get_matches()
+                    .is_ok_and(|matches| matches.subcommand_name() == Some("ioc"))
+            {
+                ioc::usage_error(error.kind()).exit();
+            }
+        }
+        error.exit();
+    });
     let json_out = cli.json;
     if let Err(err) = run(cli) {
         if let Some(se) = err.downcast_ref::<StructuredCliError>() {

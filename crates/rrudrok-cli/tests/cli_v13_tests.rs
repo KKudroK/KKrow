@@ -32,6 +32,104 @@ fn bin() -> &'static str {
 }
 
 #[test]
+fn ioc_key_rejects_visible_values_and_conflicting_commands() {
+    let dir = TempDir::new().unwrap();
+    let secret = "fake-key-should-not-be-in-diagnostics";
+    let inline = format!("--key={secret}");
+    let typo = format!("--key:{secret}");
+    for args in [
+        &["ioc", "--key", secret][..],
+        &["--json", "ioc", &inline],
+        &["ioc", "--key", "search"],
+        &["ioc", "search", "--key"],
+        &["ioc", "search", &inline],
+        &["--json", "ioc", secret],
+        &["ioc", "search", secret],
+        &["ioc", &typo],
+        &["ioc", "--width", secret],
+        &["help", "ioc", &inline],
+        &["help", "ioc", "search", secret],
+    ] {
+        let mut command = Command::new(bin());
+        // Clap may use the Windows executable basename in its usage context.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.arg0("rrudrok.exe");
+        }
+        let out = command.current_dir(dir.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(secret));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains(secret));
+        assert!(stderr.contains("rrudrok ioc --key"), "{stderr}");
+    }
+}
+
+#[test]
+fn ioc_key_requires_terminal_without_opening_a_database() {
+    let dir = TempDir::new().unwrap();
+    let out = Command::new(bin())
+        .current_dir(dir.path())
+        .args(["ioc", "--key", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "ioc_key_terminal_required");
+    assert!(!dir.path().join("analysis.db").exists());
+}
+
+#[test]
+fn ioc_search_uses_show_result_precedence_without_writing() {
+    let dir = TempDir::new().unwrap();
+    let stored = dir.path().join("stored");
+    let from_env = dir.path().join("from-env");
+    let explicit = dir.path().join("explicit");
+    for path in [dir.path(), &stored, &from_env, &explicit] {
+        fs::create_dir_all(path).unwrap();
+        seed_cli_v13_db(path);
+    }
+    let check_search = |env_path: Option<&Path>, opt_path: Option<&Path>, db: &Path| {
+        let bytes = fs::read(db).unwrap();
+        let mut command = Command::new(bin());
+        command
+            .current_dir(dir.path())
+            .env_remove("RRUDROK_OUT")
+            .args(["ioc", "--json", "--quiet", "--width", "100", "search"]);
+        if let Some(path) = env_path {
+            command.env("RRUDROK_OUT", path);
+        }
+        if let Some(path) = opt_path {
+            command.arg("-o").arg(path);
+        }
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["error"]["code"], "ioc_search_unavailable");
+        assert!(json["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains(&db.display().to_string()));
+        assert_eq!(fs::read(db).unwrap(), bytes);
+    };
+    let work_dir = dir.path().canonicalize().unwrap();
+    check_search(None, None, &work_dir.join("analysis.db"));
+    assert!(Command::new(bin())
+        .current_dir(&work_dir)
+        .arg("use")
+        .arg(&stored)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    check_search(None, None, &work_dir.join("stored/analysis.db"));
+    check_search(Some(&from_env), None, &from_env.join("analysis.db"));
+    let explicit_db = explicit.join("analysis.db");
+    check_search(Some(&from_env), Some(&explicit_db), &explicit_db);
+}
+
+#[test]
 fn external_rr_agent_reads_summary_and_pod_rows() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());
