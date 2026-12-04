@@ -258,6 +258,46 @@ def _case_input(service, value, names):
     return selected["case_id"]
 
 
+def _run_input(service, value, names):
+    from mcp_server.config import identifier
+    value = value.strip()
+    if not value:
+        raise ValueError("Enter a registered run name or a result folder containing analysis.db")
+    if value in names:
+        return identifier(value)
+    if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1]
+    has_sep = any(sep in value for sep in ("/", "\\", ":")) or value in (".", "..")
+    path = Path(value).expanduser()
+    if path.is_file() and path.name == "analysis.db":
+        path = path.parent
+    if path.is_dir() and (path / "analysis.db").is_file():
+        resolved = path.resolve()
+        config = getattr(service, "config", None)
+        if config is not None:
+            for run_id, target in getattr(config, "runs", {}).items():
+                try:
+                    if Path(target).resolve() == resolved:
+                        return identifier(run_id)
+                except OSError:
+                    pass
+            runs_root = getattr(getattr(config, "paths", None), "runs", None)
+            if runs_root is not None:
+                try:
+                    if resolved.parent == Path(runs_root).resolve() and resolved.name in names:
+                        return identifier(resolved.name)
+                except OSError:
+                    pass
+        if resolved.name in names:
+            return identifier(resolved.name)
+        hint = f" 사용 가능한 결과: {', '.join(names)}" if names else ""
+        raise ValueError(f"지정한 결과 폴더가 설정의 runs 경로에 등록되어 있지 않습니다.{hint}")
+    if has_sep:
+        hint = f" 사용 가능한 결과: {', '.join(names)}" if names else ""
+        raise ValueError(f"지정한 경로에서 등록된 analysis.db 결과를 찾지 못했습니다: {value}.{hint}")
+    return identifier(value)
+
+
 def _pick_case(agent, request, read):
     prompt = ("분석할 덤프의 case.json 경로나 그 파일이 든 폴더를 입력하세요.\n"
               "현재 폴더는 .  ·  찾은 덤프 보기 /list  ·  취소 Enter")
@@ -348,7 +388,11 @@ def _run(args, resources):
             names = [entry["case_id"] for entry in service.call("list_dumps", {}).get("cases", [])]
             agent.handle("/case " + _case_input(service, args.case, names))
         if args.run:
-            agent.handle("/use " + args.run)
+            runs = [entry["run_id"] for entry in service.call("list_runs", {}).get("runs", []) if entry.get("run_id")]
+            run_id = _run_input(service, args.run, runs)
+            res = agent.handle("/use " + run_id)
+            if res.get("status") == "error":
+                raise ValueError(res.get("error") or res.get("message") or f"Cannot select run: {args.run}")
     except (OSError, ValueError, ImportError, RuntimeError) as exc:
         if service is not None:
             _close(service)
@@ -363,7 +407,7 @@ def _run(args, resources):
         resources.callback(_close, service)
         resources.callback(gate.release_idle, closing=True)
         return run_tui(agent, service=service, gate=gate, banner=banner, debug=False, offline=args.offline,
-                       stdio=args.mcp, wait_for_run=_wait_for_run, case_input=_case_input,
+                       stdio=args.mcp, wait_for_run=_wait_for_run, case_input=_case_input, run_input=_run_input,
                        warm_up=_warm_up, commands=COMMANDS)
     progress = Progress(stream=sys.stderr if args.json else None).start()
     agent.progress = progress
@@ -434,6 +478,14 @@ def _run(args, resources):
                             names = [entry["case_id"] for entry in service.call("list_dumps", {}).get("cases", [])]
                             try:
                                 question = "/case " + _case_input(service, value, names)
+                            except (ValueError, OSError) as exc:
+                                print(style.render(safe_text(str(exc)), color=LOOK["color"]))
+                                continue
+                        if question.startswith("/use ") and question[5:].strip():
+                            value = question[5:].strip()
+                            runs = [entry["run_id"] for entry in service.call("list_runs", {}).get("runs", []) if entry.get("run_id")]
+                            try:
+                                question = "/use " + _run_input(service, value, runs)
                             except (ValueError, OSError) as exc:
                                 print(style.render(safe_text(str(exc)), color=LOOK["color"]))
                                 continue

@@ -290,8 +290,45 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(self.service.calls[-1][1]["view"], "diff")
 
     def test_invalid_local_selection_returns_error_not_exception(self):
-        self.assertEqual(self.agent.handle("/case /data/private")["status"], "error")
-        self.assertIsNone(self.agent.state["case_id"])
+        model = FakeModel(["should-not-be-called"])
+        agent = InvestigationAgent(self.service, model_client=model)
+        result = agent.handle("/case /data/private")
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(model.messages, [])
+        self.assertIsNone(agent.state["case_id"])
+
+    def test_bare_case_and_use_list_options_without_calling_model(self):
+        model = FakeModel(["should-not-be-called"])
+        self.service.call = lambda name, args: (
+            {"status": "ok", "cases": [{"case_id": "rs01_s3"}, {"case_id": "rs07_s3"}]} if name == "list_dumps"
+            else {"status": "ok", "runs": [{"run_id": "rs01_s3"}]} if name == "list_runs"
+            else {"status": "ok"}
+        )
+        agent = InvestigationAgent(self.service, model_client=model)
+        r_case = agent.handle("/case")
+        self.assertEqual(r_case["status"], "clarification")
+        self.assertIn("/case rs01_s3", r_case["message"])
+        self.assertIn("rs07_s3", r_case["message"])
+        r_use = agent.handle("/use")
+        self.assertEqual(r_use["status"], "clarification")
+        self.assertIn("/use rs01_s3", r_use["message"])
+        self.assertEqual(model.messages, [])
+
+    def test_run_input_resolves_local_result_directory_path(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        import cli as agent_cli
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = Path(tmp) / "runs"
+            rs01 = runs_dir / "rs01_s3"
+            rs01.mkdir(parents=True)
+            (rs01 / "analysis.db").write_bytes(b"")
+            svc = SimpleNamespace(config=SimpleNamespace(runs={}, paths=SimpleNamespace(runs=runs_dir)))
+            self.assertEqual(agent_cli._run_input(svc, str(rs01), ["rs01_s3"]), "rs01_s3")
+            self.assertEqual(agent_cli._run_input(svc, str(rs01 / "analysis.db"), ["rs01_s3"]), "rs01_s3")
+            with self.assertRaises(ValueError):
+                agent_cli._run_input(svc, str(runs_dir / "missing"), ["rs01_s3"])
 
     def test_poll_notifications_finishes_only_once(self):
         self.agent.active_runs.add("worker-a-1")
