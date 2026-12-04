@@ -441,7 +441,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     }))?
                 );
             } else if !cli.quiet {
-                println!("Selected {}", selected.display());
+                println!("Selected {}", workspace::clean_display_path(&selected));
             }
             Ok(())
         }

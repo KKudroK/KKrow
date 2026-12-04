@@ -134,7 +134,23 @@ def choose_pod(agent, said: str):
         if row.get("label") == said:
             same.setdefault(row["uid"], row)
     if not same:
-        return None, said, None
+        # Match exact pod name (without namespace) or unique substring/prefix
+        low = said.lower()
+        for row in rows:
+            label = str(row.get("label") or "")
+            pod_name = label.split("/", 1)[-1]
+            if pod_name == said or pod_name.lower() == low or label.lower() == low:
+                same.setdefault(row["uid"], row)
+    if not same:
+        low = said.lower()
+        for row in rows:
+            label = str(row.get("label") or "").lower()
+            pod_name = label.split("/", 1)[-1]
+            if pod_name.startswith(low) or low in label:
+                same.setdefault(row["uid"], row)
+    if not same:
+        note = "현재 분석 결과에서 일치하는 파드를 찾지 못했습니다" if rows else None
+        return None, said, note
     best = next(iter(same.values()))
     note = None
     if len(same) > 1:

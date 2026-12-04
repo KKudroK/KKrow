@@ -24,6 +24,7 @@ COMMANDS = {
     "/help": "Show commands", "/case ": "Select dump inputs", "/use ": "Open a saved analysis",
     "/pod ": "Select a pod", "/status": "Show analysis status",
     "/clear": "Clear the screen and conversation", "/quit": "Exit",
+    "/list": "List available dumps and results",
 }
 
 
@@ -267,6 +268,9 @@ def _run_input(service, value, names):
         return identifier(value)
     if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
         value = value[1:-1]
+    lowered = {n.lower(): n for n in names}
+    if value.lower() in lowered:
+        return identifier(lowered[value.lower()])
     has_sep = any(sep in value for sep in ("/", "\\", ":")) or value in (".", "..")
     path = Path(value).expanduser()
     if path.is_file() and path.name == "analysis.db":
@@ -290,11 +294,25 @@ def _run_input(service, value, names):
                     pass
         if resolved.name in names:
             return identifier(resolved.name)
+        select_dir = getattr(service, "select_run_dir", None)
+        if callable(select_dir):
+            selected = select_dir(resolved)
+            if selected.get("status") == "ok" and selected.get("run_id"):
+                return selected["run_id"]
+            raise ValueError(selected.get("error") or "Cannot select result directory")
         hint = f" 사용 가능한 결과: {', '.join(names)}" if names else ""
         raise ValueError(f"지정한 결과 폴더가 설정의 runs 경로에 등록되어 있지 않습니다.{hint}")
     if has_sep:
         hint = f" 사용 가능한 결과: {', '.join(names)}" if names else ""
-        raise ValueError(f"지정한 경로에서 등록된 analysis.db 결과를 찾지 못했습니다: {value}.{hint}")
+        raise ValueError(f"지정한 경로에서 analysis.db 결과를 찾지 못했습니다: {value}.{hint}")
+    if names:
+        from agent.resolve import match_case
+        hit, matches = match_case(value, names)
+        if hit:
+            return identifier(hit)
+        if len(matches) > 1:
+            raise ValueError("여러 결과가 일치합니다. 정확한 이름을 입력해 주세요: " + ", ".join(matches))
+        raise ValueError(f"존재하지 않는 분석 결과입니다: {value}. 사용 가능한 결과: {', '.join(names)}")
     return identifier(value)
 
 

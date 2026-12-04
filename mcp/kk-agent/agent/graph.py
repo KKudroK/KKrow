@@ -238,10 +238,29 @@ class InvestigationAgent:
         command = parts[0]
         value = parts[1] if len(parts) == 2 else ""
         if command in ("/help", "/?"):
-            return {"status": "ok", "message": "/case NAME_OR_PATH · /use RUN_ID · /pod namespace/name (/pod 만 쓰면 선택 해제) · /status · /clear · /quit"}
+            return {"status": "ok", "message": "/case NAME_OR_PATH · /use RUN_ID_OR_PATH · /pod NAME (/pod 만 쓰면 선택 해제) · /list · /status · /clear · /quit"}
+        if command == "/list":
+            try:
+                cases = [safe_text(str(item["case_id"])) for item in (self.service.call("list_dumps", {}).get("cases") or [])
+                         if isinstance(item, dict) and item.get("case_id")]
+            except Exception:
+                cases = []
+            try:
+                runs = [safe_text(str(item["run_id"])) for item in (self.service.call("list_runs", {}).get("runs") or [])
+                        if isinstance(item, dict) and item.get("run_id")]
+            except Exception:
+                runs = []
+            lines = [
+                "덤프 (/case): " + (", ".join(cases) if cases else "없음"),
+                "분석 결과 (/use): " + (", ".join(runs) if runs else "없음"),
+            ]
+            return {"status": "ok", "message": "\n".join(lines)}
         if command == "/status":
             run_id = self.state["run_id"]
             if not run_id:
+                case_id = self.state.get("case_id")
+                if case_id:
+                    return {"status": "ok", "message": f"선택된 덤프: {safe_text(case_id)} (분석 전 · '분석 시작해'로 분석을 시작할 수 있습니다)"}
                 return {"status": "ok", "message": "No analysis selected."}
             status = self.service.call("get_status", {"run_id": run_id})
             if status.get("status") == "error":

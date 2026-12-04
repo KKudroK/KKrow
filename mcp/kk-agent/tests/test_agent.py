@@ -324,11 +324,44 @@ class RegressionTests(unittest.TestCase):
             rs01 = runs_dir / "rs01_s3"
             rs01.mkdir(parents=True)
             (rs01 / "analysis.db").write_bytes(b"")
-            svc = SimpleNamespace(config=SimpleNamespace(runs={}, paths=SimpleNamespace(runs=runs_dir)))
+            ext = Path(tmp) / "outside_result"
+            ext.mkdir()
+            (ext / "analysis.db").write_bytes(b"")
+            svc = SimpleNamespace(
+                config=SimpleNamespace(runs={}, paths=SimpleNamespace(runs=runs_dir)),
+                select_run_dir=lambda p: {"status": "ok", "run_id": "local-abc123"},
+            )
             self.assertEqual(agent_cli._run_input(svc, str(rs01), ["rs01_s3"]), "rs01_s3")
             self.assertEqual(agent_cli._run_input(svc, str(rs01 / "analysis.db"), ["rs01_s3"]), "rs01_s3")
+            self.assertEqual(agent_cli._run_input(svc, "RS01_S3", ["rs01_s3"]), "rs01_s3")
+            self.assertEqual(agent_cli._run_input(svc, "r1", ["rs01_s3", "rs07_s3"]), "rs01_s3")
+            self.assertEqual(agent_cli._run_input(svc, str(ext), ["rs01_s3"]), "local-abc123")
+            with self.assertRaises(ValueError):
+                agent_cli._run_input(svc, "nonexistent", ["rs01_s3"])
             with self.assertRaises(ValueError):
                 agent_cli._run_input(svc, str(runs_dir / "missing"), ["rs01_s3"])
+
+    def test_list_status_with_case_and_partial_pod_match(self):
+        self.service.call = lambda name, args: (
+            {"status": "ok", "cases": [{"case_id": "rs01_s3"}]} if name == "list_dumps"
+            else {"status": "ok", "runs": [{"run_id": "rs01_s3"}]} if name == "list_runs"
+            else {"status": "ok", "pods": [
+                {"uid": "uid-pay-1", "label": "commerce-prod/payment-dispatcher-668cc8974f-9zms9", "state": "live"}
+            ]} if name == "list_pods"
+            else {"status": "ok"}
+        )
+        r_list = self.agent.handle("/list")
+        self.assertEqual(r_list["status"], "ok")
+        self.assertIn("rs01_s3", r_list["message"])
+        self.agent.handle("/case rs01_s3")
+        r_status = self.agent.handle("/status")
+        self.assertIn("rs01_s3", r_status["message"])
+        self.agent.handle("/use rs01_s3")
+        r_pod = self.agent.handle("/pod payment-dispatcher")
+        self.assertEqual(self.agent.state["focus"]["pod"], "uid-pay-1")
+        self.assertIn("payment-dispatcher-668cc8974f-9zms9", r_pod["message"])
+        r_missing = self.agent.handle("/pod no-such-pod")
+        self.assertIn("일치하는 파드를 찾지 못했습니다", r_missing["message"])
 
     def test_poll_notifications_finishes_only_once(self):
         self.agent.active_runs.add("worker-a-1")

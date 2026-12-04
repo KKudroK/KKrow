@@ -170,7 +170,7 @@ class MCPClientService:
         return self._submit(name, arguments)
 
     def _trusted_call(self, name: str, arguments: dict):
-        if name not in {"_app_approve", "_app_record_code", "_app_select_case_file"}:
+        if name not in {"_app_approve", "_app_record_code", "_app_select_case_file", "_app_select_run_dir"}:
             raise ValueError("Unknown app operation")
         return self._submit(name, {**arguments, "capability": self._capability})
 
@@ -181,6 +181,9 @@ class MCPClientService:
 
     def select_case_file(self, path):
         return self._trusted_call("_app_select_case_file", {"path": str(path)})
+
+    def select_run_dir(self, path):
+        return self._trusted_call("_app_select_run_dir", {"path": str(path)})
 
     def list_tools(self) -> list[dict]:
         return list(self._tools)

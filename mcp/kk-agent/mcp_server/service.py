@@ -230,6 +230,31 @@ class Service:
         self._remember_inputs(case)
         return {"status": "ok", "case_id": case_id}
 
+    def select_run_dir(self, path):
+        """Trust a local result folder (or analysis.db path) chosen in the terminal for this session."""
+        target = Path(path).resolve(strict=True)
+        if target.is_file() and target.name == "analysis.db":
+            target = target.parent
+        db = target / "analysis.db"
+        if not target.is_dir() or not db.is_file():
+            raise ValueError("Select a result directory containing analysis.db")
+        for existing_id, existing_path in self.config.runs.items():
+            try:
+                if Path(existing_path).resolve() == target:
+                    return {"status": "ok", "run_id": existing_id}
+            except OSError:
+                pass
+        try:
+            if target.parent == self.config.paths.runs.resolve():
+                return {"status": "ok", "run_id": identifier(target.name)}
+        except (OSError, ValueError):
+            pass
+        run_id = "local-" + secrets.token_hex(12)
+        self.config.runs[run_id] = target
+        if target not in self.roots:
+            self.roots.append(target)
+        return {"status": "ok", "run_id": run_id}
+
     @staticmethod
     def _fingerprint(case_file):
         # The approval is bound to this exact case and input inventory, not an LLM plan.
@@ -275,7 +300,10 @@ class Service:
     def _run(self,run_id):
         identifier(run_id)
         if run_id in self.config.runs:return self.config.runs[run_id]
-        path=confined(self.config.paths.runs,self.config.paths.runs/run_id,must_exist=True)
+        try:
+            path=confined(self.config.paths.runs,self.config.paths.runs/run_id,must_exist=True)
+        except FileNotFoundError:
+            raise ValueError(f"분석 결과 '{run_id}'을(를) 찾을 수 없습니다.") from None
         if not (path/"analysis.db").is_file():raise ValueError("Run has no analysis.db")
         return path
 

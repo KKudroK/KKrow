@@ -61,7 +61,7 @@ pub(crate) fn run(args: IocArgs, json: bool, quiet: bool) -> Result<ExitCode> {
             let store = IocStore::open_for_search(&selected)?;
             let summary = run_search(&store, load_search_key)?;
             emit_summary(
-                &store.db_path().display().to_string(),
+                &workspace::clean_display_path(store.db_path()),
                 &summary,
                 json,
                 quiet,

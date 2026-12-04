@@ -138,6 +138,15 @@ def create_server(service: Service, *, capability: str | None = None):
             return {"status": "error", "error": str(exc)}
 
     @server.tool()
+    def _app_select_run_dir(path: str, capability: str = "") -> dict:
+        if not trusted(capability):
+            return {"status": "denied"}
+        try:
+            return service.select_run_dir(path)
+        except (OSError, ValueError) as exc:
+            return {"status": "error", "error": str(exc)}
+
+    @server.tool()
     def _app_approve(approval_id: str, approved: bool, capability: str = "") -> dict:
         """Private application channel; never expose this operation to a model."""
         if not trusted(capability):

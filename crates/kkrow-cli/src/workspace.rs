@@ -92,9 +92,33 @@ fn resolve(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
+pub fn clean_display_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        text
+    }
+}
+
 pub fn load_case(path: &Path, verify_hashes: bool) -> Result<(CaseFile, Vec<NodeInputSpec>)> {
+    let resolved_case_path;
+    let path = if path.is_dir() {
+        resolved_case_path = path.join("case.json");
+        ensure!(
+            resolved_case_path.is_file(),
+            "Directory {} does not contain case.json; pass a case.json file path",
+            clean_display_path(path)
+        );
+        resolved_case_path.as_path()
+    } else {
+        path
+    };
     let mut case: CaseFile = serde_json::from_slice(
-        &fs::read(path).with_context(|| format!("Cannot read case {}", path.display()))?,
+        &fs::read(path)
+            .with_context(|| format!("Cannot read case {}", clean_display_path(path)))?,
     )
     .context("Invalid case file")?;
     if case.version != 1 || case.cluster.trim().is_empty() || case.nodes.is_empty() {
