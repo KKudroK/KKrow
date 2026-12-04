@@ -630,6 +630,12 @@ pub enum ShowView {
         kind: Option<String>,
         #[arg(long, help = "Filter by indicator_value substring")]
         value: Option<String>,
+        /// Filter by IP address scope
+        #[arg(long, value_parser = ["public", "private", "link_local", "loopback"], ignore_case = true)]
+        scope: Option<String>,
+        /// Group matching observations by indicator kind and value
+        #[arg(long)]
+        distinct: bool,
         /// Only show indicators with saved reputation, highest malicious and suspicious counts first
         #[arg(long)]
         with_reputation: bool,
@@ -1957,6 +1963,8 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
         ShowView::Indicators {
             kind,
             value,
+            scope,
+            distinct,
             with_reputation,
         } => {
             validate_global_filters(cmd, "indicators", &["--node", "--pod", "--pid"])?;
@@ -1965,6 +1973,8 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                 IndicatorFilter {
                     kind: kind.as_deref(),
                     value: value.as_deref(),
+                    scope: scope.as_deref(),
+                    distinct: *distinct,
                     with_reputation: *with_reputation,
                 },
             )?;
@@ -1974,7 +1984,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                     &page,
                     active_filters_json(
                         cmd,
-                        json!({"kind": kind, "value": value, "with_reputation": with_reputation.then_some(true)}),
+                        json!({"kind": kind, "value": value, "scope": scope.as_ref().map(|s| s.to_ascii_lowercase()), "distinct": distinct.then_some(true), "with_reputation": with_reputation.then_some(true)}),
                     ),
                 )?;
             } else {

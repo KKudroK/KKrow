@@ -70,7 +70,19 @@ pub(crate) fn register_lookup_function(conn: &Connection) -> rusqlite::Result<()
             },
         )?;
     }
-    Ok(())
+    conn.create_scalar_function(
+        "kkrow_ip_scope",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY,
+        |ctx| {
+            Ok(indicator_ip_scope(
+                ctx.get_raw(0).as_str()?,
+                ctx.get_raw(1).as_str()?,
+            ))
+        },
+    )
 }
 
 /// Read lookup targets from an already opened v13 catalog, in stable key order.
@@ -169,6 +181,27 @@ fn public_domain(domain: &str) -> Option<IocKey> {
     Some(IocKey::Domain(host.into_owned()))
 }
 
+pub fn classify_ip_scope(ip_str: &str) -> Option<&'static str> {
+    let ip = ip_str.trim().parse::<IpAddr>().ok()?.to_canonical();
+    Some(match ip {
+        ip if ip.is_loopback() => "loopback",
+        IpAddr::V4(ip) if ip.is_link_local() => "link_local",
+        IpAddr::V6(ip) if ip.is_unicast_link_local() => "link_local",
+        IpAddr::V4(ip) if ip.is_private() => "private",
+        IpAddr::V6(ip) if ip.is_unique_local() => "private",
+        ip if public_ip(ip).is_some() => "public",
+        _ => "other",
+    })
+}
+
+fn indicator_ip_scope(kind: &str, value: &str) -> Option<&'static str> {
+    match kind {
+        "ip" => classify_ip_scope(value),
+        "url" if matches!(normalize_candidate(kind, value), Some(IocKey::Ip(_))) => Some("public"),
+        _ => None,
+    }
+}
+
 fn public_ip(ip: IpAddr) -> Option<IocKey> {
     let ip = ip.to_canonical();
     let is_public = match ip {
@@ -213,5 +246,29 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         | 0x2a00..=0x2a1f
         | 0x2c00..=0x2c0f, ..] => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::classify_ip_scope;
+
+    #[test]
+    fn classifies_canonical_ipv4_and_ipv6_scopes() {
+        for (ip, expected) in [
+            ("::ffff:10.2.1.1", "private"),
+            ("fd12::1", "private"),
+            ("::ffff:169.254.1.1", "link_local"),
+            ("fe80::1", "link_local"),
+            ("127.9.1.1", "loopback"),
+            ("::1", "loopback"),
+            ("192.0.2.1", "other"),
+            ("::", "other"),
+            ("::ffff:45.9.148.108", "public"),
+            ("2606:4700::1111", "public"),
+        ] {
+            assert_eq!(classify_ip_scope(ip), Some(expected), "{ip}");
+        }
+        assert_eq!(classify_ip_scope("not-an-ip"), None);
     }
 }

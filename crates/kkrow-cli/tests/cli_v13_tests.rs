@@ -322,12 +322,15 @@ fn show_indicators_reads_saved_reputation_with_original_observations_and_paging(
 
     let ips = page(&moved, &["--kind", "ip"]);
     assert_eq!(ips["total"], 2);
-    assert!(ips["items"][0].get("reputation").is_none());
-    assert_eq!(ips["items"][1]["lookup_target"]["value"], "2606:4700::1111");
+    assert!(ips["items"][1].get("reputation").is_none());
+    assert_eq!(ips["items"][0]["lookup_target"]["value"], "2606:4700::1111");
     assert_eq!(
-        ips["items"][1]["reputation"]["last_analysis_stats"]["malicious"],
+        ips["items"][0]["reputation"]["last_analysis_stats"]["malicious"],
         2
     );
+    assert_eq!(ips["items"][0]["ip_scope"], "public");
+    assert_eq!(ips["items"][1]["ip_scope"], "private");
+    assert!(ips["items"][0].get("occurrence_count").is_none());
     assert_eq!(page(&moved, &["--kind", "url"])["total"], 4);
 
     let text = show(&moved, &scoped_args, false);
@@ -407,6 +410,37 @@ fn show_reputation_filter_orders_and_pages_the_same_rows_in_both_profiles() {
         .unwrap();
     let before = fs::read(&db).unwrap();
     let page = show(&filtered, None);
+    let groups = show(
+        &[
+            "indicators",
+            "--with-reputation",
+            "--scope",
+            "PUBLIC",
+            "--distinct",
+            "--limit",
+            "1",
+            "--offset",
+            "2",
+        ],
+        None,
+    );
+    assert_eq!(
+        groups["filters"],
+        json!({"with_reputation": true, "scope":"public", "distinct":true})
+    );
+    assert_eq!(groups["total"], 4);
+    let grouped = &groups["items"][0];
+    assert_eq!(grouped["indicator_id"], 14);
+    assert_eq!(grouped["occurrence_count"], 2);
+    assert_eq!(grouped["source_tables"], json!(["sessions"]));
+    assert_eq!(grouped["nodes"], json!(["node:w1"]));
+    assert_eq!(grouped["pods"], json!([]));
+    assert!(!Command::new(bin())
+        .args(["show", "indicators", "--scope", "bogus"])
+        .output()
+        .unwrap()
+        .status
+        .success());
     let rows = page["items"].as_array().unwrap();
     let ids: Vec<_> = rows
         .iter()

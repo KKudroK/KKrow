@@ -1430,7 +1430,7 @@ pub fn render_indicators(page: &Page<IndicatorView>, col: Colorizer) {
             .host_pid
             .map_or_else(|| "—".to_owned(), |pid| pid.to_string());
         terminal::line(format_args!(
-            "  #{} [{}] {:<6}  {}  pod={}  pid={}  src={}:{}  path={}",
+            "  #{} [{}] {:<6}  {}  pod={}  pid={}  src={}:{}  path={}{}{}",
             i.indicator_id,
             i.node_id,
             i.indicator_kind,
@@ -1439,7 +1439,14 @@ pub fn render_indicators(page: &Page<IndicatorView>, col: Colorizer) {
             pid,
             i.source_table,
             i.source_key,
-            i.file_path.as_deref().unwrap_or("-")
+            i.file_path.as_deref().unwrap_or("-"),
+            i.ip_scope
+                .as_ref()
+                .map(|s| format!("  ip_scope={s}"))
+                .unwrap_or_default(),
+            i.occurrence_count
+                .map(|n| format!("  count={n}"))
+                .unwrap_or_default()
         ));
         let target = i.lookup_target.as_ref().map_or_else(String::new, |target| {
             format!("  target={}:{}", target.kind, target.value)

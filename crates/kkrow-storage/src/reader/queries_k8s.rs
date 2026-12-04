@@ -683,6 +683,8 @@ impl AnalysisReader {
             kind,
             value,
             with_reputation,
+            scope,
+            distinct,
         }: IndicatorFilter<'_>,
     ) -> Result<Page<IndicatorView>> {
         let node_ids = self.scope_nodes(filter)?;
@@ -728,27 +730,71 @@ impl AnalysisReader {
             where_sql.push_str(" AND lower(i.indicator_value) LIKE '%' || lower(?) || '%'");
             params.push(SqlVal::from(v.to_string()));
         }
-        let mut sql = format!("{} {where_sql}", indicator_select(has_reputation));
-        let total = if with_reputation {
-            sql.push_str(" AND r.normalized_value IS NOT NULL");
-            self.count_rows(&format!("FROM ({sql})"), &params)?
+        if let Some(scope) = scope {
+            where_sql.push_str(
+                " AND kkrow_ip_scope(i.indicator_kind, i.indicator_value) = ? COLLATE NOCASE",
+            );
+            params.push(scope.to_owned().into());
+        }
+        if with_reputation {
+            where_sql.push_str(" AND r.normalized_value IS NOT NULL");
+        }
+        let matched = format!("{} {where_sql}", indicator_select(has_reputation));
+        let group_keys = "indicator_kind, indicator_value";
+        let count_from = if with_reputation {
+            format!("FROM ({matched})")
         } else {
-            // The optional report is unique per target. Skip the join when counting all observations.
-            self.count_rows(&format!("FROM indicators AS i {where_sql}"), &params)?
+            format!("FROM indicators AS i {where_sql}")
+        };
+        let total = if distinct {
+            self.count_rows(
+                &format!("FROM (SELECT 1 {count_from} GROUP BY {group_keys})"),
+                &params,
+            )?
+        } else {
+            self.count_rows(&count_from, &params)?
+        };
+        let mut sql = if distinct {
+            format!("WITH matched AS ({matched}), groups AS (
+                SELECT MIN(indicator_id) AS first_id, COUNT(*) AS occurrences,
+                    json_group_array(DISTINCT source_table ORDER BY source_table) AS sources,
+                    json_group_array(DISTINCT node_id ORDER BY node_id) AS nodes,
+                    json_group_array(DISTINCT pod_uid ORDER BY pod_uid) FILTER (WHERE pod_uid IS NOT NULL) AS pods
+                FROM matched GROUP BY {group_keys}
+            ) SELECT m.*, g.occurrences, g.sources, g.nodes, g.pods
+              FROM groups g JOIN matched m ON m.indicator_id = g.first_id")
+        } else {
+            format!("SELECT * FROM ({matched})")
         };
         sql.push_str(" ORDER BY ");
         if with_reputation {
             sql.push_str(
-                "COALESCE(json_extract(r.last_analysis_stats, '$.malicious'), 0) DESC,
-                          COALESCE(json_extract(r.last_analysis_stats, '$.suspicious'), 0) DESC, ",
+                "COALESCE(json_extract(last_analysis_stats, '$.malicious'), 0) DESC,
+                          COALESCE(json_extract(last_analysis_stats, '$.suspicious'), 0) DESC, ",
             );
+        } else {
+            sql.push_str("CASE WHEN ip_scope = 'public' THEN 0 ELSE 1 END, ");
         }
-        sql.push_str("i.indicator_kind, i.indicator_value, i.indicator_id");
+        sql.push_str("indicator_kind, indicator_value, indicator_id");
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);
         let mut stmt = self.conn.prepare(&sql)?;
         let items = stmt
-            .query_map(params_from_iter(params), row_to_indicator_view)?
+            .query_map(params_from_iter(params), |r| {
+                let mut item = row_to_indicator_view(r)?;
+                if distinct {
+                    let strings = |col| -> rusqlite::Result<Vec<String>> {
+                        serde_json::from_str(&r.get::<_, String>(col)?).map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(col, Type::Text, Box::new(e))
+                        })
+                    };
+                    item.occurrence_count = Some(r.get(17)?);
+                    item.source_tables = Some(strings(18)?);
+                    item.nodes = Some(strings(19)?);
+                    item.pods = Some(strings(20)?);
+                }
+                Ok(item)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Page::new(items, total, offset, eff_limit))
     }
@@ -1159,7 +1205,8 @@ fn indicator_select(has_reputation: bool) -> String {
     format!(
         "SELECT i.indicator_id, i.indicator_kind, i.indicator_value, i.node_id, i.pod_uid,
                     i.process_key, i.host_pid, i.source_table, i.source_key, i.file_path,
-                    i.recovered_bytes, i.size_bytes, i.hash_coverage, {columns}
+                    i.recovered_bytes, i.size_bytes, i.hash_coverage, {columns},
+                    kkrow_ip_scope(i.indicator_kind, i.indicator_value) AS ip_scope
              FROM indicators AS i {join}"
     )
 }
@@ -1200,6 +1247,11 @@ fn row_to_indicator_view(r: &rusqlite::Row<'_>) -> rusqlite::Result<IndicatorVie
         recovered_bytes: r.get(10)?,
         size_bytes: r.get(11)?,
         hash_coverage: r.get(12)?,
+        ip_scope: r.get(16)?,
+        occurrence_count: None,
+        source_tables: None,
+        nodes: None,
+        pods: None,
         lookup_target,
         reputation,
     })

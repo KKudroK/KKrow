@@ -1214,12 +1214,24 @@ pub struct ReplicaDifferenceView {
 pub struct IndicatorFilter<'a> {
     pub kind: Option<&'a str>,
     pub value: Option<&'a str>,
+    pub scope: Option<&'a str>,
+    pub distinct: bool,
     pub with_reputation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndicatorView {
     pub indicator_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_tables: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pods: Option<Vec<String>>,
     pub indicator_kind: String,
     pub indicator_value: String,
     pub node_id: String,
