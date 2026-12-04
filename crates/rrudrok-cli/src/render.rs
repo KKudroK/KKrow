@@ -263,13 +263,18 @@ pub fn render_save_file(res: &SaveFileResult, col: Colorizer) {
 
 pub fn render_capabilities(cap: &CapabilitiesCatalog, col: Colorizer) {
     terminal::line(format_args!(
-        "{}  schema=v{}  tables={}  commands={}  verbs={}",
+        "{}  schema=v{}  base_tables={}  commands={}  verbs={}",
         col.bold("RRUDROK SHOW CAPABILITIES"),
         cap.schema_version,
         cap.total_tables,
         cap.commands.len(),
         cap.fundamental_verbs.len()
     ));
+    for (table, command) in &cap.optional_tables {
+        terminal::line(format_args!(
+            "  Optional table {table} used by show {command}"
+        ));
+    }
     for c in &cap.commands {
         terminal::line(format_args!(
             "  {:<15} [{}]  {}  (tables: {})",
@@ -1414,16 +1419,47 @@ pub fn render_diff(page: &Page<ReplicaDifferenceView>, col: Colorizer) {
 
 pub fn render_indicators(page: &Page<IndicatorView>, col: Colorizer) {
     page_header("INDICATORS", page, col);
+    let timestamp = |seconds| {
+        chrono::DateTime::from_timestamp(seconds, 0).map_or_else(
+            || seconds.to_string(),
+            |time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        )
+    };
     for i in &page.items {
+        let pid = i
+            .host_pid
+            .map_or_else(|| "—".to_owned(), |pid| pid.to_string());
         terminal::line(format_args!(
-            "  #{} [{}] {:<6}  {}  src={}:{}  path={}",
+            "  #{} [{}] {:<6}  {}  pod={}  pid={}  src={}:{}  path={}",
             i.indicator_id,
             i.node_id,
             i.indicator_kind,
             col.cyan(&i.indicator_value),
+            i.pod_uid.as_deref().unwrap_or("—"),
+            pid,
             i.source_table,
             i.source_key,
             i.file_path.as_deref().unwrap_or("-")
+        ));
+        let target = i.lookup_target.as_ref().map_or_else(String::new, |target| {
+            format!("  target={}:{}", target.kind, target.value)
+        });
+        let Some(report) = &i.reputation else {
+            terminal::line(format_args!("    VirusTotal: —{target}"));
+            continue;
+        };
+        let stats = report
+            .last_analysis_stats
+            .iter()
+            .map(|(label, count)| format!("{label}={count}"))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let analyzed = report
+            .last_analysis_date
+            .map_or_else(|| "—".to_owned(), timestamp);
+        terminal::line(format_args!(
+            "    VirusTotal: {stats}{target}  analyzed={analyzed}  fetched={}",
+            timestamp(report.fetched_at)
         ));
     }
 }

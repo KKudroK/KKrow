@@ -13,6 +13,7 @@ pub mod diff;
 pub(crate) mod drift;
 pub(crate) mod image_identity;
 mod indicators;
+pub mod ioc;
 pub mod isolation;
 mod kernel_inventory;
 pub(crate) mod lineage;
@@ -46,11 +47,11 @@ pub use reader::{
     CodeAnomalyView, CodeEdgeView, CodeUnitDetailView, CodeUnitView, ConntrackView,
     ContentBlobMetaView, CoverageView, DataBufferView, DiagnosticCounts, DiagnosticView,
     DriftFileView, ElfFileMappingView, ElfNoteView, ElfThreadView, EntityDetailView,
-    FileExtentView, FileView, FindHitView, GoroutineView, HostAccessView, IndicatorView, InputView,
-    KernelFieldReadView, KernelLogView, KernelStructureDetailView, KernelStructureView,
-    KernelTypeLayoutView, MemoryExtentView, MemoryGapView, MemoryRegionView, NamespaceView,
-    NeighborView, OpenFileView, Page, PeerRelationView, PipeView, PodDossierView, PodView,
-    ProcessCandidateView, ProcessView, QueryFilter, RelatedBlobRef, ReplicaDifferenceView,
+    FileExtentView, FileView, FindHitView, GoroutineView, HostAccessView, IndicatorLookupTarget,
+    IndicatorView, InputView, KernelFieldReadView, KernelLogView, KernelStructureDetailView,
+    KernelStructureView, KernelTypeLayoutView, MemoryExtentView, MemoryGapView, MemoryRegionView,
+    NamespaceView, NeighborView, OpenFileView, Page, PeerRelationView, PipeView, PodDossierView,
+    PodView, ProcessCandidateView, ProcessView, QueryFilter, RelatedBlobRef, ReplicaDifferenceView,
     ResourceBindingView, RunSummaryView, RuntimeLinkView, RuntimeObjectView, RuntimeRootView,
     SecretSightingView, SecretView, SessionView, ShowCommandCapability, SocketFilterView,
     SocketOwnerView, SocketView, TableCountSummary, ThreadView, TimelineEntryView, VmaView,

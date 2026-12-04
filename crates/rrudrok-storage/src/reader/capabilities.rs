@@ -16,6 +16,8 @@ pub struct CapabilitiesCatalog {
     /// Additional response schemas selected by a command's arguments.
     pub schema_variants: BTreeMap<&'static str, BTreeMap<&'static str, &'static str>>,
     pub table_coverage: BTreeMap<String, Vec<String>>,
+    /// Tables that may be present in an analysis DB and are outside the base coverage count.
+    pub optional_tables: BTreeMap<&'static str, &'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -511,7 +513,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
         ShowCommandCapability {
             command: "indicators",
             category: "provenance",
-            description: "Materialized factual indicators (SHA-256 hashes, IP addresses, domains, URLs) with provenance pointers",
+            description: "Observed indicators with provenance and any saved VirusTotal reputation for their public IP or domain",
             output_mode: "list",
             schema: "indicators/v1",
             tables: vec!["indicators"],
@@ -720,6 +722,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             ),
         ]),
         table_coverage,
+        optional_tables: BTreeMap::from([("ioc_reputation", "indicators")]),
     }
 }
 

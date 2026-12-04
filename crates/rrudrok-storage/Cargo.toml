@@ -8,6 +8,8 @@ rust-version.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 hex.workspace = true
+idna = "1.1"
+psl = "2.1"
 rayon.workspace = true
 rrudrok-core = { path = "../rrudrok-core" }
 rrudrok-kernel = { path = "../rrudrok-kernel" }
@@ -16,6 +18,8 @@ rusqlite = { workspace = true, features = ["backup", "collation", "functions"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+url = "2.5"
 
 memmap2.workspace = true
 tempfile.workspace = true

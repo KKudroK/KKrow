@@ -32,6 +32,312 @@ fn bin() -> &'static str {
 }
 
 #[test]
+fn ioc_key_rejects_visible_values_and_conflicting_commands() {
+    let dir = TempDir::new().unwrap();
+    let secret = "fake-key-should-not-be-in-diagnostics";
+    let inline = format!("--key={secret}");
+    let typo = format!("--key:{secret}");
+    for args in [
+        &["ioc", "--key", secret][..],
+        &["--json", "ioc", &inline],
+        &["ioc", "--key", "search"],
+        &["ioc", "search", "--key"],
+        &["ioc", "search", &inline],
+        &["--json", "ioc", secret],
+        &["ioc", "search", secret],
+        &["ioc", &typo],
+        &["ioc", "--width", secret],
+        &["help", "ioc", &inline],
+        &["help", "ioc", "search", secret],
+    ] {
+        let mut command = Command::new(bin());
+        // Clap may use the Windows executable basename in its usage context.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.arg0("rrudrok.exe");
+        }
+        let out = command.current_dir(dir.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(secret));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains(secret));
+        assert!(stderr.contains("rrudrok ioc --key"), "{stderr}");
+    }
+}
+
+#[test]
+fn ioc_key_requires_terminal_without_opening_a_database() {
+    let dir = TempDir::new().unwrap();
+    let out = Command::new(bin())
+        .current_dir(dir.path())
+        .args(["ioc", "--key", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "ioc_key_terminal_required");
+    assert!(!dir.path().join("analysis.db").exists());
+}
+
+#[test]
+fn ioc_search_initializes_selected_result_and_skips_saved_reputation() {
+    let dir = TempDir::new().unwrap();
+    let stored = dir.path().join("stored");
+    let from_env = dir.path().join("from-env");
+    let explicit = dir.path().join("explicit");
+    for path in [dir.path(), &stored, &from_env, &explicit] {
+        fs::create_dir_all(path).unwrap();
+        seed_cli_v13_db(path);
+    }
+    let explicit_db = explicit.join("analysis.db");
+    let conn = Connection::open(&explicit_db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO indicators
+            (indicator_kind, indicator_value, node_id, pod_uid, host_pid, source_table, source_key)
+         VALUES
+            ('domain', 'Docs.Rust-Lang.org.', 'node:w1', 'pod-1', 12, 'sessions', 'sni'),
+            ('url', 'https://user:pass@docs.rust-lang.org:443/path?private-query#frag', 'node:w1', 'pod-2', 13, 'sessions', 'url'),
+            ('domain', 'docs.rust-lang.org', 'node:w1', 'pod-2', 13, 'sessions', 'host'),
+            ('ip', '8.8.4.4', 'node:w1', 'pod-2', 13, 'sockets', 'public'),
+            ('ip', '::ffff:8.8.4.4', 'node:w1', NULL, NULL, 'conntrack', 'mapped'),
+            ('url', 'https://[2606:4700::1111]/query', 'node:w1', 'pod-2', 13, 'sessions', 'ipv6'),
+            ('ip', '10.244.1.2', 'node:w1', 'pod-1', 12, 'sockets', 'private'),
+            ('domain', 'db.prod.svc.corp.rust-lang.org', 'node:w1', 'pod-1', 12, 'sessions', 'svc'),
+            ('domain', CAST(X'FF' AS TEXT), 'node:w1', 'pod-1', 12, 'sessions', 'invalid-utf8'),
+            ('sha256', 'docs.rust-lang.org', 'node:w1', 'pod-1', 12, 'drift_files', 'sha');",
+    )
+    .unwrap();
+    drop(conn);
+    let check_search = |env_path: Option<&Path>, opt_path: Option<&Path>, db: &Path, saved| {
+        let mut command = Command::new(bin());
+        command
+            .current_dir(dir.path())
+            .env_remove("RRUDROK_OUT")
+            .args(["ioc", "--json", "--quiet", "--width", "100", "search"]);
+        if let Some(path) = env_path {
+            command.env("RRUDROK_OUT", path);
+        }
+        if let Some(path) = opt_path {
+            command.arg("-o").arg(path);
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let output = String::from_utf8(out.stdout).unwrap();
+        let json: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(json["status"], "complete");
+        assert_eq!(json["database"], db.display().to_string());
+        assert_eq!(json["already_saved"], saved);
+        assert_eq!(json["saved"], 0);
+        assert_eq!(json["remaining"], 0);
+        assert!(!output.contains("private-query"));
+        assert!(!output.contains("docs.rust-lang.org"));
+        let reader = rrudrok_storage::AnalysisReader::open(db).unwrap();
+        assert_eq!(
+            reader
+                .connection()
+                .query_row("SELECT count(*) FROM ioc_reputation", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            saved
+        );
+    };
+    let work_dir = dir.path().canonicalize().unwrap();
+    let explicit_before = fs::read(&explicit_db).unwrap();
+    check_search(None, None, &work_dir.join("analysis.db"), 0);
+    assert!(Command::new(bin())
+        .current_dir(&work_dir)
+        .arg("use")
+        .arg(&stored)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    check_search(None, None, &work_dir.join("stored/analysis.db"), 0);
+    check_search(Some(&from_env), None, &from_env.join("analysis.db"), 0);
+    assert_eq!(fs::read(&explicit_db).unwrap(), explicit_before);
+    // Seed every eligible candidate before invoking the actual executable so
+    // this test exercises cache reuse without keyring access or real HTTP.
+    drop(rrudrok_storage::ioc::IocStore::open_for_search(&explicit_db).unwrap());
+    let conn = Connection::open(&explicit_db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO ioc_reputation VALUES
+            ('domain', 'docs.rust-lang.org', '{\"malicious\":0}', NULL, 42),
+            ('ip', '8.8.4.4', '{\"malicious\":0}', NULL, 42),
+            ('ip', '2606:4700::1111', '{\"malicious\":0}', NULL, 42);",
+    )
+    .unwrap();
+    drop(conn);
+    let saved_bytes = fs::read(&explicit_db).unwrap();
+    check_search(Some(&from_env), Some(&explicit_db), &explicit_db, 3);
+    assert_eq!(fs::read(&explicit_db).unwrap(), saved_bytes);
+}
+
+#[test]
+fn show_indicators_reads_saved_reputation_with_original_observations_and_paging() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = dir.path().join("analysis.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO pods(node_id,pod_uid,pod_name,pod_namespace,state,confidence)
+         VALUES ('node:w1','pod-2','web-1','prod','running','high');
+         INSERT INTO indicators(indicator_kind,indicator_value,node_id,pod_uid,host_pid,source_table,source_key)
+         VALUES
+            ('domain','Docs.Rust-Lang.org.','node:w1','pod-1',10,'sessions','sni'),
+            ('url','https://docs.rust-lang.org/forensics?q=fixture','node:w1','pod-2',20,'sessions','url'),
+            ('url','https://[2606:4700::1111]/test','node:w1','pod-2',21,'sessions','ip-url'),
+            ('ip','10.244.1.2','node:w1','pod-1',10,'sockets','internal'),
+            ('url','http://10.244.1.2/test','node:w1','pod-1',10,'sessions','private-url'),
+            ('url','https://downloads.rust-lang.org/tool','node:w1','pod-2',20,'sessions','unlooked');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let show = |db: &Path, args: &[&str], json: bool| {
+        let mut command = Command::new(bin());
+        command.args(["--color", "never", "--width", "260"]);
+        if json {
+            command.arg("--json");
+        }
+        let out = command
+            .arg("show")
+            .arg("-o")
+            .arg(db)
+            .arg("indicators")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let page = |db: &Path, args: &[&str]| -> Value {
+        serde_json::from_str(&show(db, args, true)).unwrap()
+    };
+    let old_bytes = fs::read(&db).unwrap();
+    let old_page = page(&db, &["--kind", "domain", "--all"]);
+    assert_eq!(old_page["schema"], "indicators/v1");
+    assert!(old_page["items"][0].get("reputation").is_none());
+    assert_eq!(fs::read(&db).unwrap(), old_bytes);
+
+    drop(rrudrok_storage::ioc::IocStore::open_for_search(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO ioc_reputation VALUES
+            ('domain','docs.rust-lang.org','{\"malicious\":0,\"undetected\":8}',1735689600,1735776000),
+            ('ip','2606:4700::1111','{\"malicious\":2}',NULL,1735776000);",
+    )
+    .unwrap();
+    drop(conn);
+    let moved_dir = dir.path().join("moved");
+    fs::create_dir(&moved_dir).unwrap();
+    let moved = moved_dir.join("analysis.db");
+    fs::copy(&db, &moved).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    let moved_bytes = fs::read(&moved).unwrap();
+
+    let all = page(&moved, &["--kind", "domain", "--all"]);
+    assert_eq!(all["total"], 3);
+    assert_eq!(all["offset"], 0);
+    assert_eq!(all["limit"], 0);
+    assert_eq!(all["has_more"], false);
+    let items = all["items"].as_array().unwrap();
+    let direct = &items[0];
+    let url = &items[1];
+    assert_eq!(direct["indicator_value"], "Docs.Rust-Lang.org.");
+    assert_eq!(direct["pod_uid"], "pod-1");
+    assert_eq!(direct["source_key"], "sni");
+    assert_eq!(url["indicator_kind"], "url");
+    assert_eq!(
+        url["indicator_value"],
+        "https://docs.rust-lang.org/forensics?q=fixture"
+    );
+    assert_eq!(url["pod_uid"], "pod-2");
+    assert_eq!(url["host_pid"], 20);
+    assert_eq!(url["source_table"], "sessions");
+    assert_eq!(url["source_key"], "url");
+    assert_ne!(url["indicator_id"], direct["indicator_id"]);
+    assert_eq!(
+        url["lookup_target"],
+        json!({"kind":"domain","value":"docs.rust-lang.org"})
+    );
+    assert_eq!(url["reputation"], direct["reputation"]);
+    assert_eq!(
+        url["reputation"],
+        json!({
+            "last_analysis_stats":{"malicious":0,"undetected":8},
+            "last_analysis_date":1735689600,"fetched_at":1735776000
+        })
+    );
+    assert_eq!(
+        items[2]["lookup_target"]["value"],
+        "downloads.rust-lang.org"
+    );
+    assert!(items[2].get("reputation").is_none());
+
+    let paged = page(
+        &moved,
+        &["--kind", "DOMAIN", "--limit", "1", "--offset", "1"],
+    );
+    assert_eq!(paged["total"], 3);
+    assert_eq!(paged["has_more"], true);
+    assert_eq!(paged["items"], json!([url]));
+    let beyond_end = page(&moved, &["--kind", "domain", "--offset", "5"]);
+    assert_eq!(beyond_end["total"], 3);
+    assert_eq!(beyond_end["items"], json!([]));
+    let scoped_args = [
+        "--kind",
+        "domain",
+        "--node",
+        "worker-1",
+        "--pod",
+        "prod/web-1",
+        "--pid",
+        "20",
+        "--value",
+        "forensics",
+    ];
+    let scoped = page(&moved, &scoped_args);
+    assert_eq!(scoped["total"], 1);
+    assert_eq!(scoped["items"], json!([url]));
+
+    let ips = page(&moved, &["--kind", "ip"]);
+    assert_eq!(ips["total"], 2);
+    assert!(ips["items"][0].get("reputation").is_none());
+    assert_eq!(ips["items"][1]["lookup_target"]["value"], "2606:4700::1111");
+    assert_eq!(
+        ips["items"][1]["reputation"]["last_analysis_stats"]["malicious"],
+        2
+    );
+    assert_eq!(page(&moved, &["--kind", "url"])["total"], 4);
+
+    let text = show(&moved, &scoped_args, false);
+    for value in [
+        "pod=pod-2",
+        "pid=20",
+        "sessions:url",
+        "malicious=0",
+        "docs.rust-lang.org",
+    ] {
+        assert!(text.contains(value), "{text}");
+    }
+    assert!(show(&moved, &["--kind", "ip", "--pid", "10"], false).contains("VirusTotal: —"));
+    assert_eq!(fs::read(&moved).unwrap(), moved_bytes);
+}
+
+#[test]
 fn external_rr_agent_reads_summary_and_pod_rows() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());
@@ -312,6 +618,7 @@ fn capabilities_works_without_output_dir_and_covers_all_51_tables() {
     assert_eq!(v["item"]["total_tables"], 51);
     assert_eq!(v["item"]["fundamental_verbs"].as_array().unwrap().len(), 9);
     assert_eq!(v["item"]["table_coverage"].as_object().unwrap().len(), 51);
+    assert_eq!(v["item"]["optional_tables"]["ioc_reputation"], "indicators");
     assert_eq!(
         v["item"]["schema_variants"]["flow"]["<FUNCTION>"],
         "call_flow/v1"
