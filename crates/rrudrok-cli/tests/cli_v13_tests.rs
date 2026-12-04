@@ -130,7 +130,12 @@ fn ioc_search_initializes_selected_result_and_skips_saved_reputation() {
         let output = String::from_utf8(out.stdout).unwrap();
         let json: Value = serde_json::from_str(&output).unwrap();
         assert_eq!(json["status"], "complete");
-        assert_eq!(json["database"], db.display().to_string());
+        let reported_db = Path::new(json["database"].as_str().unwrap());
+        assert!(reported_db.is_absolute());
+        assert_eq!(
+            reported_db.canonicalize().unwrap(),
+            db.canonicalize().unwrap()
+        );
         assert_eq!(json["already_saved"], saved);
         assert_eq!(json["saved"], 0);
         assert_eq!(json["remaining"], 0);
