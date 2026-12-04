@@ -30,9 +30,9 @@ class _GraphState(TypedDict, total=False):
 
 
 _TOOL_STEPS = {"list_dumps": "덤프 목록 읽는 중", "list_runs": "분석 목록 읽는 중", "server_status": "서버 상태 읽는 중",
-               "check_case": "입력 파일 검사 중 (rrudrok)", "start_analysis": "분석 시작 요청 중", "get_status": "분석 상태 읽는 중",
-               "list_pods": "파드 목록 확인 중 (rrudrok)", "get_audit": "감사 기록 읽는 중", "cleanup": "정리 후보 확인 중",
-               "extract_iocs": "공개 지표 추리는 중", "lookup_iocs": "외부 조회 승인 준비 중", "get_evidence": "저장된 근거 읽는 중",
+               "check_case": "입력 파일 검사 중 (kkrow)", "start_analysis": "분석 시작 요청 중", "get_status": "분석 상태 읽는 중",
+               "list_pods": "파드 목록 확인 중 (kkrow)", "get_audit": "감사 기록 읽는 중", "cleanup": "정리 후보 확인 중",
+               "extract_iocs": "공개 지표 추리는 중", "lookup_iocs": "저장된 IoC 평판 조회 승인 준비 중", "get_evidence": "저장된 근거 읽는 중",
                "build_report": "보고서 만드는 중", "list_reports": "보고서 목록 읽는 중"}
 
 
@@ -53,10 +53,10 @@ def _local_roots(service):
 
 def _tool_step(name, args):
     if name == "find_rows" and isinstance(args, dict):
-        return f"rrudrok 전체 행에서 찾는 중: show {args.get('view')}"
+        return f"kkrow 전체 행에서 찾는 중: show {args.get('view')}"
     if name == "get_result" and isinstance(args, dict):
         extra = ", ".join(f"{key}={args[key]}" for key in ("kind", "query", "section") if args.get(key))
-        return f"rrudrok 조회 중: show {args.get('view')}" + (f" ({extra})" if extra else "")
+        return f"kkrow 조회 중: show {args.get('view')}" + (f" ({extra})" if extra else "")
     return _TOOL_STEPS.get(name, f"도구 실행 중: {name}")
 
 

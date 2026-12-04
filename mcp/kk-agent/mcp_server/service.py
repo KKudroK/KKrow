@@ -1205,7 +1205,7 @@ class Service:
             matches=[i for i in allowed if i["type"]==item.get("type") and i["value"]==item.get("value")]
             if not matches:raise ValueError("IOC must be an observed public indicator")
             if matches[0] not in selected:selected.append(matches[0])
-        return self._request("lookup_iocs",{"run_id":run_id,"destination":"Configured VirusTotal / AbuseIPDB / MalwareBazaar APIs","items":selected},{"run_id":run_id,"items":selected})
+        return self._request("lookup_iocs",{"run_id":run_id,"destination":"kkrow show indicators","items":selected},{"run_id":run_id,"items":selected})
 
     def _lookup(self,p):
         from .ioc import IOCClient

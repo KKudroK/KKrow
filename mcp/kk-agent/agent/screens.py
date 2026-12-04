@@ -713,7 +713,7 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
         lines.append(f"질문이 전체를 물어서 선택된 파드({v(scope['whole_run'], 120)})로 좁히지 않고 run 전체를 봤습니다. "
                      "파드 선택은 그대로입니다.")
     if table.get("partial") is True and table.get("known_total") is True:
-        lines.append("※ 전체 건수는 rrudrok의 조회 결과입니다. 세부 집계는 읽은 페이지 기준입니다.")
+        lines.append("※ 전체 건수는 kkrow의 조회 결과입니다. 세부 집계는 읽은 페이지 기준입니다.")
     elif table.get("partial") is True:
         lines.append("※ 결과가 너무 커서 한 페이지만 읽었습니다. 위 개수는 이 페이지 기준입니다.")
     elif envelope.get("truncated") is True and not rows and not table:

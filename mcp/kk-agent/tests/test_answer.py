@@ -306,7 +306,8 @@ class ApprovalPromptTests(unittest.TestCase):
             {"type": "ip", "value": "8.8.8.8"}, {"type": "sha256", "value": "a" * 64}]}})
         self.assertIn("공개 지표 2개", ioc)
         self.assertIn("IP 1개: 8.8.8.8", ioc)
-        self.assertIn("덤프 원본이나 파일은 보내지 않습니다", ioc)
+        self.assertIn("저장된 IoC 평판 조회 (kkrow show indicators)", ioc)
+        self.assertNotIn("외부", ioc)
         cleanup = approval_prompt({"action": "cleanup", "details": {"target": "reports", "bytes": 3 * 1024 ** 2,
                                    "files": [{"name": "a.pdf"}, {"name": "b.pdf"}]}})
         self.assertIn("보고서 2개(3.0 MiB)", cleanup)
@@ -326,22 +327,25 @@ class IOCPresentationTests(unittest.TestCase):
             {"provider": "virustotal", "item": {"type": "ip", "value": "203.0.113.7"}, "status": "ok",
              "data": {"last_analysis_stats": {"malicious": 12, "suspicious": 1, "harmless": 50, "undetected": 7}, "country": "NL"}},
             {"provider": "virustotal", "item": {"type": "sha256", "value": "b" * 64}, "status": "not_found"},
-            {"provider": "virustotal", "item": {"type": "domain", "value": "evil.test"}, "status": "unavailable"}])
+            {"provider": "show_indicators", "item": {"type": "domain", "value": "evil.test"},
+             "status": "unavailable", "reason": "reputation_not_stored"}])
+        self.assertIn("저장된 IoC 평판 조회 (kkrow show indicators) · 3건", text)
         self.assertIn("203.0.113.7 (IP) · VirusTotal: 악성 12 · 의심 1 · 정상 50 · 미탐지 7 · NL", text)
         self.assertIn("기록 없음", text)
-        self.assertIn("API 키가 설정되지 않아", text)
-        self.assertIn("침해를 입증하지 않습니다", text)
+        self.assertIn("evil.test (도메인) · kkrow: 저장된 IoC 평판이 없습니다 (kkrow ioc search 실행 후 다시 조회하세요)", text)
+        self.assertNotIn("API 키", text)
 
-    def test_extracted_items_are_marked_as_not_sent(self):
+    def test_extracted_items_point_to_stored_reputation(self):
         text = render_ioc_items([{"type": "ip", "value": "203.0.113.7", "evidence_ids": ["E-1", "E-2"]}])
-        self.assertIn("아직 외부로 보내지 않았습니다", text)
+        self.assertIn("관측된 공개 지표: 1개", text)
+        self.assertIn("저장된 평판을 보려면", text)
         self.assertIn("IP: 203.0.113.7 (근거 2건)", text)
         self.assertIn("공개 지표(공인 IP·도메인·해시)가 없습니다", render_ioc_items([]))
         text = render_ioc_items([], {"scanned": ["between", "sessions"], "failed": ["indicators"],
                                      "private_ips": {"192.168.76.10": 3}, "private_ip_count": 1})
         self.assertIn("훑은 결과(run 전체): 통신 관계, 세션", text)
         self.assertIn("읽지 못한 결과: 지표", text)
-        self.assertIn("내부·사설 IP 1개는 외부 조회 대상이 아닙니다 (예: 192.168.76.10)", text)
+        self.assertIn("공개 지표 목록에서 제외한 내부·사설 IP 1개 (예: 192.168.76.10)", text)
 
 
 class KeepAliveTests(unittest.TestCase):

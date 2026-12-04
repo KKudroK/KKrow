@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from mcp_server.ioc import STORED_REPUTATION_LOOKUP
+
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
 _IOC_LABELS = {"ip": "IP", "domain": "도메인", "md5": "해시(MD5)", "sha1": "해시(SHA1)", "sha256": "해시(SHA256)"}
 
@@ -25,7 +27,7 @@ def _start_analysis(details):
     check_ok = isinstance(check, dict) and check.get("status") == "ok"
     lines = ["[승인 필요] 새 분석을 시작합니다.",
              f"- 덤프: {_name(details.get('case_id'))}",
-             "- 입력 검사: " + ("통과 (rrudrok 입력 확인)" if check_ok else "확인 필요"),
+             "- 입력 검사: " + ("통과 (kkrow 입력 확인)" if check_ok else "확인 필요"),
              "- 원본 해시 재검증: " + ("함" if details.get("verify_hashes") is True else "안 함"),
              "- 예상 시간: 덤프 크기에 따라 다름 (측정값 없음)",
              "- 결과는 새 분석 폴더에 저장되고, 기존 결과와 덤프 원본은 바꾸지 않습니다."]
@@ -49,10 +51,9 @@ def _lookup_iocs(details):
     groups = {}
     for item in items:
         groups.setdefault(_IOC_LABELS.get(item.get("type"), "기타"), []).append(str(item.get("value", ""))[:80])
-    lines = [f"[승인 필요] 공개 지표 {len(items)}개를 외부 평판 서비스(VirusTotal)에 조회합니다."]
+    lines = [f"[승인 필요] {STORED_REPUTATION_LOOKUP} · 공개 지표 {len(items)}개"]
     for label, values in groups.items():
         lines.append(f"- {label} {len(values)}개: " + ", ".join(values[:5]) + (f" 외 {len(values) - 5}개" if len(values) > 5 else ""))
-    lines.append("- 지표 값만 보내고, 덤프 원본이나 파일은 보내지 않습니다.")
     return lines
 
 
