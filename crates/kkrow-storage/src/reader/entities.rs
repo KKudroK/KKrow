@@ -77,7 +77,7 @@ impl AnalysisReader {
                     match_field: "process".to_string(),
                     preview: exe,
                     content_sha256: None,
-                    suggested_command: format!("rrudrok show entity process {pk}"),
+                    suggested_command: format!("kkrow show entity process {pk}"),
                 });
             }
         }
@@ -117,7 +117,7 @@ impl AnalysisReader {
                     match_field: "pod".to_string(),
                     preview: ip,
                     content_sha256: None,
-                    suggested_command: format!("rrudrok show pod {uid}"),
+                    suggested_command: format!("kkrow show pod {uid}"),
                 });
             }
         }
@@ -156,7 +156,7 @@ impl AnalysisReader {
                     match_field: "activity".to_string(),
                     preview: prev,
                     content_sha256: sha,
-                    suggested_command: format!("rrudrok show entity activity {aid}"),
+                    suggested_command: format!("kkrow show entity activity {aid}"),
                 });
             }
         }
@@ -197,7 +197,7 @@ impl AnalysisReader {
                     match_field: "code_unit".to_string(),
                     preview: modp,
                     content_sha256: None,
-                    suggested_command: format!("rrudrok show code --unit {uid} --detail"),
+                    suggested_command: format!("kkrow show code --unit {uid} --detail"),
                 });
             }
         }
@@ -232,7 +232,7 @@ impl AnalysisReader {
                     match_field: "file".to_string(),
                     preview: sha,
                     content_sha256: None,
-                    suggested_command: format!("rrudrok show entity file {fid}"),
+                    suggested_command: format!("kkrow show entity file {fid}"),
                 });
             }
         }
@@ -268,7 +268,7 @@ impl AnalysisReader {
                     match_field: "drift_file".to_string(),
                     preview: prev,
                     content_sha256: sha,
-                    suggested_command: format!("rrudrok show entity drift {did}"),
+                    suggested_command: format!("kkrow show entity drift {did}"),
                 });
             }
         }
@@ -324,7 +324,7 @@ impl AnalysisReader {
                     match_field: "socket".to_string(),
                     preview: None,
                     content_sha256: None,
-                    suggested_command: format!("rrudrok show entity socket {saddr}"),
+                    suggested_command: format!("kkrow show entity socket {saddr}"),
                 });
             }
         }
@@ -368,7 +368,7 @@ impl AnalysisReader {
                     match_field: "session".to_string(),
                     preview: prev,
                     content_sha256: sha,
-                    suggested_command: format!("rrudrok show entity session {sid}"),
+                    suggested_command: format!("kkrow show entity session {sid}"),
                 });
             }
         }
@@ -403,7 +403,7 @@ impl AnalysisReader {
                     match_field: "data_buffer".to_string(),
                     preview: prev,
                     content_sha256: sha,
-                    suggested_command: format!("rrudrok show entity buffer {bid}"),
+                    suggested_command: format!("kkrow show entity buffer {bid}"),
                 });
             }
         }
@@ -442,7 +442,7 @@ impl AnalysisReader {
                     match_field: "secret".to_string(),
                     preview: sa,
                     content_sha256: None,
-                    suggested_command: format!("rrudrok show entity secret {sid}"),
+                    suggested_command: format!("kkrow show entity secret {sid}"),
                 });
             }
         }
@@ -478,7 +478,7 @@ impl AnalysisReader {
                     match_field: "goroutine".to_string(),
                     preview: st,
                     content_sha256: None,
-                    suggested_command: format!("rrudrok show entity goroutine {eid}"),
+                    suggested_command: format!("kkrow show entity goroutine {eid}"),
                 });
             }
         }
@@ -512,7 +512,7 @@ impl AnalysisReader {
                     match_field: "runtime_object".to_string(),
                     preview: summ,
                     content_sha256: None,
-                    suggested_command: format!("rrudrok show entity object {oid}"),
+                    suggested_command: format!("kkrow show entity object {oid}"),
                 });
             }
         }
@@ -543,7 +543,7 @@ impl AnalysisReader {
                     match_field: "indicator".to_string(),
                     preview: fp,
                     content_sha256: None,
-                    suggested_command: format!("rrudrok show entity indicator {iid}"),
+                    suggested_command: format!("kkrow show entity indicator {iid}"),
                 });
             }
         }
@@ -571,7 +571,7 @@ impl AnalysisReader {
                     match_field: "message".to_string(),
                     preview: Some(msg),
                     content_sha256: None,
-                    suggested_command: format!("rrudrok show log --since-seq {seq}"),
+                    suggested_command: format!("kkrow show log --since-seq {seq}"),
                 });
             }
         }
@@ -605,7 +605,7 @@ impl AnalysisReader {
                     match_field: "carved_artifact".to_string(),
                     preview: prev,
                     content_sha256: sha,
-                    suggested_command: format!("rrudrok show entity carved {cid}"),
+                    suggested_command: format!("kkrow show entity carved {cid}"),
                 });
             }
         }
@@ -637,7 +637,7 @@ impl AnalysisReader {
                         sha256: sha.to_string(),
                         raw_length: meta.as_ref().map(|m| m.1),
                         encoding: meta.as_ref().map(|m| m.2.clone()),
-                        suggested_command: format!("rrudrok show bytes --sha256 {sha}"),
+                        suggested_command: format!("kkrow show bytes --sha256 {sha}"),
                     });
                 }
             }

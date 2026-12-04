@@ -12,7 +12,7 @@ const MASCOT_JSON: &str = include_str!("../assets/kkrow_mascot_compact.json");
 
 #[derive(Args)]
 pub struct Chat {
-    /// MCP configuration file (overrides KKROW_MCP_CONFIG and RRUDROK_MCP_CONFIG)
+    /// MCP configuration file (overrides KKROW_MCP_CONFIG)
     #[arg(long)]
     config: Option<PathBuf>,
     /// Start with this registered result

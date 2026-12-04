@@ -671,8 +671,8 @@ impl AnalysisReader {
         let include_url_hosts = kind.is_some_and(|kind| {
             kind.eq_ignore_ascii_case("ip") || kind.eq_ignore_ascii_case("domain")
         });
-        let lookup_kind = "rrudrok_ioc_part(i.indicator_kind, i.indicator_value, 0)";
-        let lookup_value = "rrudrok_ioc_part(i.indicator_kind, i.indicator_value, 1)";
+        let lookup_kind = "kkrow_ioc_part(i.indicator_kind, i.indicator_value, 0)";
+        let lookup_value = "kkrow_ioc_part(i.indicator_kind, i.indicator_value, 1)";
 
         let mut where_sql = String::from("WHERE 1=1");
         let mut params: Vec<SqlVal> = Vec::new();

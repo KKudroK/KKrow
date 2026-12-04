@@ -126,7 +126,7 @@ pub fn save_file_with_limit(
     let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
         uv == 13,
-        "Catalog schema v{uv} is not supported; re-run rrudrok analyze to produce a v13 catalog"
+        "Catalog schema v{uv} is not supported; re-run kkrow analyze to produce a v13 catalog"
     );
 
     export_cached_file(

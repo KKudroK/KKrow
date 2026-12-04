@@ -27,7 +27,7 @@ impl SearchStopReason {
     pub fn message(self) -> &'static str {
         match self {
             Self::KeyMissing => {
-                "No VirusTotal API key is registered. Run `rrudrok ioc --key` to register one."
+                "No VirusTotal API key is registered. Run `kkrow ioc --key` to register one."
             }
             Self::KeyUnavailable => {
                 "Could not read the VirusTotal API key from the OS credential store."
@@ -36,7 +36,7 @@ impl SearchStopReason {
             Self::KeyInputFailed => "Could not read the hidden terminal input.",
             Self::KeyEmpty => "The VirusTotal API key is empty.",
             Self::InvalidKey => {
-                "Invalid VirusTotal API key format. Run `rrudrok ioc --key` to register it again."
+                "Invalid VirusTotal API key format. Run `kkrow ioc --key` to register it again."
             }
             Self::AuthRejected => "VirusTotal rejected the key or account permissions.",
             Self::RateLimited => "VirusTotal request limit reached.",

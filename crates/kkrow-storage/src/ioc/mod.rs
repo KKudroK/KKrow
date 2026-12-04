@@ -42,31 +42,34 @@ pub(crate) fn reputation_table_exists(conn: &Connection) -> rusqlite::Result<boo
 }
 
 pub(crate) fn register_lookup_function(conn: &Connection) -> rusqlite::Result<()> {
-    conn.create_scalar_function(
-        "rrudrok_ioc_part",
-        3,
-        FunctionFlags::SQLITE_UTF8
-            | FunctionFlags::SQLITE_DETERMINISTIC
-            | FunctionFlags::SQLITE_DIRECTONLY,
-        |ctx| {
-            let want_value = ctx.get::<bool>(2)?;
-            let observation = ctx
-                .get_raw(0)
-                .as_str()
-                .ok()
-                .zip(ctx.get_raw(1).as_str().ok());
-            Ok(observation
-                .and_then(|(kind, value)| normalize_candidate(kind, value))
-                .map(|key| {
-                    let (kind, value) = key.parts();
-                    if want_value {
-                        value.into_owned()
-                    } else {
-                        kind.to_owned()
-                    }
-                }))
-        },
-    )
+    for name in ["kkrow_ioc_part", "rrudrok_ioc_part"] {
+        conn.create_scalar_function(
+            name,
+            3,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_DIRECTONLY,
+            |ctx| {
+                let want_value = ctx.get::<bool>(2)?;
+                let observation = ctx
+                    .get_raw(0)
+                    .as_str()
+                    .ok()
+                    .zip(ctx.get_raw(1).as_str().ok());
+                Ok(observation
+                    .and_then(|(kind, value)| normalize_candidate(kind, value))
+                    .map(|key| {
+                        let (kind, value) = key.parts();
+                        if want_value {
+                            value.into_owned()
+                        } else {
+                            kind.to_owned()
+                        }
+                    }))
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Read lookup targets from an already opened v13 catalog, in stable key order.

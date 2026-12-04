@@ -6,7 +6,8 @@ use kkrow_storage::ioc::SearchStopReason;
 use std::io::{self, IsTerminal, Read, Write};
 use zeroize::Zeroizing;
 
-const SERVICE: &str = "rrudrok";
+const SERVICE: &str = "kkrow";
+const LEGACY_SERVICE: &str = "rrudrok";
 const ACCOUNT: &str = "virustotal-api-key";
 
 pub(super) fn register() -> Result<()> {
@@ -17,25 +18,30 @@ pub(super) fn register() -> Result<()> {
         ));
     }
 
-    let entry = credential_entry().map_err(|_| storage_error())?;
+    let entry = Entry::new(SERVICE, ACCOUNT).map_err(|_| storage_error())?;
     save_key(&entry, prompt_key("VirusTotal API key: "))
 }
 
 pub(super) fn load() -> Result<Zeroizing<String>, SearchStopReason> {
     let interactive = interactive_terminal();
     search_key(
-        stored_password(interactive),
+        read_current_or_legacy(|service| stored_password(service, interactive)),
         cfg!(target_os = "linux") && interactive,
         || entered_key(prompt_key("VirusTotal API key (this search only): ")),
     )
 }
 
-fn credential_entry() -> keyring::Result<Entry> {
-    Entry::new(SERVICE, ACCOUNT)
+fn read_current_or_legacy(
+    read: impl Fn(&str) -> keyring::Result<String>,
+) -> keyring::Result<String> {
+    match read(SERVICE) {
+        Err(keyring::Error::NoEntry) => read(LEGACY_SERVICE),
+        result => result,
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn stored_password(_interactive: bool) -> keyring::Result<String> {
+fn stored_password(service: &str, _interactive: bool) -> keyring::Result<String> {
     use keyring::secret_service::decode_error;
     use secret_service::{
         blocking::{Item, SecretService},
@@ -46,7 +52,7 @@ fn stored_password(_interactive: bool) -> keyring::Result<String> {
     // Read the same attributes set by keyring, without requesting a desktop
     // unlock prompt that can block a noninteractive command.
     let session = SecretService::connect(EncryptionType::Dh).map_err(decode_error)?;
-    let identity = [("service", SERVICE), ("username", ACCOUNT)];
+    let identity = [("service", service), ("username", ACCOUNT)];
     let mut attributes = HashMap::from(identity);
     attributes.insert("target", "default");
     let matches = session.search_items(attributes).map_err(decode_error)?;
@@ -83,7 +89,7 @@ fn unique_unlocked<T>(mut unlocked: Vec<T>, locked: usize) -> keyring::Result<Op
 }
 
 #[cfg(target_os = "macos")]
-fn stored_password(interactive: bool) -> keyring::Result<String> {
+fn stored_password(service: &str, interactive: bool) -> keyring::Result<String> {
     use security_framework::os::macos::keychain::SecKeychain;
     let map_error = |error| keyring::Error::NoStorageAccess(Box::new(error));
     let _quiet_read =
@@ -92,12 +98,12 @@ fn stored_password(interactive: bool) -> keyring::Result<String> {
         } else {
             None
         };
-    credential_entry()?.get_password()
+    Entry::new(service, ACCOUNT)?.get_password()
 }
 
 #[cfg(target_os = "windows")]
-fn stored_password(_interactive: bool) -> keyring::Result<String> {
-    credential_entry()?.get_password()
+fn stored_password(service: &str, _interactive: bool) -> keyring::Result<String> {
+    Entry::new(service, ACCOUNT)?.get_password()
 }
 
 fn interactive_terminal() -> bool {
@@ -207,6 +213,30 @@ fn key_error(code: &'static str, message: &str) -> anyhow::Error {
 mod tests {
     use super::*;
     use keyring::mock::MockCredential;
+
+    #[test]
+    fn reads_legacy_service_only_if_the_new_key_is_missing() {
+        let current = read_current_or_legacy(|service| {
+            assert_eq!(service, "kkrow");
+            Ok("current".into())
+        });
+        assert_eq!(current.unwrap(), "current");
+
+        let legacy = read_current_or_legacy(|service| match service {
+            "kkrow" => Err(keyring::Error::NoEntry),
+            "rrudrok" => Ok("legacy".into()),
+            _ => unreachable!(),
+        });
+        assert_eq!(legacy.unwrap(), "legacy");
+
+        let denied = read_current_or_legacy(|service| {
+            assert_eq!(service, "kkrow");
+            Err(keyring::Error::NoStorageAccess(
+                io::Error::other("locked").into(),
+            ))
+        });
+        assert!(matches!(denied, Err(keyring::Error::NoStorageAccess(_))));
+    }
 
     #[test]
     fn ioc_key_registration_replaces_existing_key_only_after_valid_input() {

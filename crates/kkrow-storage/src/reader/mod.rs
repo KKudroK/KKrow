@@ -61,7 +61,7 @@ pub(crate) fn validate_completed_catalog(conn: &Connection, db_path: &Path) -> R
         .context("Failed to read PRAGMA user_version")?;
     if user_version != SCHEMA_VERSION {
         bail!(
-            "Catalog schema v{user_version} is not supported; re-run `rrudrok analyze` to produce a v{SCHEMA_VERSION} catalog"
+            "Catalog schema v{user_version} is not supported; re-run `kkrow analyze` to produce a v{SCHEMA_VERSION} catalog"
         );
     }
 
@@ -75,13 +75,13 @@ pub(crate) fn validate_completed_catalog(conn: &Connection, db_path: &Path) -> R
         .context("Failed to verify analysis_runs.view_state")?;
     let Some((run_id, view_state)) = run_state else {
         bail!(
-            "Catalog at {} has no analysis_runs metadata row; re-run `rrudrok analyze`",
+            "Catalog at {} has no analysis_runs metadata row; re-run `kkrow analyze`",
             db_path.display()
         );
     };
     if view_state != "complete" {
         bail!(
-            "Catalog run '{run_id}' has view_state='{view_state}' (expected 'complete'); re-run `rrudrok analyze`"
+            "Catalog run '{run_id}' has view_state='{view_state}' (expected 'complete'); re-run `kkrow analyze`"
         );
     }
     Ok(())

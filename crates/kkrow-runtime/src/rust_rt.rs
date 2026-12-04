@@ -259,9 +259,14 @@ pub fn analyze_rust_with_progress(
     if let Some(roots) = graph["function_roots"].as_array() {
         seeds.extend(roots.iter().filter_map(|v| v.as_u64()));
     }
-    let full = std::env::var("RRUDROK_RUST_CODE_MODE").as_deref() == Ok("full");
-    let focus_pcs_explicit = std::env::var("RRUDROK_RUST_FOCUS_PCS").is_ok();
-    if let Ok(addresses) = std::env::var("RRUDROK_RUST_FOCUS_PCS") {
+    let full = std::env::var("KKROW_RUST_CODE_MODE")
+        .or_else(|_| std::env::var("RRUDROK_RUST_CODE_MODE"))
+        .as_deref()
+        == Ok("full");
+    let focus_pcs =
+        std::env::var("KKROW_RUST_FOCUS_PCS").or_else(|_| std::env::var("RRUDROK_RUST_FOCUS_PCS"));
+    let focus_pcs_explicit = focus_pcs.is_ok();
+    if let Ok(addresses) = focus_pcs {
         for address in addresses.split(',') {
             if let Ok(pc) = u64::from_str_radix(address.trim().trim_start_matches("0x"), 16) {
                 seeds.insert(0, pc);

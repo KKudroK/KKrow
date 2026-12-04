@@ -424,7 +424,7 @@ pub fn analyze_and_write_cluster_with_progress(
 
     // Later batches can fail. Publish only the sealed catalog, on the same filesystem.
     let staging = tempfile::Builder::new()
-        .prefix(".rrudrok-")
+        .prefix(".kkrow-")
         .tempdir_in(out_dir)?;
     let db_path = staging.path().join("analysis.db");
     let mut conn = init_v13_database(&db_path)?;
@@ -445,11 +445,12 @@ pub fn analyze_and_write_cluster_with_progress(
 
     let mut node_summaries: Vec<NodeRunSummary> = Vec::with_capacity(node_plans.len());
     let mut overall_partial = false;
-    let cap = std::env::var("RRUDROK_NODE_BATCH_SIZE")
+    let cap = std::env::var("KKROW_NODE_BATCH_SIZE")
+        .or_else(|_| std::env::var("RRUDROK_NODE_BATCH_SIZE"))
         .ok()
         .map(|v| v.parse::<std::num::NonZeroUsize>())
         .transpose()
-        .context("RRUDROK_NODE_BATCH_SIZE must be a positive integer")?
+        .context("KKROW_NODE_BATCH_SIZE must be a positive integer")?
         .map_or(usize::MAX, |n| n.get());
     let mut offset = 0;
     while offset < node_plans.len() {
@@ -615,7 +616,7 @@ pub fn correlate_existing_node_dirs(
             .unwrap_or(0);
         if uv != SCHEMA_VERSION {
             bail!(
-                "Node catalog {} has schema v{uv}; Schema v{SCHEMA_VERSION} is required (re-run rrudrok analyze)",
+                "Node catalog {} has schema v{uv}; Schema v{SCHEMA_VERSION} is required (re-run kkrow analyze)",
                 src_path.display()
             );
         }

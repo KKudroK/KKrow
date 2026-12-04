@@ -1,4 +1,4 @@
-//! Self-describing capability catalog for `rrudrok show capabilities`.
+//! Self-describing capability catalog for `kkrow show capabilities`.
 //!
 //! Maps every `show` command to its accepted filters, output schema, and exact Schema v13
 //! tables queried, plus a reverse index guaranteeing 51/51 table coverage with zero blind spots.
@@ -45,7 +45,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec![],
             global_filters: vec![],
             command_filters: vec![],
-            examples: vec!["rrudrok show capabilities --json"],
+            examples: vec!["kkrow show capabilities --json"],
         },
         ShowCommandCapability {
             command: "summary",
@@ -56,7 +56,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["analysis_runs", "capture_nodes", "coverage", "diagnostics"],
             global_filters: vec![],
             command_filters: vec![],
-            examples: vec!["rrudrok show summary --json"],
+            examples: vec!["kkrow show summary --json"],
         },
         ShowCommandCapability {
             command: "nodes",
@@ -67,7 +67,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["capture_nodes"],
             global_filters: vec!["--node"],
             command_filters: vec![],
-            examples: vec!["rrudrok show nodes --json"],
+            examples: vec!["kkrow show nodes --json"],
         },
         ShowCommandCapability {
             command: "inputs",
@@ -78,7 +78,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["inputs"],
             global_filters: vec!["--node", "--target-id"],
             command_filters: vec!["--kind", "--status"],
-            examples: vec!["rrudrok show inputs --json", "rrudrok show inputs --kind elf_core --json"],
+            examples: vec!["kkrow show inputs --json", "kkrow show inputs --kind elf_core --json"],
         },
         ShowCommandCapability {
             command: "coverage",
@@ -89,7 +89,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["coverage"],
             global_filters: vec!["--node"],
             command_filters: vec!["--subsystem", "--capped-only"],
-            examples: vec!["rrudrok show coverage --json"],
+            examples: vec!["kkrow show coverage --json"],
         },
         ShowCommandCapability {
             command: "diagnostics",
@@ -100,7 +100,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["diagnostics"],
             global_filters: vec!["--node", "--target-id"],
             command_filters: vec!["--severity", "--stage", "--code"],
-            examples: vec!["rrudrok show diagnostics --severity warning --json"],
+            examples: vec!["kkrow show diagnostics --severity warning --json"],
         },
         ShowCommandCapability {
             command: "pods",
@@ -111,7 +111,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["pods"],
             global_filters: vec!["--node", "--pod"],
             command_filters: vec!["--namespace", "--state"],
-            examples: vec!["rrudrok show pods --json"],
+            examples: vec!["kkrow show pods --json"],
         },
         ShowCommandCapability {
             command: "pod",
@@ -134,7 +134,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             ],
             global_filters: vec!["--node"],
             command_filters: vec!["<SELECTOR>"],
-            examples: vec!["rrudrok show pod api-server --json"],
+            examples: vec!["kkrow show pod api-server --json"],
         },
         ShowCommandCapability {
             command: "processes",
@@ -154,8 +154,8 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
                 "--candidates",
             ],
             examples: vec![
-                "rrudrok show processes --lifecycle exited_slab --json",
-                "rrudrok show processes --candidates --json",
+                "kkrow show processes --lifecycle exited_slab --json",
+                "kkrow show processes --candidates --json",
             ],
         },
         ShowCommandCapability {
@@ -167,7 +167,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["threads"],
             global_filters: vec!["--node", "--pod", "--pid"],
             command_filters: vec!["--process", "--syscall", "--on-cpu-only"],
-            examples: vec!["rrudrok show threads --syscall execve --json"],
+            examples: vec!["kkrow show threads --syscall execve --json"],
         },
         ShowCommandCapability {
             command: "vmas",
@@ -178,7 +178,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["vmas"],
             global_filters: vec!["--node", "--pod", "--pid"],
             command_filters: vec!["--process", "--exec-only", "--writable-only", "--anon-only", "--unlinked-only", "--path"],
-            examples: vec!["rrudrok show vmas --exec-only --anon-only --json"],
+            examples: vec!["kkrow show vmas --exec-only --anon-only --json"],
         },
         ShowCommandCapability {
             command: "anomalies",
@@ -189,7 +189,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["code_anomalies"],
             global_filters: vec!["--node", "--pod", "--pid"],
             command_filters: vec!["--process", "--kind"],
-            examples: vec!["rrudrok show anomalies --json"],
+            examples: vec!["kkrow show anomalies --json"],
         },
         ShowCommandCapability {
             command: "namespaces",
@@ -200,7 +200,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["namespaces"],
             global_filters: vec!["--node"],
             command_filters: vec!["--kind", "--host-only", "--inum"],
-            examples: vec!["rrudrok show namespaces --host-only --json"],
+            examples: vec!["kkrow show namespaces --host-only --json"],
         },
         ShowCommandCapability {
             command: "open-files",
@@ -211,7 +211,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["open_files"],
             global_filters: vec!["--node", "--pod", "--pid"],
             command_filters: vec!["--process", "--kind", "--path", "--unlinked-only"],
-            examples: vec!["rrudrok show open-files --unlinked-only --json"],
+            examples: vec!["kkrow show open-files --unlinked-only --json"],
         },
         ShowCommandCapability {
             command: "files",
@@ -223,8 +223,8 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             global_filters: vec!["--node"],
             command_filters: vec!["--file-id", "--path", "--fs-type", "--unlinked-only", "--cached-only", "--extents", "--save-to", "--max-bytes"],
             examples: vec![
-                "rrudrok show files --unlinked-only --json",
-                "rrudrok show files --file-id <ID> --extents --json",
+                "kkrow show files --unlinked-only --json",
+                "kkrow show files --file-id <ID> --extents --json",
             ],
         },
         ShowCommandCapability {
@@ -236,7 +236,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["pipes"],
             global_filters: vec!["--node"],
             command_filters: vec!["--non-empty"],
-            examples: vec!["rrudrok show pipes --non-empty --json"],
+            examples: vec!["kkrow show pipes --non-empty --json"],
         },
         ShowCommandCapability {
             command: "sockets",
@@ -248,8 +248,8 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             global_filters: vec!["--node", "--pod", "--pid"],
             command_filters: vec!["--protocol", "--state", "--ip", "--port", "--timewait-only", "--ktls-only", "--filters"],
             examples: vec![
-                "rrudrok show sockets --timewait-only --json",
-                "rrudrok show sockets --filters --json",
+                "kkrow show sockets --timewait-only --json",
+                "kkrow show sockets --filters --json",
             ],
         },
         ShowCommandCapability {
@@ -261,7 +261,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["conntrack"],
             global_filters: vec!["--node"],
             command_filters: vec!["--protocol", "--ip", "--port", "--translated-only"],
-            examples: vec!["rrudrok show conntrack --translated-only --json"],
+            examples: vec!["kkrow show conntrack --translated-only --json"],
         },
         ShowCommandCapability {
             command: "neighbors",
@@ -272,7 +272,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["neighbors"],
             global_filters: vec!["--node"],
             command_filters: vec!["--ip", "--mac", "--dev", "--state"],
-            examples: vec!["rrudrok show neighbors --json"],
+            examples: vec!["kkrow show neighbors --json"],
         },
         ShowCommandCapability {
             command: "buffers",
@@ -283,7 +283,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["data_buffers"],
             global_filters: vec!["--node", "--pod", "--pid"],
             command_filters: vec!["--kind", "--direction", "--state", "--search"],
-            examples: vec!["rrudrok show buffers --kind socket_skb --json"],
+            examples: vec!["kkrow show buffers --kind socket_skb --json"],
         },
         ShowCommandCapability {
             command: "host-accesses",
@@ -294,7 +294,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["host_accesses"],
             global_filters: vec!["--node", "--pod", "--pid"],
             command_filters: vec!["--kind", "--severity"],
-            examples: vec!["rrudrok show host-accesses --json"],
+            examples: vec!["kkrow show host-accesses --json"],
         },
         ShowCommandCapability {
             command: "log",
@@ -305,7 +305,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["kernel_log"],
             global_filters: vec!["--node"],
             command_filters: vec!["--level", "--since-seq", "--search"],
-            examples: vec!["rrudrok show log --search oom --json"],
+            examples: vec!["kkrow show log --search oom --json"],
         },
         ShowCommandCapability {
             command: "carved",
@@ -316,7 +316,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["carved_artifacts"],
             global_filters: vec!["--node", "--pod"],
             command_filters: vec!["--kind", "--search"],
-            examples: vec!["rrudrok show carved --json"],
+            examples: vec!["kkrow show carved --json"],
         },
         ShowCommandCapability {
             command: "code",
@@ -341,9 +341,9 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
                 "--view",
             ],
             examples: vec![
-                "rrudrok show code --name main. --json",
-                "rrudrok show code --unit <UNIT_ID> --detail --json",
-                "rrudrok show code --edges --callee os.Open --json",
+                "kkrow show code --name main. --json",
+                "kkrow show code --unit <UNIT_ID> --detail --json",
+                "kkrow show code --edges --callee os.Open --json",
             ],
         },
         ShowCommandCapability {
@@ -356,8 +356,8 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
             command_filters: vec!["<FUNCTION>", "--direction", "--depth", "--detail"],
             examples: vec![
-                "rrudrok show flow main.main --depth 3 --json",
-                "rrudrok show flow 0x401000 --direction callers --depth 2 --json",
+                "kkrow show flow main.main --depth 3 --json",
+                "kkrow show flow 0x401000 --direction callers --depth 2 --json",
             ],
         },
         ShowCommandCapability {
@@ -369,7 +369,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["goroutines"],
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
             command_filters: vec!["--status", "--waitreason", "--func"],
-            examples: vec!["rrudrok show goroutines --status IO --json"],
+            examples: vec!["kkrow show goroutines --status IO --json"],
         },
         ShowCommandCapability {
             command: "objects",
@@ -380,7 +380,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["runtime_objects"],
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
             command_filters: vec!["--type", "--kind", "--category", "--include-boilerplate", "--search", "--detail"],
-            examples: vec!["rrudrok show objects --type http.Request --detail --json"],
+            examples: vec!["kkrow show objects --type http.Request --detail --json"],
         },
         ShowCommandCapability {
             command: "roots",
@@ -391,7 +391,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["runtime_roots"],
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
             command_filters: vec!["--kind", "--object", "--func"],
-            examples: vec!["rrudrok show roots --json"],
+            examples: vec!["kkrow show roots --json"],
         },
         ShowCommandCapability {
             command: "links",
@@ -402,7 +402,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["runtime_links"],
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
             command_filters: vec!["--source", "--dst", "--relationship", "--member"],
-            examples: vec!["rrudrok show links --source <OBJECT_ID> --json"],
+            examples: vec!["kkrow show links --source <OBJECT_ID> --json"],
         },
         ShowCommandCapability {
             command: "bindings",
@@ -413,7 +413,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["resource_bindings", "runtime_objects"],
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
             command_filters: vec!["--runtime", "--resource-kind", "--object", "--object-backed"],
-            examples: vec!["rrudrok show bindings --json", "rrudrok show bindings --object-backed --runtime go --resource-kind socket"],
+            examples: vec!["kkrow show bindings --json", "kkrow show bindings --object-backed --runtime go --resource-kind socket"],
         },
         ShowCommandCapability {
             command: "memory",
@@ -432,9 +432,9 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             global_filters: vec!["--node", "--target-id"],
             command_filters: vec!["--kind", "--input", "--status", "--path"],
             examples: vec![
-                "rrudrok show memory --kind regions --json",
-                "rrudrok show memory --kind gaps --json",
-                "rrudrok show memory --kind threads --json",
+                "kkrow show memory --kind regions --json",
+                "kkrow show memory --kind gaps --json",
+                "kkrow show memory --kind threads --json",
             ],
         },
         ShowCommandCapability {
@@ -447,9 +447,9 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             global_filters: vec!["--node"],
             command_filters: vec!["--layouts", "--type", "--addr", "--owner-kind", "--owner-key", "--field", "--fields"],
             examples: vec![
-                "rrudrok show structure --layouts --json",
-                "rrudrok show structure --type task_struct --json",
-                "rrudrok show structure --type task_struct --addr 0xffff888001234000 --json",
+                "kkrow show structure --layouts --json",
+                "kkrow show structure --type task_struct --json",
+                "kkrow show structure --type task_struct --addr 0xffff888001234000 --json",
             ],
         },
         ShowCommandCapability {
@@ -462,8 +462,8 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             global_filters: vec!["--node", "--pod"],
             command_filters: vec!["--kind", "--mismatch-only", "--cross-pod", "--cross-node", "--sightings"],
             examples: vec![
-                "rrudrok show secrets --mismatch-only --json",
-                "rrudrok show secrets --sightings --json",
+                "kkrow show secrets --mismatch-only --json",
+                "kkrow show secrets --sightings --json",
             ],
         },
         ShowCommandCapability {
@@ -475,7 +475,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["sessions"],
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
             command_filters: vec!["--protocol", "--source-kind", "--direction", "--state", "--decrypted-only", "--search"],
-            examples: vec!["rrudrok show sessions --protocol http --json"],
+            examples: vec!["kkrow show sessions --protocol http --json"],
         },
         ShowCommandCapability {
             command: "between",
@@ -486,7 +486,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["peer_relations"],
             global_filters: vec!["--node", "--pod"],
             command_filters: vec!["--peer", "--tier", "--kind", "--cross-node-only"],
-            examples: vec!["rrudrok show between --cross-node-only --json"],
+            examples: vec!["kkrow show between --cross-node-only --json"],
         },
         ShowCommandCapability {
             command: "drift",
@@ -497,7 +497,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["drift_files"],
             global_filters: vec!["--node", "--pod", "--pid"],
             command_filters: vec!["--kind", "--unlinked-only", "--decrypted-only", "--path"],
-            examples: vec!["rrudrok show drift --unlinked-only --json"],
+            examples: vec!["kkrow show drift --unlinked-only --json"],
         },
         ShowCommandCapability {
             command: "diff",
@@ -508,7 +508,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["replica_differences"],
             global_filters: vec!["--node", "--pod"],
             command_filters: vec!["--stem", "--category", "--severity"],
-            examples: vec!["rrudrok show diff --json"],
+            examples: vec!["kkrow show diff --json"],
         },
         ShowCommandCapability {
             command: "indicators",
@@ -519,7 +519,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["indicators"],
             global_filters: vec!["--node", "--pod", "--pid"],
             command_filters: vec!["--kind", "--value"],
-            examples: vec!["rrudrok show indicators --kind ip --json"],
+            examples: vec!["kkrow show indicators --kind ip --json"],
         },
         ShowCommandCapability {
             command: "activities",
@@ -541,8 +541,8 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
                 "--evidence",
             ],
             examples: vec![
-                "rrudrok show activities --state in_progress --json",
-                "rrudrok show activities --verb send --with-data-only --evidence --json",
+                "kkrow show activities --state in_progress --json",
+                "kkrow show activities --verb send --with-data-only --evidence --json",
             ],
         },
         ShowCommandCapability {
@@ -554,7 +554,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["activities", "kernel_log", "capture_nodes"],
             global_filters: vec!["--node", "--pod"],
             command_filters: vec!["--state", "--include-log"],
-            examples: vec!["rrudrok show timeline --json"],
+            examples: vec!["kkrow show timeline --json"],
         },
         ShowCommandCapability {
             command: "find",
@@ -586,7 +586,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             ],
             global_filters: vec!["--node", "--pod"],
             command_filters: vec!["<QUERY>"],
-            examples: vec!["rrudrok show find 10.244. --json", "rrudrok show find memfd --json"],
+            examples: vec!["kkrow show find 10.244. --json", "kkrow show find memfd --json"],
         },
         ShowCommandCapability {
             command: "entity",
@@ -627,9 +627,9 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             global_filters: vec!["--node"],
             command_filters: vec!["<KIND>", "<ID>"],
             examples: vec![
-                "rrudrok show entity process <PROCESS_KEY> --json",
-                "rrudrok show entity code_unit <UNIT_ID> --json",
-                "rrudrok show entity activity 1 --json",
+                "kkrow show entity process <PROCESS_KEY> --json",
+                "kkrow show entity code_unit <UNIT_ID> --json",
+                "kkrow show entity activity 1 --json",
             ],
         },
         ShowCommandCapability {
@@ -642,9 +642,9 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             global_filters: vec!["--node"],
             command_filters: vec!["--sha256", "--input", "--addr", "--byte-offset", "--length", "--format", "--list"],
             examples: vec![
-                "rrudrok show bytes --sha256 <HEX_PREFIX> --format utf8 --json",
-                "rrudrok show bytes --input <INPUT_ID> --addr 0x401000 --length 256 --format hex --json",
-                "rrudrok show bytes --list --json",
+                "kkrow show bytes --sha256 <HEX_PREFIX> --format utf8 --json",
+                "kkrow show bytes --input <INPUT_ID> --addr 0x401000 --length 256 --format hex --json",
+                "kkrow show bytes --list --json",
             ],
         },
     ];

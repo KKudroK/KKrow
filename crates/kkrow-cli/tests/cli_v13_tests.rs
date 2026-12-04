@@ -114,6 +114,7 @@ fn ioc_search_initializes_selected_result_and_skips_saved_reputation() {
         let mut command = Command::new(bin());
         command
             .current_dir(dir.path())
+            .env_remove("KKROW_OUT")
             .env_remove("RRUDROK_OUT")
             .args(["ioc", "--json", "--quiet", "--width", "100", "search"]);
         if let Some(path) = env_path {
@@ -353,6 +354,7 @@ fn external_rr_agent_reads_summary_and_pod_rows() {
     drop(conn);
     let read = |view: &[&str]| -> Value {
         let out = Command::new(bin())
+            .env_remove("KKROW_JSON_PROFILE")
             .env("RRUDROK_JSON_PROFILE", "rr-agent")
             .args(["--json", "show", "--out"])
             .arg(dir.path())
@@ -376,6 +378,17 @@ fn external_rr_agent_reads_summary_and_pod_rows() {
     assert_eq!(read(&["summary"])["counts"]["nodes"], 1);
     assert_eq!(read(&["fds"]), read(&["open-files"]));
     assert_eq!(read(&["printk"]), read(&["log"]));
+    let output = Command::new(bin())
+        .env("KKROW_JSON_PROFILE", "native")
+        .env("RRUDROK_JSON_PROFILE", "rr-agent")
+        .args(["--json", "show", "--out"])
+        .arg(dir.path())
+        .arg("pods")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let native: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(native["items"][0]["pod_uid"], "pod-1");
 }
 
 fn put_blob(conn: &Connection, raw: &[u8]) -> Vec<u8> {
@@ -657,9 +670,10 @@ fn pod_dossier_uses_node_evidence_and_preserves_observation_counts() {
         UPDATE analysis_runs SET total_pods=9;").unwrap();
     let query = |args: &[&str], agent: bool, success: bool| -> Value {
         let mut cmd = Command::new(bin());
-        cmd.env_remove("RRUDROK_JSON_PROFILE");
+        cmd.env_remove("KKROW_JSON_PROFILE")
+            .env_remove("RRUDROK_JSON_PROFILE");
         if agent {
-            cmd.env("RRUDROK_JSON_PROFILE", "rr-agent");
+            cmd.env("KKROW_JSON_PROFILE", "rr-agent");
         }
         let out = cmd
             .args(["--json", "show", "-o"])
@@ -806,23 +820,40 @@ fn directory_local_selection_overrides_a_nearby_database() {
     let result = TempDir::new().unwrap();
     seed_cli_v13_db(result.path());
     std::fs::write(workspace.path().join("analysis.db"), b"unrelated database").unwrap();
-    let run = |args: &[&str]| {
+    let run = |args: &[&str], vars: &[(&str, &str)]| {
         Command::new(bin())
+            .env_remove("KKROW_OUT")
             .env_remove("RRUDROK_OUT")
+            .envs(vars.iter().copied())
             .current_dir(workspace.path())
             .args(args)
             .output()
             .unwrap()
     };
-    assert!(run(&["--json", "use", result.path().to_str().unwrap()])
+    let good = result.path().to_str().unwrap();
+    let bad = workspace.path().to_str().unwrap();
+    assert!(run(&["--json", "use", good], &[]).status.success());
+    let current = workspace.path().join(".kkrow.json");
+    let legacy = workspace.path().join(".rrudrok.json");
+    assert!(current.is_file());
+    assert!(!legacy.exists());
+    let show = ["--json", "show", "nodes"];
+    fs::write(&legacy, b"invalid legacy selection").unwrap();
+    assert!(run(&show, &[]).status.success());
+    fs::copy(&current, &legacy).unwrap();
+    fs::write(&current, b"invalid current selection").unwrap();
+    assert!(!run(&show, &[]).status.success());
+    fs::remove_file(&current).unwrap();
+    assert!(run(&show, &[]).status.success());
+    assert!(run(&show, &[("KKROW_OUT", good), ("RRUDROK_OUT", bad)])
         .status
         .success());
-    let shown = run(&["--json", "show", "nodes"]);
-    assert!(
-        shown.status.success(),
-        "{}",
-        String::from_utf8_lossy(&shown.stdout)
-    );
+    assert!(!run(&show, &[("KKROW_OUT", bad), ("RRUDROK_OUT", good)])
+        .status
+        .success());
+    assert!(run(&show, &[("KKROW_OUT", ""), ("RRUDROK_OUT", good)])
+        .status
+        .success());
 }
 
 #[test]

@@ -137,7 +137,7 @@ class ExecutableConfigTests(unittest.TestCase):
             config_file = Path(directory) / "settings.toml"
             local = str((config_file.parent / "bin/kkrow").resolve())
             for settings, expected in (
-                ("", "rrudrok"),
+                ("", "kkrow"),
                 ('rrudrok = "legacy"', "legacy"),
                 ('kkrow = "kkrow"', "kkrow"),
                 ('rrudrok = "./bin/kkrow"', local),

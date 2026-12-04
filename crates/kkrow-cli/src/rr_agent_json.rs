@@ -5,7 +5,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 pub fn enabled() -> bool {
-    std::env::var("RRUDROK_JSON_PROFILE").as_deref() == Ok("rr-agent")
+    std::env::var_os("KKROW_JSON_PROFILE")
+        .or_else(|| std::env::var_os("RRUDROK_JSON_PROFILE"))
+        .is_some_and(|profile| profile == "rr-agent")
 }
 
 pub fn node_names(reader: &AnalysisReader) -> Result<HashMap<String, String>> {

@@ -54,6 +54,7 @@ pub fn deterministic_capture_id(
     image_size: u64,
 ) -> String {
     let mut h = Sha256::new();
+    // Part of the v13 capture ID format shared with existing catalogs.
     h.update(b"rrudrok:capture:v13\0");
     h.update(node_name.as_bytes());
     h.update(b"\0");

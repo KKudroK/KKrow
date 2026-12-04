@@ -12,7 +12,8 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-const CONTEXT_FILE: &str = ".rrudrok.json";
+const CONTEXT_FILE: &str = ".kkrow.json";
+const LEGACY_CONTEXT_FILE: &str = ".rrudrok.json";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -330,14 +331,23 @@ pub fn resolve_output(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_owned());
     }
-    if let Some(path) = std::env::var_os("RRUDROK_OUT").filter(|s| !s.is_empty()) {
+    if let Some(path) = ["KKROW_OUT", "RRUDROK_OUT"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|s| !s.is_empty())
+    {
         return Ok(path.into());
     }
-    if Path::new(CONTEXT_FILE).is_file() {
-        let value: Selection = serde_json::from_slice(&fs::read(CONTEXT_FILE)?)
-            .context("Invalid .rrudrok.json; run `kkrow use <DIR>` again")?;
+    for file in [CONTEXT_FILE, LEGACY_CONTEXT_FILE] {
+        let data = match fs::read(file) {
+            Ok(data) => data,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err).with_context(|| format!("Cannot read {file}")),
+        };
+        let value: Selection = serde_json::from_slice(&data)
+            .with_context(|| format!("Invalid {file}; run `kkrow use <DIR>` again"))?;
         if value.version != 1 {
-            bail!("Unsupported .rrudrok.json version");
+            bail!("Unsupported {file} version");
         }
         return Ok(value.out);
     }

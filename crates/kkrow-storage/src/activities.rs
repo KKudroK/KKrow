@@ -6,7 +6,7 @@
 //!   - Process -> File    : `open`, `exec`, `read`, `write`
 //!   - Process -> Socket  : `send`, `receive`
 //!
-//! Runs exclusively during `rrudrok analyze` over Schema v13 tables, recording only
+//! Runs exclusively during `kkrow analyze` over Schema v13 tables, recording only
 //! tool-independent, low-level Kernel and Language-Runtime (Native / Rust / Go) structural
 //! ground truth into `activities` and `activity_evidence`.
 //!

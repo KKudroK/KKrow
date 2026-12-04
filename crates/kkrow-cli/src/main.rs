@@ -458,11 +458,16 @@ fn entry() -> ExitCode {
             // Clap may quote a key pasted into an IoC command. The usage also
             // identifies `help ioc`, while invalid option values may have no usage.
             let ioc_usage = error.get(ContextKind::Usage).is_some_and(|usage| {
-                usage
-                    .to_string()
-                    .split_whitespace()
-                    .take(3)
-                    .eq(["Usage:", "kkrow", "ioc"])
+                let usage = usage.to_string();
+                let mut words = usage.split_whitespace();
+                matches!(
+                    (words.next(), words.next(), words.next()),
+                    (
+                        Some("Usage:"),
+                        Some("kkrow" | "rrudrok" | "kkrow.exe" | "rrudrok.exe"),
+                        Some("ioc")
+                    )
+                )
             });
             if ioc_usage
                 || Cli::command()
