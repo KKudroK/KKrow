@@ -7,11 +7,13 @@ from agent.presentation import render_evidence, render_result
 class PresentationTests(unittest.TestCase):
     def test_disk_numbers_are_rendered_without_json_or_missing_memory_claim(self):
         result = {"status": "ok", "disk": {"total": 60 * 1024**3, "free": 20 * 1024**3, "used": 40 * 1024**3},
-                  "memory": None, "jobs": [{"status": "running"}, {"status": "complete"}]}
+                  "memory": None, "jobs": [{"status": "running"}, {"status": "complete"}],
+                  "rrudrok": {"schema_version": 13, "commands": 43}}
         before = copy.deepcopy(result)
         text = render_result(result)
         self.assertIn("남은 공간 20.00 GiB / 전체 60.00 GiB", text)
         self.assertIn("진행 중인 분석 작업: 1건", text)
+        self.assertIn("kkrow: 스키마 v13 · show 화면 43개", text)
         self.assertIn("메모리 사용량은 이번 조회에서 확인할 수 없습니다", text)
         self.assertNotIn('{"', text)
         self.assertEqual(result, before)

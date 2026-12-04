@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import re
 
+from mcp_server.ioc import REPUTATION_NOT_STORED, STORED_REPUTATION_LOOKUP
 from mcp_server.shaping import SENSITIVE, redact
 from .router import safe_evidence, safe_text
 
@@ -149,7 +150,7 @@ def render_evidence(evidence: dict, *, max_rows=5, max_fields=12) -> str | None:
 
 
 _IOC_LABELS = {"ip": "IP", "domain": "도메인", "md5": "해시", "sha1": "해시", "sha256": "해시"}
-_PROVIDERS = {"virustotal": "VirusTotal", "abuseipdb": "AbuseIPDB", "malwarebazaar": "MalwareBazaar"}
+_PROVIDERS = {"show_indicators": "kkrow", "virustotal": "VirusTotal", "abuseipdb": "AbuseIPDB", "malwarebazaar": "MalwareBazaar"}
 _IOC_VALUE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
 
 
@@ -181,31 +182,31 @@ def render_ioc_items(items: list, result: dict | None = None) -> str:
     count = result.get("private_ip_count")
     if type(count) is int and count > 0:
         examples = [k for k in (result.get("private_ips") or {}) if isinstance(k, str) and re.fullmatch(r"[0-9.]{7,15}", k)][:5]
-        lines.append(f"내부·사설 IP {count}개는 외부 조회 대상이 아닙니다" + (f" (예: {', '.join(examples)})" if examples else "") + ".")
+        lines.append(f"공개 지표 목록에서 제외한 내부·사설 IP {count}개" + (f" (예: {', '.join(examples)})" if examples else "") + ".")
     if not items:
-        lines.insert(0, "외부 조회에 쓸 공개 지표(공인 IP·도메인·해시)가 없습니다.")
+        lines.insert(0, "관측된 공개 지표(공인 IP·도메인·해시)가 없습니다.")
         return "\n".join(lines)
-    lines.insert(0, f"관측된 공개 지표: {len(items)}개 (아직 외부로 보내지 않았습니다)")
+    lines.insert(0, f"관측된 공개 지표: {len(items)}개")
     for number, item in enumerate(items[:30], 1):
         value, label = _ioc_value(item)
         refs = item.get("evidence_ids") if isinstance(item, dict) and isinstance(item.get("evidence_ids"), list) else []
         lines.append(f"{number}. {label}: {value}" + (f" (근거 {len(refs)}건)" if refs else ""))
     if len(items) > 30:
         lines.append("나머지 항목은 생략했습니다.")
-    lines.append("외부 평판까지 보려면 '평판 조회해 줘'라고 요청해 주세요. 보내기 전에 승인을 묻습니다.")
+    lines.append("저장된 평판을 보려면 '지표의 평판을 보여 줘'라고 요청해 주세요.")
     return "\n".join(lines)
 
 
 def render_iocs(results: list) -> str:
-    """External reputation results: the services' own numbers, not a local verdict."""
-    lines = [f"외부 평판 조회 결과: {len(results)}건"]
+    """Show the provider's recorded counts for each observed indicator."""
+    lines = [f"{STORED_REPUTATION_LOOKUP} · {len(results)}건"]
     for number, row in enumerate(results[:30], 1):
         if not isinstance(row, dict):
             lines.append(f"{number}. 항목 구성을 확인할 수 없습니다.")
             continue
         value, label = _ioc_value(row.get("item"))
         provider_key = row.get("provider")
-        provider = _PROVIDERS.get(provider_key, "외부 서비스")
+        provider = _PROVIDERS.get(provider_key, "평판 출처 미상")
         status = row.get("status")
         data = row.get("data") if isinstance(row.get("data"), dict) else {}
         if status == "ok" and provider_key == "virustotal":
@@ -227,7 +228,7 @@ def render_iocs(results: list) -> str:
         elif status == "not_found":
             detail = "기록 없음"
         elif status == "unavailable":
-            detail = "API 키가 설정되지 않아 조회하지 않음"
+            detail = REPUTATION_NOT_STORED if row.get("reason") == "reputation_not_stored" else "평판을 읽을 수 없습니다"
         elif status == "unsupported":
             detail = "이 서비스에서 조회하지 않는 종류"
         else:
@@ -235,14 +236,14 @@ def render_iocs(results: list) -> str:
         lines.append(f"{number}. {value} ({label}) · {provider}: {detail}")
     if len(results) > 30:
         lines.append("나머지 항목은 생략했습니다.")
-    lines.append("※ 평판은 외부 서비스의 판정입니다. 이 분석에서 실행이나 침해를 입증하지 않습니다.")
+    lines.append("※ 평판은 각 서비스가 기록한 판정입니다. 실행이나 침해 여부는 분석 근거와 함께 확인하세요.")
     return "\n".join(lines)
 
 
 _AUDIT_TOOLS = {"list_dumps": "덤프 목록", "list_runs": "분석 목록", "server_status": "서버 상태", "list_pods": "파드 목록 확인",
                 "check_case": "입력 검사", "start_analysis": "분석 시작 요청", "get_status": "상태 확인",
                 "get_result": "결과 조회", "get_audit": "감사 기록", "cleanup": "정리",
-                "extract_iocs": "지표 추출", "lookup_iocs": "외부 조회 요청", "get_evidence": "근거 조회",
+                "extract_iocs": "지표 추출", "lookup_iocs": STORED_REPUTATION_LOOKUP, "get_evidence": "근거 조회",
                 "build_report": "보고서 생성", "list_reports": "보고서 목록", "human_approval": "사람 승인",
                 "codeact": "CodeAct 코드 실행"}
 _AUDIT_STATUS = {"ok": "성공", "error": "실패", "approval_required": "승인 대기", "denied": "거절",
@@ -460,12 +461,12 @@ def _render_result_details(result: dict) -> str | None:
             rrudrok = result.get("rrudrok")
             if isinstance(rrudrok, dict):
                 version = rrudrok.get("schema_version")
-                head = f"rrudrok: 스키마 v{version}" if type(version) is int else "rrudrok: 스키마 확인 불가"
+                head = f"kkrow: 스키마 v{version}" if type(version) is int else "kkrow: 스키마 확인 불가"
                 if type(rrudrok.get("commands")) is int and rrudrok["commands"]:
                     head += f" · show 화면 {rrudrok['commands']}개"
                 missing = [m for m in rrudrok.get("missing") or [] if isinstance(m, str) and _NAME.fullmatch(m)]
                 if isinstance(rrudrok.get("missing"), list):
-                    head += (" · rr-agent가 쓰는 화면 중 없는 것: " + ", ".join(missing[:10])) if missing else " · rr-agent가 쓰는 화면 모두 있음"
+                    head += (" · kk-agent가 쓰는 화면 중 없는 것: " + ", ".join(missing[:10])) if missing else " · kk-agent가 쓰는 화면 모두 있음"
                 elif rrudrok.get("error"):
                     head += " · 화면 목록(capabilities)을 읽지 못해 기본 목록을 씁니다"
                 lines.append(head)

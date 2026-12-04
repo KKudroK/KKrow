@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 from .rrudrok_cli import CLIError
 
 
+STORED_REPUTATION_LOOKUP = "저장된 IoC 평판 조회 (kkrow show indicators)"
+REPUTATION_NOT_STORED = "저장된 IoC 평판이 없습니다 (kkrow ioc search 실행 후 다시 조회하세요)"
 _SECRET_KEY = re.compile(r"secret|token|password|credential|authorization|api[_-]?key|private[_-]?key", re.I)
 _HASHES = {32: "md5", 40: "sha1", 64: "sha256"}
 _HASH_FIELD = re.compile(r"(?:^|_)(?:md5|sha1|sha256|hash|digest)(?:_|$)", re.I)

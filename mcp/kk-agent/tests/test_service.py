@@ -161,6 +161,7 @@ class ServiceTests(unittest.TestCase):
             def approved_lookup(item):
                 pending = self.service.lookup_iocs("older", [item])
                 self.assertEqual(pending["status"], "approval_required")
+                self.assertEqual(pending["approval"]["details"]["destination"], "kkrow show indicators")
                 show.assert_not_called()
                 result = self.service.approve(pending["approval"]["id"], True)
                 show.assert_called_once_with(run_dir, "indicators", limit=200, offset=0)

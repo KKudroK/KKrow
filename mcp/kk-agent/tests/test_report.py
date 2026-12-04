@@ -2,6 +2,7 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mcp_server.report import ReportBuilder, validate_summary
 
@@ -36,6 +37,17 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result["summary_reason"], "summary_not_extractive")
         self.assertNotIn("모든 파드", Path(result["path"]).read_text(encoding="utf-8"))
 
+    def test_html_reports_explain_missing_stored_reputation_with_or_without_jinja(self):
+        iocs = [{"value": "8.8.8.8", "status": "unavailable", "reason": "reputation_not_stored"}]
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback), patch.dict("sys.modules", {"jinja2": None} if fallback else {}):
+                result = self.builder.build("worker-a-001", self.evidence, format="html", iocs=iocs)
+                text = Path(result["path"]).read_text(encoding="utf-8")
+                self.assertIn("<h2>kkrow 근거</h2>", text)
+                self.assertIn("<h2>저장된 IoC 평판 조회 (kkrow show indicators)</h2>", text)
+                self.assertIn("저장된 IoC 평판이 없습니다 (kkrow ioc search 실행 후 다시 조회하세요)", text)
+                self.assertIn("8.8.8.8", text)
+
     def test_cross_run_and_path_traversal_rejected(self):
         for run_id in ("../worker", "worker/a", "x;touch a"):
             with self.assertRaises(ValueError):
@@ -52,11 +64,15 @@ class ReportTests(unittest.TestCase):
             self.skipTest("Report dependencies are not installed")
         self.evidence[0]["data"]["long"] = "분석 근거를 확인합니다. " * 250
         self.evidence[0]["data"]["unbroken"] = "a" * 700
-        result = self.builder.build("worker-a-001", self.evidence, "memfd 프로세스가 발견되었습니다. [D-3]")
+        result = self.builder.build("worker-a-001", self.evidence, "memfd 프로세스가 발견되었습니다. [D-3]",
+                                    iocs=[{"status": "unavailable", "reason": "reputation_not_stored"}])
         path = Path(result["path"])
         self.assertTrue(path.read_bytes().startswith(b"%PDF"))
         text = "\n".join(page.extract_text() for page in PdfReader(path).pages)
         self.assertIn("memfd", text)
+        self.assertIn("kkrow 근거", text)
+        self.assertIn("저장된 IoC 평판 조회 (kkrow show indicators)", text)
+        self.assertIn("kkrow ioc search", text)
         self.assertIn("프로세스가 발견되었습니다.", text)
         self.assertNotIn("sensitive-token", text)
 

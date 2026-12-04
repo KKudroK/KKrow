@@ -212,6 +212,19 @@ class EveryQuestionTests(unittest.TestCase):
         agent = make_agent(model, calls=[])
         return AnswerNode(agent).compose(question, result), model
 
+    def test_stored_indicator_counts_reach_the_model_and_ground_its_answer(self):
+        row = {"indicator_kind": "ip", "indicator_value": "45.9.148.108",
+               "reputation": {"last_analysis_stats": {"malicious": 8, "suspicious": 0, "harmless": 48, "undetected": 36}}}
+        result = {"status": "ok", "evidence": [envelope("indicators", 1, data=[row])]}
+        answer = "45.9.148.108의 VirusTotal 판정은 악성 8건, 의심 0건, 정상 48건, 미탐지 36건입니다."
+        (text, source), model = self.compose(result, {"answer": answer + " 악성 판정이 88건입니다."},
+                                             question="저장된 IoC 평판을 알려 줘")
+        self.assertIn("malicious=8개 suspicious=0개 harmless=48개 undetected=36개", model.seen[0][0][-1]["content"])
+        self.assertIn("표시된 행 중 저장된 평판이 있는 지표 1건", text)
+        self.assertEqual(source, "grounded")
+        self.assertTrue(text.startswith(answer))
+        self.assertNotIn("88건", text)
+
     def test_a_question_back_gets_the_models_answer_first(self):
         (text, source), model = self.compose({"status": "clarification", "message": "어떤 PID를 조회할지 하나 지정해 주세요."},
                                              {"answer": "PID를 하나 골라 주시면 그 프로세스만 보겠습니다."})

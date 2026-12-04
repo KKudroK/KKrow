@@ -1,4 +1,4 @@
-"""Deterministic, escaped reports built from stored rrudrok evidence."""
+"""Deterministic, escaped reports built from stored kkrow evidence."""
 from __future__ import annotations
 
 import hashlib
@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .ioc import REPUTATION_NOT_STORED, STORED_REPUTATION_LOOKUP
 
 _SAFE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z")
 _SECRET_KEY = re.compile(r"secret|token|password|credential|authorization|api[_-]?key|private[_-]?key", re.I)
@@ -94,7 +95,13 @@ class ReportBuilder:
             rows.append({"id": identifier, "view": str(entry.get("view", "")), "sha256": str(entry.get("sha256", "")), "text": json.dumps(_safe(payload), ensure_ascii=False, indent=2, sort_keys=True)})
         valid, reason = validate_summary(summary_text, ids, evidence)
         report_id = f"{run_id}-{uuid.uuid4().hex[:12]}"
-        context = {"run_id": run_id, "report_id": report_id, "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "summary_text": _safe(summary_text) if valid else "", "summary_omitted": not valid, "evidence": rows, "iocs": json.dumps(_safe(iocs), ensure_ascii=False, indent=2) if iocs else "", "audit": json.dumps(_safe(audit), ensure_ascii=False, indent=2) if audit else ""}
+        ioc_rows = [{**row, "error": REPUTATION_NOT_STORED}
+                    if isinstance(row, dict) and row.get("reason") == "reputation_not_stored" else row
+                    for row in iocs or ()]
+        context = {"run_id": run_id, "report_id": report_id, "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                   "summary_text": _safe(summary_text) if valid else "", "summary_omitted": not valid, "evidence": rows,
+                   "ioc_heading": STORED_REPUTATION_LOOKUP, "iocs": json.dumps(_safe(ioc_rows), ensure_ascii=False, indent=2) if ioc_rows else "",
+                   "audit": json.dumps(_safe(audit), ensure_ascii=False, indent=2) if audit else ""}
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         target = self.reports_dir / f"{report_id}.{format}"
         descriptor, temporary = tempfile.mkstemp(prefix=".rr-report-", suffix=f".{format}", dir=self.reports_dir)
@@ -122,15 +129,15 @@ class ReportBuilder:
             # The deterministic report still works with the standard library;
             # Jinja2 enables the shipped, customizable template when installed.
             escape = lambda text: html.escape(str(text))
-            parts = ['<!doctype html><html lang="ko"><meta charset="utf-8"><title>rr-agent 조사 보고서</title><style>body{font-family:"Noto Serif KR",serif;line-height:1.65;max-width:900px;margin:2rem auto}pre{white-space:pre-wrap;overflow-wrap:anywhere}article{border-bottom:1px solid #ddd}h2{border-bottom:1px solid #333}</style><body><h1>rr-agent 조사 보고서</h1>', f'<p>{escape(context["run_id"])} · {escape(context["report_id"])} · {escape(context["created_at"])}</p>']
+            parts = ['<!doctype html><html lang="ko"><meta charset="utf-8"><title>kk-agent 조사 보고서</title><style>body{font-family:"Noto Serif KR",serif;line-height:1.65;max-width:900px;margin:2rem auto}pre{white-space:pre-wrap;overflow-wrap:anywhere}article{border-bottom:1px solid #ddd}h2{border-bottom:1px solid #333}</style><body><h1>kk-agent 조사 보고서</h1>', f'<p>{escape(context["run_id"])} · {escape(context["report_id"])} · {escape(context["created_at"])}</p>']
             if context["summary_text"]:
                 parts.append(f'<h2>요약</h2><p>{escape(context["summary_text"])}</p>')
             if context["summary_omitted"]:
                 parts.append('<p>근거 참조 검사를 통과하지 못한 요약은 제외했습니다.</p>')
-            parts.append('<h2>rrudrok 근거</h2>')
+            parts.append('<h2>kkrow 근거</h2>')
             for row in context["evidence"]:
                 parts.append(f'<article><h3>[{escape(row["id"])}] {escape(row["view"])}</h3><p>결과 해시 {escape(row["sha256"])}</p><pre>{escape(row["text"])}</pre></article>')
-            for key, label in (("iocs", "외부 IOC 조회 결과"), ("audit", "감사 기록")):
+            for key, label in (("iocs", context["ioc_heading"]), ("audit", "감사 기록")):
                 if context[key]:
                     parts.append(f'<h2>{label}</h2><pre>{escape(context[key])}</pre>')
             return "\n".join(parts) + '</body></html>'
@@ -150,7 +157,7 @@ class ReportBuilder:
             from reportlab.pdfbase.ttfonts import TTFont
             from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
         except ImportError as exc:
-            raise RuntimeError("PDF reporting requires reportlab; install rr-agent report dependencies") from exc
+            raise RuntimeError("PDF reporting requires reportlab; install kk-agent report dependencies") from exc
         font_name = "RR-Korean"
         candidates = [os.environ.get("RR_AGENT_REPORT_FONT", ""), "/usr/share/fonts/truetype/nanum/NanumMyeongjo.ttf", "/usr/share/fonts/truetype/noto/NotoSerifKR-Regular.ttf", "C:/Windows/Fonts/malgun.ttf"]
         font_path = next((item for item in candidates if item and Path(item).is_file()), None)
@@ -178,24 +185,24 @@ class ReportBuilder:
                 for chunk in chunks:
                     paragraph(chunk)
 
-        paragraph("rr-agent 조사 보고서", title)
+        paragraph("kk-agent 조사 보고서", title)
         paragraph(f"분석 결과: {context['run_id']}\n보고서: {context['report_id']}\n생성: {context['created_at']}", small)
         if context["summary_text"]:
             paragraph("요약", heading)
             paragraph(context["summary_text"])
         if context["summary_omitted"]:
             paragraph("근거 참조 검사를 통과하지 못한 요약은 제외했습니다.", small)
-        paragraph("rrudrok 근거", heading)
+        paragraph("kkrow 근거", heading)
         for row in context["evidence"]:
             paragraph(f"[{row['id']}] {row['view']}", heading)
             paragraph("결과 해시: " + row["sha256"], small)
             json_lines(row["text"])
             story.append(Spacer(1, 3 * mm))
-        for key, label in (("iocs", "외부 IOC 조회 결과"), ("audit", "감사 기록")):
+        for key, label in (("iocs", context["ioc_heading"]), ("audit", "감사 기록")):
             if context[key]:
                 paragraph(label, heading)
                 json_lines(context[key])
-        document = SimpleDocTemplate(str(path), pagesize=A4, rightMargin=18 * mm, leftMargin=18 * mm, topMargin=20 * mm, bottomMargin=20 * mm, title="rr-agent 조사 보고서", author="rr-agent")
+        document = SimpleDocTemplate(str(path), pagesize=A4, rightMargin=18 * mm, leftMargin=18 * mm, topMargin=20 * mm, bottomMargin=20 * mm, title="kk-agent 조사 보고서", author="kk-agent")
 
         def page_number(canvas, doc):
             canvas.setFont(font_name, 8)

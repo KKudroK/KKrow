@@ -142,6 +142,7 @@ OPTION_WORDS = {
     "files": {"unlinked": ("삭제된", "지워진", "지운", "삭제한 파일", "삭제 파일", "unlinked"),
               "cached": ("페이지 캐시", "캐시에", "캐시 파일", "cached-only")},
     "namespaces": {"host": ("호스트 네트워크", "hostnetwork", "host network", "host-only")},
+    "indicators": {"with_reputation": ("평판이 있는", "평판이 저장된", "저장된 평판", "악성 지표", "with_reputation", "with-reputation")},
     "bindings": {"socket": ("소켓", "socket"),
                  "object_backed": ("객체에 연결된", "객체와 연결된", "객체가 확인된", "객체 근거가 있는",
                                    "객체에서 소켓", "객체가 소켓과 연결된", "객체가 잡고 있는", "객체가 보유한",
@@ -157,6 +158,7 @@ OPTION_STEMS = {
     "drift": {"unlinked": ("삭제", "지워", "지운", "unlinked")},
     "files": {"unlinked": ("삭제", "지워", "지운", "unlinked"), "cached": ("캐시", "cache")},
     "namespaces": {"host": ("호스트", "host")},
+    "indicators": {"with_reputation": ("평판", "악성", "의심", "virustotal", "reputation", "malicious", "suspicious")},
     "bindings": {"socket": ("소켓", "socket", "연결")},
 }
 
@@ -229,7 +231,7 @@ PLAN_SCREENS = """[화면] 화면 이름 뒤 괄호가 그 화면에만 쓰는 k
 현황: summary 전체 건수·분석 상태·수집 노드 / nodes 노드 / pods 파드 목록(query=네임스페이스) / pod 파드 하나 상세(section) / diff 같은 워크로드 레플리카끼리 차이 / diagnostics 분석 경고·오류·빠진 이유(kind warning, error; query=진단 코드).
 프로세스·코드: processes 프로세스(query=이름 앞부분; kind live=실행 중, exited_slab=종료 뒤 커널에 남은 프로세스, core_only=코어 덤프에만, census_only=목록에만; option unlinked=실행 파일이 삭제됨, cred=권한·자격이 바뀜). code 메모리에서 복원한 함수(query=함수 이름 예 main.main; kind go, c, rust). vmas 메모리 매핑(query=경로). goroutines Go 고루틴·스택(query=함수). objects 런타임 객체(query=검색어). bindings 프로세스·런타임 객체와 커널 자원 연결(kind는 go, native, rust 중 하나. option socket=소켓 연결만, object_backed=같은 노드와 수집 대상에서 실제 객체가 확인된 연결만).
 통신·데이터: sockets 소켓과 소유 프로세스·파드(query=IP나 포트; option filters=소켓에 붙은 cBPF·BPF 패킷 필터, timewait=TIME_WAIT로 남은 연결). conntrack 커널 연결 추적, 끝난 연결 흔적(query=IP나 포트). between 파드·노드 사이 통신 관계(query=상대 파드·IP; option cross_node=서로 다른 노드 사이만). sessions 복원한 요청·세션(kind http, grpc, tls, k8s_api; query=URI·호스트·IP). buffers 소켓·런타임 버퍼(query=텍스트). carved 복원한 프로토콜·본문 조각(query=텍스트).
-흔적·자격증명: secrets 자격증명(kind k8s_sa_jwt=SA 토큰, env_secret=환경변수 비밀, runtime_credential=런타임 자격, symmetric_key=대칭키, bearer_token, db_credential=DB 계정·비밀번호, cloud_credential=클라우드·IMDS 자격, tls_private_key=TLS 개인키; option cross_pod=같은 값이 여러 파드에, cross_node=여러 노드에, sightings=값이 발견된 위치). drift 컨테이너 시작 뒤 변조 흔적(query=경로; kind memfd_fileless=파일 없이 메모리에서 실행, identity_mismatch=이름·경로 위장, modified_exec_vma=실행 메모리 변조, unlinked_artifact=삭제됐지만 남은 파일, host_socket_mount=호스트 소켓 마운트, writable_container_artifact=새로 쓴 파일, temporary_archive=임시 압축, host_persistence_config=호스트 자동 실행 설정, host_build_artifact, oci_image_document; option unlinked=링크가 끊긴 것만). files 파일·페이지 캐시(query=경로; option unlinked=삭제된 파일, cached=캐시에 남은 파일). open-files 지금 열려 있는 파일 디스크립터(query=경로). host-accesses 호스트 자원 접근(kind held_file=호스트 파일을 열고 있음, mapped_mount=호스트 경로 마운트, device_node=장치 파일). namespaces 네임스페이스(kind net=네트워크; option host=호스트 네임스페이스를 같이 씀, hostNetwork). indicators 결과의 지표(kind ip, domain, url, sha256; query=값). find 모든 색인에서 검색어 하나(query 필수).
+흔적·자격증명: secrets 자격증명(kind k8s_sa_jwt=SA 토큰, env_secret=환경변수 비밀, runtime_credential=런타임 자격, symmetric_key=대칭키, bearer_token, db_credential=DB 계정·비밀번호, cloud_credential=클라우드·IMDS 자격, tls_private_key=TLS 개인키; option cross_pod=같은 값이 여러 파드에, cross_node=여러 노드에, sightings=값이 발견된 위치). drift 컨테이너 시작 뒤 변조 흔적(query=경로; kind memfd_fileless=파일 없이 메모리에서 실행, identity_mismatch=이름·경로 위장, modified_exec_vma=실행 메모리 변조, unlinked_artifact=삭제됐지만 남은 파일, host_socket_mount=호스트 소켓 마운트, writable_container_artifact=새로 쓴 파일, temporary_archive=임시 압축, host_persistence_config=호스트 자동 실행 설정, host_build_artifact, oci_image_document; option unlinked=링크가 끊긴 것만). files 파일·페이지 캐시(query=경로; option unlinked=삭제된 파일, cached=캐시에 남은 파일). open-files 지금 열려 있는 파일 디스크립터(query=경로). host-accesses 호스트 자원 접근(kind held_file=호스트 파일을 열고 있음, mapped_mount=호스트 경로 마운트, device_node=장치 파일). namespaces 네임스페이스(kind net=네트워크; option host=호스트 네임스페이스를 같이 씀, hostNetwork). indicators 관측된 지표(kind ip, domain, url, sha256; query=값; option with_reputation=저장된 VirusTotal 평판이 있는 지표만). find 모든 색인에서 검색어 하나(query 필수).
 행위·시간: activities 누가 무엇을 했는지(query=대상; kind는 동사 9가지: start=컨테이너 안에서 프로세스 시작, close=프로세스 종료, clone=자식 프로세스 생성, open=파일 열기, exec=파일 실행, read=읽기, write=쓰기, send=보냄·내보냄, receive=받음. 어떤 주소에 접속·연결한 프로세스는 sockets와 함께 kind 없이 query=그 주소로 본다. 삭제·권한 변경·네임스페이스 진입을 나타내는 동사는 없다). timeline 시간순 행위(kind in_progress=수집 순간 진행 중, retained=남아 있음, residual=잔존 흔적). log 커널 로그(query=검색어)."""
 
 ROUTE_MANUAL = """[칸 설명서]
@@ -275,7 +277,7 @@ VIEW_MANUAL = """[화면 설명서] rrudrok 분석 결과 화면. 화면 하나�
 - open-files: 프로세스가 현재 열고 있는 파일 디스크립터와 연결 자원. 과거에 파일을 연 행위는 activities. query는 경로.
 - host-accesses: 컨테이너가 호스트 자원에 닿은 경로(호스트 파일을 열고 있음·호스트 경로 마운트·장치 파일), 심각도. kind: held_file, mapped_mount, device_node.
 - namespaces: 네임스페이스 및 소속. kind net은 네트워크 네임스페이스, option host는 호스트 네임스페이스에 한정한다.
-- indicators: IOC·지표. 결과에서 뽑은 IP, 도메인, URL, SHA-256과 나온 곳. kind: ip, domain, url, sha256. query는 값 검색어.
+- indicators: IoC·지표. 결과에서 뽑은 IP, 도메인, URL, SHA-256과 나온 곳. kind: ip, domain, url, sha256. query는 값 검색어. option with_reputation은 저장된 VirusTotal 평판이 있는 지표만 고른다. 악성 판정 수는 malicious에서 확인한다.
 5단계 행위·시간
 - activities: 누가(프로세스) 무엇을 했는지(KAIROS 9가지 동사: start, close, clone, open, exec, read, write, send, receive)와 대상. kind는 동사, query는 대상 이름. 접속·연결은 sockets와 함께 kind 없이 query=상대 주소. 삭제한 파일은 files option unlinked.
 - timeline: 행위와 수집 시각을 시간순으로. kind: in_progress(수집 순간 진행 중), retained(남아 있음), residual(잔존).

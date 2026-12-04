@@ -1,0 +1,11 @@
+{
+  "command": "indicators",
+  "category": "provenance",
+  "description": "Observed indicators with provenance and any saved VirusTotal reputation for their public IP or domain",
+  "output_mode": "list",
+  "schema": "indicators/v1",
+  "tables": ["indicators"],
+  "global_filters": ["--node", "--pod", "--pid"],
+  "command_filters": ["--kind", "--value", "--with-reputation"],
+  "examples": ["kkrow show indicators --kind ip --json"]
+}
