@@ -145,6 +145,8 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["processes", "process_candidates"],
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
             command_filters: vec![
+                "--target-only",
+                "--exclude-namespace",
                 "--lifecycle",
                 "--ppid",
                 "--comm",
@@ -221,7 +223,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             schema: "files/v1",
             tables: vec!["files", "file_extents", "content_blobs"],
             global_filters: vec!["--node"],
-            command_filters: vec!["--file-id", "--path", "--fs-type", "--unlinked-only", "--cached-only", "--extents", "--save-to", "--max-bytes"],
+            command_filters: vec!["--target-only", "--exclude-namespace", "--file-id", "--path", "--fs-type", "--unlinked-only", "--cached-only", "--extents", "--save-to", "--max-bytes"],
             examples: vec![
                 "kkrow show files --unlinked-only --json",
                 "kkrow show files --file-id <ID> --extents --json",
@@ -530,6 +532,8 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             tables: vec!["activities", "activity_evidence"],
             global_filters: vec!["--node", "--pod"],
             command_filters: vec![
+                "--target-only",
+                "--exclude-namespace",
                 "--verb",
                 "--subject",
                 "--object",
@@ -553,7 +557,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             schema: "timeline/v1",
             tables: vec!["activities", "kernel_log", "capture_nodes"],
             global_filters: vec!["--node", "--pod"],
-            command_filters: vec!["--state", "--include-log"],
+            command_filters: vec!["--target-only", "--exclude-namespace", "--state", "--include-log"],
             examples: vec!["kkrow show timeline --json"],
         },
         ShowCommandCapability {

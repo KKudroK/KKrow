@@ -118,8 +118,10 @@ impl AnalysisReader {
         include_extents: bool,
     ) -> Result<Page<FileView>> {
         let node_ids = self.scope_nodes(filter)?;
-        let mut where_sql = String::from("FROM files WHERE 1=1");
-        let mut params: Vec<SqlVal> = Vec::new();
+        let mut params = Vec::new();
+        let scope = super::pod_scope::file_scope(filter, &mut params);
+        let mut where_sql = format!("FROM files {scope} WHERE 1=1");
+        super::pod_scope::file_conditions(filter, &mut where_sql);
         if let Some(ref nodes) = node_ids {
             push_in_clause(&mut where_sql, &mut params, " AND node_id", nodes);
         }
@@ -146,7 +148,7 @@ impl AnalysisReader {
             "SELECT node_id, file_id, path, fs_type, inode_addr_be, inode_number,
                     size_bytes, cached_pages, cached_bytes, unlinked, status, sha256, issues_json
              {where_sql}
-             ORDER BY node_id, cached_bytes DESC, path, file_id"
+             ORDER BY COALESCE(scope.priority, 2), node_id, cached_bytes DESC, path, file_id"
         );
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);
@@ -216,8 +218,10 @@ impl AnalysisReader {
         file_id: Option<&str>,
     ) -> Result<Page<FileExtentView>> {
         let node_ids = self.scope_nodes(filter)?;
-        let mut where_sql = String::from("FROM file_extents WHERE 1=1");
-        let mut params: Vec<SqlVal> = Vec::new();
+        let mut params = Vec::new();
+        let scope = super::pod_scope::file_scope(filter, &mut params);
+        let mut where_sql = format!("FROM file_extents {scope} WHERE 1=1");
+        super::pod_scope::file_conditions(filter, &mut where_sql);
         if let Some(ref nodes) = node_ids {
             push_in_clause(&mut where_sql, &mut params, " AND node_id", nodes);
         }
@@ -230,7 +234,7 @@ impl AnalysisReader {
             "SELECT node_id, file_id, file_offset, phys_addr_be, source_file_offset,
                     byte_length, content_sha256, read_error
              {where_sql}
-             ORDER BY node_id, file_id, file_offset"
+             ORDER BY COALESCE(scope.priority, 2), node_id, file_id, file_offset"
         );
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);

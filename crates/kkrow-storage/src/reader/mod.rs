@@ -10,6 +10,7 @@
 pub mod capabilities;
 pub mod entities;
 pub mod models;
+pub(crate) mod pod_scope;
 pub mod queries_core;
 pub mod queries_io;
 pub mod queries_k8s;
@@ -100,21 +101,26 @@ impl AnalysisReader {
         validate_completed_catalog(&conn, &db_path)?;
         crate::ioc::register_lookup_function(&conn)?;
         crate::timewait::register_pod_ip(&conn)?;
-        conn.create_scalar_function(
-            "kkrow_basename",
-            1,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8
-                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
-                | rusqlite::functions::FunctionFlags::SQLITE_DIRECTONLY,
-            |ctx| {
-                Ok(ctx
-                    .get_raw(0)
-                    .as_str()
-                    .ok()
-                    .map(crate::drift::path_basename))
-            },
-        )?;
+        use rusqlite::functions::FunctionFlags;
+        let function_flags = FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY;
+        conn.create_scalar_function("kkrow_basename", 1, function_flags, |ctx| {
+            Ok(ctx
+                .get_raw(0)
+                .as_str()
+                .ok()
+                .map(crate::drift::path_basename))
+        })?;
 
+        conn.create_scalar_function("kkrow_path_pod", 1, function_flags, |ctx| {
+            Ok(ctx
+                .get_raw(0)
+                .as_str()
+                .ok()
+                .and_then(crate::net::parse_pod_path)
+                .and_then(|p| p.pod_uid))
+        })?;
         Ok(Self {
             conn,
             db_path,

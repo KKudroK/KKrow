@@ -122,6 +122,16 @@ pub struct ShowCmd {
     pub view: Option<ShowView>,
 }
 
+#[derive(Args, Default)]
+pub struct PodSelection {
+    /// Only show rows attributed to pods with collected PodDump cores
+    #[arg(long)]
+    target_only: bool,
+    /// Exclude a Kubernetes namespace (repeatable)
+    #[arg(long, value_name = "NS")]
+    exclude_namespace: Vec<String>,
+}
+
 #[derive(Subcommand)]
 pub enum ShowView {
     /// Self-describe all show commands, accepted filters, schemas, and 51/51 DB table coverage
@@ -175,6 +185,8 @@ pub enum ShowView {
 
     /// Live, exited-SLAB, core-only, and census-only processes (or --candidates for attribution candidates)
     Processes {
+        #[command(flatten)]
+        selection: PodSelection,
         #[arg(
             long,
             help = "Filter by lifecycle (live, exited_slab, core_only, census_only)"
@@ -265,6 +277,8 @@ pub enum ShowView {
 
     /// Page-cache files, physical page extents, and standalone file export
     Files {
+        #[command(flatten)]
+        selection: PodSelection,
         #[arg(long = "file-id", help = "Select exact file_id")]
         file_id: Option<String>,
         #[arg(long, help = "Filter by path substring")]
@@ -650,6 +664,8 @@ pub enum ShowView {
 
     /// Materialized KAIROS 9-verb Subject -> Verb(+Data) -> Object provenance records
     Activities {
+        #[command(flatten)]
+        selection: PodSelection,
         #[arg(
             long,
             help = "Filter by KAIROS verb (start, close, clone, open, exec, read, write, send, receive)"
@@ -684,6 +700,8 @@ pub enum ShowView {
 
     /// Chronologically ordered timeline across Residual -> Retained -> In progress states
     Timeline {
+        #[command(flatten)]
+        selection: PodSelection,
         #[arg(
             long,
             help = "Filter by temporal_state (in_progress, retained, residual)"
@@ -756,6 +774,16 @@ fn validate_global_filters(cmd: &ShowCmd, cmd_name: &str, allowed: &[&str]) -> R
     Ok(())
 }
 
+fn pod_selection(cmd: &ShowCmd) -> Option<&PodSelection> {
+    match cmd.view.as_ref()? {
+        ShowView::Processes { selection, .. }
+        | ShowView::Files { selection, .. }
+        | ShowView::Timeline { selection, .. }
+        | ShowView::Activities { selection, .. } => Some(selection),
+        _ => None,
+    }
+}
+
 fn build_filter(cmd: &ShowCmd, json_out: bool) -> QueryFilter {
     let default_limit = if json_out { 50 } else { 20 };
     let limit = if cmd.all {
@@ -763,7 +791,12 @@ fn build_filter(cmd: &ShowCmd, json_out: bool) -> QueryFilter {
     } else {
         Some(cmd.limit.map(|n| n.get()).unwrap_or(default_limit))
     };
+    let selection = pod_selection(cmd);
     QueryFilter {
+        target_only: selection.is_some_and(|p| p.target_only),
+        exclude_namespace: selection
+            .map(|p| p.exclude_namespace.clone())
+            .unwrap_or_default(),
         node: cmd.node.clone(),
         pod: cmd.pod.clone(),
         pid: cmd.pid,
@@ -786,6 +819,17 @@ fn active_filters_json(cmd: &ShowCmd, extra: Value) -> Value {
     }
     if let Some(ref v) = cmd.target_id {
         map.insert("target_id".into(), json!(v));
+    }
+    if let Some(selection) = pod_selection(cmd) {
+        if selection.target_only {
+            map.insert("target_only".into(), json!(true));
+        }
+        if !selection.exclude_namespace.is_empty() {
+            map.insert(
+                "exclude_namespace".into(),
+                json!(selection.exclude_namespace),
+            );
+        }
     }
     if let Some(obj) = extra.as_object() {
         for (k, v) in obj {
@@ -942,6 +986,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
             unlinked_only,
             cred_differs,
             candidates,
+            ..
         } => {
             validate_global_filters(
                 cmd,
@@ -1122,6 +1167,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
             extents,
             save_to,
             max_bytes,
+            ..
         } => {
             validate_global_filters(cmd, "files", &["--node"])?;
             if let Some(dest) = save_to {
@@ -1131,8 +1177,8 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                         Some("List files first with `kkrow show files --json` to obtain file_id or path.".into()),
                     ));
                 }
-                let res = reader.export_file(
-                    cmd.node.as_deref(),
+                let res = reader.export_filtered_file(
+                    &filter,
                     file_id.as_deref(),
                     path.as_deref(),
                     dest,
@@ -2012,6 +2058,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
             certainty,
             with_data_only,
             evidence,
+            ..
         } => {
             validate_global_filters(cmd, "activities", &["--node", "--pod"])?;
             let page = reader.activities(
@@ -2049,7 +2096,9 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                 render::render_activities(&page, col);
             }
         }
-        ShowView::Timeline { state, include_log } => {
+        ShowView::Timeline {
+            state, include_log, ..
+        } => {
             validate_global_filters(cmd, "timeline", &["--node", "--pod"])?;
             let page = reader.timeline(&filter, state.as_deref(), *include_log)?;
             if json_out {

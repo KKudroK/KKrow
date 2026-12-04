@@ -36,6 +36,10 @@ impl<T> Page<T> {
 /// Shared query filter scope passed into `AnalysisReader` queries.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryFilter {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub target_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_namespace: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

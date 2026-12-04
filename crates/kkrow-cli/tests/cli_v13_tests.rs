@@ -49,6 +49,103 @@ fn show_json(dir: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn pod_priority_and_repeatable_namespace_filters_precede_paging_across_views() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    // The target sorts last by PID, path and time within its original query.
+    db.execute_batch("UPDATE pods SET target_count=1;
+        INSERT INTO pods(node_id,pod_uid,pod_namespace,state,confidence) VALUES
+          ('node:w1','sys','kube-system','running','high'),('node:w1','infra','kube-flannel','running','high'),
+          ('node:w1','app','default','running','high');
+        INSERT INTO processes(node_id,process_key,lifecycle,host_pid,comm,pod_uid) VALUES
+          ('node:w1','sys','exited_slab',1,'sys','sys'),('node:w1','infra','exited_slab',2,'infra','infra'),
+          ('node:w1','app','exited_slab',3,'app','app'),('node:w1','host','exited_slab',4,'host',NULL);
+        INSERT INTO files(node_id,file_id,path,fs_type,inode_addr_be,unlinked,status) VALUES
+          ('node:w1','target','/z','tmpfs',X'0000000000000030',1,'complete'),
+          ('node:w1','app','/b','tmpfs',X'0000000000000020',1,'complete'),
+          ('node:w1','sys','/a','tmpfs',X'0000000000000010',1,'complete'),
+          ('node:w1','infra','/c','tmpfs',X'0000000000000040',1,'complete'),
+          ('node:w1','host','/d','tmpfs',NULL,1,'complete');
+        INSERT INTO open_files(node_id,process_key,fd,kind,path,inode_addr_be)
+          SELECT node_id,CASE file_id WHEN 'target' THEN '10:1' ELSE file_id END,4,'file',path,inode_addr_be FROM files;
+        UPDATE processes SET exe_inode_addr_be=X'0000000000000030' WHERE host_pid=10;
+        INSERT INTO activities(node_id,subject_kind,subject_id,subject_label,subject_pod_uid,verb,object_kind,object_id,object_label,temporal_state,certainty,basis)
+          SELECT node_id,'process',process_key,comm,pod_uid,'read','file','/x','/x','residual','observed','test'
+          FROM processes WHERE host_pid<10;
+        INSERT INTO process_candidates(node_id,target_id,candidate_key,host_pid,kernel_process_key,candidate_status,basis)
+          VALUES ('node:w1','tgt:10','p',10,'10:1','matched','test');").unwrap();
+    for (base, key, target, app) in [
+        (
+            &["processes", "--lifecycle", "exited_slab"][..],
+            "comm",
+            "helper",
+            "app",
+        ),
+        (
+            &["files", "--unlinked-only"][..],
+            "file_id",
+            "target",
+            "app",
+        ),
+        (
+            &["activities", "--state", "residual"][..],
+            "subject_label",
+            "web (pid=10)",
+            "app",
+        ),
+        (
+            &["timeline", "--state", "residual"][..],
+            "subject_label",
+            "web (pid=10)",
+            "app",
+        ),
+    ] {
+        let query = |more: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(more);
+            show_json(dir.path(), &args)
+        };
+        let page = query(&["--limit", "2"]);
+        assert_eq!(page["total"], 5, "{base:?}");
+        assert_eq!(page["items"][0][key], target);
+        assert_eq!(page["items"][1][key], app);
+        let target_page = query(&["--target-only"]);
+        assert_eq!(target_page["total"], 1);
+        assert_eq!(target_page["items"][0][key], target);
+        assert_eq!(target_page["filters"]["target_only"], true);
+        let reduced = query(&[
+            "--exclude-namespace",
+            "kube-system",
+            "--exclude-namespace",
+            "kube-flannel",
+            "--offset",
+            "2",
+            "--limit",
+            "1",
+        ]);
+        assert_eq!(reduced["total"], 3);
+        assert_eq!(reduced["items"][0][key], "host");
+        assert_eq!(
+            reduced["filters"]["exclude_namespace"],
+            json!(["kube-system", "kube-flannel"])
+        );
+        assert_eq!(
+            query(&["--target-only", "--exclude-namespace", "prod"])["total"],
+            0
+        );
+    }
+    assert_eq!(
+        show_json(dir.path(), &["timeline", "--target-only", "--include-log"])["total"],
+        1
+    );
+    assert_eq!(
+        show_json(dir.path(), &["processes", "--candidates", "--target-only"])["total"],
+        1
+    );
+}
+
+#[test]
 fn bindings_comm_matches_only_process_names_and_basenames() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());

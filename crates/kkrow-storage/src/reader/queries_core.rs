@@ -1256,7 +1256,8 @@ impl AnalysisReader {
     ) -> Result<Page<ProcessView>> {
         let node_ids = self.scope_nodes(filter)?;
         let pod_uids = self.scope_pods(filter, node_ids.as_deref())?;
-        let mut where_sql = String::from("FROM processes p WHERE 1=1");
+        let mut where_sql =
+            String::from("FROM processes p LEFT JOIN pods pod USING (node_id,pod_uid) WHERE 1=1");
         let mut params: Vec<SqlVal> = Vec::new();
         if let Some(ref nodes) = node_ids {
             push_in_clause(&mut where_sql, &mut params, " AND p.node_id", nodes);
@@ -1295,6 +1296,14 @@ impl AnalysisReader {
         if cred_differs {
             where_sql.push_str(" AND p.cred_differs = 1");
         }
+        let rank = super::pod_scope::priority("pod");
+        super::pod_scope::apply(
+            filter,
+            &mut where_sql,
+            &mut params,
+            &rank,
+            "COALESCE(pod.pod_namespace,p.pod_namespace)",
+        );
         let total = self.count_rows(&where_sql, &params)?;
         let mut sql = format!(
             "SELECT p.node_id, p.process_key, p.lifecycle, p.target_id,
@@ -1313,7 +1322,7 @@ impl AnalysisReader {
                     p.attribution_skew_state, p.attribution_skew_ns, p.is_shim_exec_child,
                     p.delta_ticks_after_sandbox, p.argv_json, p.environ_json, p.host_mounts_json
              {where_sql}
-             ORDER BY p.node_id, p.lifecycle, p.host_pid, p.process_key"
+             ORDER BY {rank}, p.node_id, p.lifecycle, p.host_pid, p.process_key"
         );
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);
@@ -1326,25 +1335,33 @@ impl AnalysisReader {
 
     pub fn process_candidates(&self, filter: &QueryFilter) -> Result<Page<ProcessCandidateView>> {
         let node_ids = self.scope_nodes(filter)?;
-        let mut where_sql = String::from("FROM process_candidates WHERE 1=1");
+        let mut where_sql = String::from("FROM process_candidates c LEFT JOIN processes p ON p.node_id=c.node_id AND p.process_key=c.kernel_process_key LEFT JOIN pods pod ON pod.node_id=p.node_id AND pod.pod_uid=p.pod_uid WHERE 1=1");
         let mut params: Vec<SqlVal> = Vec::new();
         if let Some(ref nodes) = node_ids {
-            push_in_clause(&mut where_sql, &mut params, " AND node_id", nodes);
+            push_in_clause(&mut where_sql, &mut params, " AND c.node_id", nodes);
         }
         if let Some(tid) = filter.target_id.as_deref() {
-            where_sql.push_str(" AND target_id = ?");
+            where_sql.push_str(" AND c.target_id = ?");
             params.push(SqlVal::from(tid.to_string()));
         }
         if let Some(pid) = filter.pid {
-            where_sql.push_str(" AND host_pid = ?");
+            where_sql.push_str(" AND c.host_pid = ?");
             params.push(SqlVal::from(pid));
         }
+        let rank = super::pod_scope::priority("pod");
+        super::pod_scope::apply(
+            filter,
+            &mut where_sql,
+            &mut params,
+            &rank,
+            "COALESCE(pod.pod_namespace,p.pod_namespace)",
+        );
         let total = self.count_rows(&where_sql, &params)?;
         let mut sql = format!(
-            "SELECT node_id, target_id, candidate_key, host_pid, core_starttime_ticks,
-                    kernel_process_key, kernel_starttime_ticks, task_addr_be, candidate_status, basis
+            "SELECT c.node_id, c.target_id, candidate_key, c.host_pid, core_starttime_ticks,
+                    kernel_process_key, kernel_starttime_ticks, c.task_addr_be, candidate_status, basis
              {where_sql}
-             ORDER BY node_id, target_id, host_pid, candidate_key"
+             ORDER BY {rank}, c.node_id, c.target_id, c.host_pid, candidate_key"
         );
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);
