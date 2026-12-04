@@ -53,7 +53,7 @@ def _reader(color=False):
         session = PromptSession(key_bindings=keys)
         commands = Commands()
         return lambda message: session.prompt(ANSI(style.paint(message, "prompt", color)),
-                                               completer=commands if message == "rr> " else None)
+                                               completer=commands if message == "kkrow> " else None)
     except ImportError:
         return lambda message: input(style.paint(message, "prompt", color))
 
@@ -95,15 +95,21 @@ def _display(result, tone=None):
     print()
 
 
-def _warm_up(agent, gate, stopped):
+def _warm_up(agent, gate, stopped, notify=None):
     """Load the model in the background so the first question is not a cold start."""
+    def report(text, *, separate=False):
+        if notify is not None:
+            notify(text)
+        else:
+            print(("\n" if separate else "") + style.paint(text, "progress", LOOK["color"]))
+
     started = time.monotonic()
     with gate.admit("model", speculative=True, cancelled=stopped.is_set) as admitted:
         if not admitted:
             if not stopped.is_set():
-                print(style.paint("Model on demand · memory reserved for your work", "progress", LOOK["color"]))
+                report("Model on demand · memory reserved for your work")
             return
-        print(style.paint("Preparing model…", "progress", LOOK["color"]))
+        report("Preparing model…")
         ready = agent.warm_up()
     if stopped.is_set():
         return
@@ -114,7 +120,7 @@ def _warm_up(agent, gate, stopped):
         text = "Model ready"
     else:
         text = f"Model ready · {seconds:.0f}s"
-    print("\n" + style.paint(text, "progress", LOOK["color"]))
+    report(text, separate=True)
 
 
 class Progress:
@@ -194,7 +200,7 @@ def _ask(agent, question):
                            + (f" 원인: {safe_text(str(exc))[:200]}" if str(exc) else f" 원인: {type(exc).__name__}")}
 
 
-def _wait_for_run(agent, question, notice):
+def _wait_for_run(agent, question, notice, *, cancelled=None):
     """Keep the submitted question bound to the selected run, including across worker exit."""
     run_id = agent.state["run_id"]
     if not run_id or question.startswith("/") or starts_analysis(question) or getattr(agent, "_completed_resource_run", None) == run_id:
@@ -205,7 +211,10 @@ def _wait_for_run(agent, question, notice):
         if not waiting:
             notice("Question queued · waiting for analysis · Ctrl+C to cancel")
             waiting = True
-        time.sleep(1)
+        if cancelled is None:
+            time.sleep(1)
+        elif cancelled.wait(1):
+            return {"status": "cancelled", "message": "Question cancelled."}
         status = agent.service.call("get_status", {"run_id": run_id})
     if status.get("status") != "complete":
         return {"status": "error", "message": f"Analysis {run_id} ended with status {safe_text(str(status.get('status')))}. "
@@ -276,10 +285,11 @@ def _pick_case(agent, request, read):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="rrudrok 로컬 대화형 조사 에이전트")
+    parser = argparse.ArgumentParser(description="kkrow 로컬 대화형 조사 에이전트")
     parser.add_argument("--config", type=Path, default=Path.cwd()/"config.toml")
     parser.add_argument("--once", help="질문 하나를 실행하고 종료; 승인 작업은 대기 상태로만 표시")
     parser.add_argument("--offline", action="store_true", help="Ollama 없이 고정 경로와 앱 흐름만 확인")
+    parser.add_argument("--debug", action="store_true", help="Run interactive UI with randomized mock responses (no EC2/Ollama)")
     initial = parser.add_mutually_exclusive_group()
     initial.add_argument("--run", help="초기 분석 run 이름")
     initial.add_argument("--case", help="등록된 덤프 이름 또는 원본 입력을 지정한 case.json 경로")
@@ -294,9 +304,32 @@ def main(argv=None):
 
 
 def _run(args, resources):
-    banner = os.environ.pop("RRUDROK_MCP_BANNER", "")
+    legacy_banner = os.environ.pop("RRUDROK_MCP_BANNER", "")
+    banner = os.environ.pop("KKROW_MCP_BANNER", legacy_banner)
     LOOK["color"] = style.use_color(args.color) and not args.json
     LOOK["spaced"] = not args.compact
+    interactive = args.once is None and not args.json and sys.stdin.isatty() and sys.stdout.isatty()
+    if args.debug:
+        from agent.debug_mock import DebugMockAgent
+        agent = DebugMockAgent()
+        if args.once is not None:
+            result = _ask(agent, args.once)
+            print(json.dumps(result, ensure_ascii=False, indent=2)) if args.json else _display(result)
+            return 0
+        if interactive or (not args.json and os.environ.get("KKROW_TUI") == "1"):
+            from agent.tui import run_tui
+            return run_tui(agent, debug=True, commands=COMMANDS, banner=banner)
+        while True:
+            try:
+                question = input("kkrow> " if sys.stdin.isatty() else "").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if question in ("/quit", "/exit", "quit", "exit"):
+                break
+            if question:
+                result = _ask(agent, question)
+                print(json.dumps(result, ensure_ascii=False, indent=2)) if args.json else _display(result)
+        return 0
     service = None
     os.environ["RRUDROK_MEMORY_SESSION"] = uuid.uuid4().hex
     try:
@@ -321,12 +354,20 @@ def _run(args, resources):
             _close(service)
         print(f"설정을 읽을 수 없습니다: {exc}", file=sys.stderr)
         return 2
-    progress = Progress(stream=sys.stderr if args.json else None).start()
-    agent.progress = progress
     from mcp_server.memory import MemoryGate
     gate = MemoryGate(service.config)
     if agent.model is not None:
         agent.model.memory_gate = gate
+    if interactive:
+        from agent.tui import run_tui
+        resources.callback(_close, service)
+        resources.callback(gate.release_idle, closing=True)
+        return run_tui(agent, service=service, gate=gate, banner=banner, debug=False, offline=args.offline,
+                       stdio=args.mcp, wait_for_run=_wait_for_run, case_input=_case_input,
+                       warm_up=_warm_up, commands=COMMANDS)
+    progress = Progress(stream=sys.stderr if args.json else None).start()
+    agent.progress = progress
+    if agent.model is not None:
         agent.model.memory_notice = progress
     if args.once is not None:
         try:
@@ -374,7 +415,7 @@ def _run(args, resources):
         try:
             while True:
                 try:
-                    question = read("rr> ").strip()
+                    question = read("kkrow> ").strip()
                     if question in ("/quit", "/exit", "quit", "exit"):
                         break
                     if not question:

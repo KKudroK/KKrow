@@ -1,4 +1,4 @@
-//! Terminal-safe English text renderers and uniform MCP-friendly JSON envelopes for `rrudrok`.
+//! Terminal-safe English text renderers and uniform MCP-friendly JSON envelopes for `kkrow`.
 //!
 //! All text rendered to stdout is sanitized via `terminal::display_safe` so raw unmasked
 //! strings, environment variables, arguments, and recovered bytes never inject terminal escapes.
@@ -264,7 +264,7 @@ pub fn render_save_file(res: &SaveFileResult, col: Colorizer) {
 pub fn render_capabilities(cap: &CapabilitiesCatalog, col: Colorizer) {
     terminal::line(format_args!(
         "{}  schema=v{}  base_tables={}  commands={}  verbs={}",
-        col.bold("RRUDROK SHOW CAPABILITIES"),
+        col.bold("KKROW SHOW CAPABILITIES"),
         cap.schema_version,
         cap.total_tables,
         cap.commands.len(),

@@ -335,7 +335,7 @@ pub fn resolve_output(explicit: Option<&Path>) -> Result<PathBuf> {
     }
     if Path::new(CONTEXT_FILE).is_file() {
         let value: Selection = serde_json::from_slice(&fs::read(CONTEXT_FILE)?)
-            .context("Invalid .rrudrok.json; run `rrudrok use <DIR>` again")?;
+            .context("Invalid .rrudrok.json; run `kkrow use <DIR>` again")?;
         if value.version != 1 {
             bail!("Unsupported .rrudrok.json version");
         }
@@ -344,5 +344,5 @@ pub fn resolve_output(explicit: Option<&Path>) -> Result<PathBuf> {
     if Path::new("analysis.db").is_file() {
         return std::env::current_dir().map_err(Into::into);
     }
-    bail!("Select a result: rrudrok use <DIR> (or pass -o <DIR>)")
+    bail!("Select a result: kkrow use <DIR> (or pass -o <DIR>)")
 }
