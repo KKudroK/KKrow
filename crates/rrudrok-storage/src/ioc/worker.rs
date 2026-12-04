@@ -74,11 +74,18 @@ pub fn run_search<K: AsRef<str>>(
     store: &IocStore,
     load_key: impl FnOnce() -> Result<K, SearchStopReason>,
 ) -> Result<SearchSummary> {
+    run_search_with_client(store, || VirusTotal::new(load_key()?.as_ref()))
+}
+
+fn run_search_with_client(
+    store: &IocStore,
+    make_client: impl FnOnce() -> Result<VirusTotal, SearchStopReason>,
+) -> Result<SearchSummary> {
     let pending = store.pending_candidates()?;
     if pending.candidates.is_empty() {
         return Ok(SearchSummary::from_pending(&pending));
     }
-    let client = match load_key().and_then(|key| VirusTotal::new(key.as_ref())) {
+    let client = match make_client() {
         Ok(client) => client,
         Err(reason) => {
             return Ok(SearchSummary {
@@ -137,6 +144,9 @@ fn search_pending(
     }
     summary
 }
+
+#[cfg(test)]
+mod integration_tests;
 
 #[cfg(test)]
 mod tests {

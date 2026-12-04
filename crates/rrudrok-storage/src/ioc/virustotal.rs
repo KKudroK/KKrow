@@ -28,6 +28,12 @@ impl VirusTotal {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn with_test_agent(mut self, agent: Agent) -> Self {
+        self.agent = agent;
+        self
+    }
+
     pub(super) fn lookup(&self, key: &IocKey) -> Result<Option<IocReputation>, SearchStopReason> {
         let url = report_url(key).ok_or(SearchStopReason::InvalidCandidate)?;
         self.request(&url, key)

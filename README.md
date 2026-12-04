@@ -210,6 +210,20 @@ rrudrok show find <QUERY>
 rrudrok show bytes --sha256 <HEX_PREFIX> --length 256 --format utf8
 ```
 
+### 4. 네트워크 IoC 평판 조회
+
+완료한 분석 결과를 선택한 작업 폴더에서 실행하세요. `ioc --key`가 표시하는 숨김 입력창에 VirusTotal API 키를 입력하면 현재 사용자의 OS 자격 증명 저장소에 등록됩니다.
+
+```sh
+rrudrok use result
+rrudrok ioc --key
+rrudrok ioc search
+rrudrok show indicators --kind domain
+rrudrok show indicators --kind ip
+```
+
+`ioc search`는 정규화한 공인 IP와 공개 도메인만 전송합니다. URL에서는 호스트만 사용합니다. 성공 결과는 선택한 `analysis.db`에 한 건씩 저장되며, 다시 검색하면 저장된 지표를 건너뜁니다. VirusTotal에 보고서가 없는 지표는 저장 없이 넘어갑니다. `show indicators`는 관측의 파드, PID, 출처와 저장된 평판을 오프라인에서 읽습니다. [명령과 저장 정책](docs/cli_design_and_reference.md#네트워크-ioc-평판)
+
 ---
 
 ## 주요 명령어
@@ -218,7 +232,9 @@ rrudrok show bytes --sha256 <HEX_PREFIX> --length 256 --format utf8
 |---|---|
 | `rrudrok init [PATH]` | 편집 가능한 `case.json` 입력 번들 생성 (기본값: `case.json`) |
 | `rrudrok analyze` | 단일·다중 노드 메모리를 분석해 `analysis.db` 생성 |
-| `rrudrok use <PATH>` | 이후 `show` 명령에 사용할 결과 디렉터리 지정 |
+| `rrudrok use <PATH>` | 이후 `show`와 `ioc search`에 사용할 결과 디렉터리 지정 |
+| `rrudrok ioc --key` | 터미널에서 숨김 입력으로 VirusTotal API 키 등록 또는 교체 |
+| `rrudrok ioc search [-o <PATH>]` | 분석 DB의 미조회 공인 IP와 공개 도메인 평판 조회 및 저장 |
 | `rrudrok show <SUBCOMMAND>` | 저장된 `analysis.db`를 읽기 전용으로 조회 |
 
 ### `analyze` 주요 옵션

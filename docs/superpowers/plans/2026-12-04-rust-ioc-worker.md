@@ -66,10 +66,12 @@
 - [x] 평판 없음은 텍스트에서 `—`로 표시하고 JSON의 `reputation`은 생략한다. 악성 0건은 `0`으로 표시한다. `indicators/v1`의 기존 필드를 보존하며, `show capabilities`에서 `ioc_reputation`을 기본 51개 테이블과 별도로 안내한다.
 - [x] CLI와 저장소 테스트에서 복수 Pod 관측, URL 전용 후보, 기존 DB 읽기 전후 바이트 동일, 읽기 전용 이동본, 텍스트·JSON과 페이지 수를 검증했다. 검증 명령은 `cargo +1.85.0 test --workspace --locked`다.
 
-## 6. 통합 검증 — 키 등록부터 오프라인 결과 조회까지
+## 6. 통합 검증 — 같은 지표의 조회, 저장과 재사용
 
-- [ ] 임시 v13 결과로 `ioc --key → use → ioc search → show indicators → ioc search`를 실행한다. 등록한 키는 OS 저장소 대역에서만 발견되고 DB와 출력에는 없는지 확인한다. 모의 VT 요청 기록을 이용해 재실행 때 성공 항목 재전송이 없고, 두 번째 Pod에서도 같은 평판을 볼 수 있는지 확인한다. 다른 디렉터리로 복사한 DB는 키와 네트워크 없이 조회한다.
-- [ ] `cargo fmt --all -- --check`, `cargo +1.85.0 check --workspace --locked`, `cargo test --workspace --locked`를 실행한다. 세 OS의 실제 터미널에서 키가 에코되지 않는지와 사용자별 저장소 접근을 확인한다. Linux에서는 Secret Service가 없는 SSH 세션도 별도 사례로 기록한다. 모의 HTTP 검사, 크로스 빌드, 각 OS의 실제 실행 결과를 구분한다.
-- [ ] 구현에 맞춰 `README.md`와 `docs/cli_design_and_reference.md`에 세 명령과 재실행·404 정책을 기록한다. 정보 구조가 바뀌는 문서만 수정한다. MCP, GUI, Figma는 이 작업의 변경 대상에서 제외한다.
+- [x] 완료된 임시 `analysis.db`에 같은 도메인의 직접 관측과 URL 관측을 서로 다른 두 Pod의 근거로 넣었다. 실제 Worker와 HTTP 클라이언트를 루프백 서버에 연결해 관측 2행, 평판 1행, 첫 검색 요청 1회, DB를 다시 연 뒤 재검색 요청 0회를 검증했다. [통합 테스트](../../../crates/rrudrok-storage/src/ioc/worker/integration_tests.rs)
+- [x] 다른 디렉터리의 DB 복사본을 읽기 전용으로 열어 두 관측에서 같은 평판을 확인했다. 복사 전후 DB 내용과 재검색 전후 DB 내용이 일치했고, 모의 키는 DB와 조회 결과에 나타나지 않았다. 실제 CLI의 DB 선택과 저장 결과 출력은 별도의 `cli_v13_tests`에서 검증했다.
+- [x] Rust 1.85 전체 테스트, 워크스페이스 검사, Linux GNU와 Windows GNU 대상 컴파일 검사, 포맷 검사를 수행했다. macOS에서는 실제 CLI를 가상 터미널에서 실행해 에코가 꺼지고 입력을 취소할 수 있음을 확인했다.
+- [ ] 실제 VirusTotal 요청과 각 OS의 자격 증명 저장소에 대한 등록 및 읽기, Linux Secret Service를 사용할 수 없는 SSH 세션의 동작은 별도 환경에서 검증한다.
+- [x] `README.md`와 CLI 명세에 키 등록, 검색, 저장 평판 조회 명령과 재검색 및 HTTP 404 동작을 기록했다.
 
 **완료 기준** — 같은 공인 지표가 여러 출처에 있어도 첫 검색에서 한 번 조회되고, 다시 실행하면 성공 건 외부 요청이 0회다. 기존 DB·원본 관측 근거·오프라인 읽기 계약이 유지되며, 셸 인자·출력·분석 DB 어디에도 API 키가 기록되지 않는다.

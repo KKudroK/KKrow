@@ -24,11 +24,20 @@
 | `rrudrok init [PATH]` | 노드별 입력 경로를 적는 `case.json` 템플릿 생성 (기본 `case.json`, 기존 파일 보존) | - |
 | `rrudrok use <OUT_DIR>` | 현재 작업 폴더에 기본 결과 디렉터리(`.rrudrok.json`) 저장 | - |
 | `rrudrok analyze` | 단일·다중 노드 덤프를 분석해 독립 실행 가능한 Schema v13 `analysis.db` 생성 (내부 자동 LZ4 압축, 별도 압축 옵션 없음) | `--case <FILE>`, `-o/--out <DIR>`, `--check-inputs`, `--verify-hashes`, `--skip-aead-core-scan`, `--timeout <SEC>`, `--kernel-dump`, `--isf`, `--pod-manifest`, `--pod-core-dir`, `--container-core-manifest`, `--daemon-core`, `--control-socket-path` |
+| `rrudrok ioc --key` | 숨김 입력으로 현재 OS 사용자의 VirusTotal API 키 등록 또는 교체 | - |
+| `rrudrok ioc search` | 선택한 분석 DB에서 공인 IP와 공개 도메인을 찾아 VirusTotal 평판 저장 | `-o/--out <DIR\|DB_PATH>` |
 | `rrudrok show [SUBCOMMAND]` | 저장된 Schema v13 증거·복원 코드·행위 프로비넌스를 읽기 전용으로 조회 (하위 명령 생략 시 `summary`) | 아래 공통 옵션 및 43개 하위 명령 참고 |
 
 공통 출력 옵션은 `--json`, `--quiet`, `--width <40..500>`이다. `rrudrok --mcp` 대화창을 열면 하늘색 캐릭터가 표시된다.
 
 - `--skip-aead-core-scan`: Pod Core 전체의 정렬 간격 AEAD 암호문 탐색만 생략한다. 페이지 캐시·포인터 기반 암호문 검사, 세션, 자격 증명, 행위 분석은 그대로 수행한다.
+
+### 네트워크 IoC 평판
+
+- `rrudrok ioc --key`는 사용자 터미널에서만 키를 숨김 입력받는다. 등록 키는 macOS Keychain, Windows Credential Manager 또는 Linux Secret Service에 저장한다. Linux 대화형 검색에서 저장소에 접근할 수 없으면 해당 검색에만 사용할 키를 숨김 입력받을 수 있다.
+- `rrudrok ioc search`는 명시한 `-o`, `RRUDROK_OUT`, `rrudrok use`로 선택한 결과, 현재 폴더의 `analysis.db` 순으로 대상 DB를 결정한다. 조회 대상은 기존 관측의 정규화된 공인 IP와 공개 도메인이다. URL에서는 공개 호스트만 추출한다.
+- 성공 응답의 판정 집계, 분석 시각, 조회 시각은 같은 DB의 `ioc_reputation`에 즉시 기록한다. 지표 종류와 정규화 값이 같은 성공 결과가 이미 있으면 재검색에서 건너뛴다. HTTP 404는 저장 없이 넘어가므로 다음 검색의 후보가 될 수 있다. 인증 오류나 요청 한도에 도달하면 검색을 중단하고 남은 건수를 표시한다.
+- `rrudrok show indicators --kind domain` 또는 `--kind ip`는 URL에서 찾은 호스트까지 포함하고 각 관측의 원본 값과 출처를 보존한다. JSON은 정규화한 대상에 `lookup_target`, 저장된 결과에 `reputation`을 사용한다. 평판이 없으면 `reputation` 필드를 생략하고, 악성 판정 0건은 숫자 `0`으로 표시한다. 조회는 API 키와 네트워크 없이 동작한다.
 
 ---
 
@@ -122,7 +131,7 @@
 | 명령어 | 주요 테이블 | 전용 옵션 |
 |---|---|---|
 | `show sessions` | `sessions` (평문 HTTP, 128비트 인증 태그 검증 TLS/AEAD 복호화 세션, CRI gRPC/HTTP2, DB, SSH) | `--protocol`, `--source-kind`, `--direction`, `--state`, `--decrypted-only`, `--search` |
-| `show indicators` | `indicators` (구체화된 사실 지표: `sha256`, `ip`, `domain`, `url`) | `--kind`, `--value` |
+| `show indicators` | `indicators`의 원본 관측(`sha256`, `ip`, `domain`, `url`) 및 선택 테이블 `ioc_reputation`의 저장 평판 | `--kind`, `--value` |
 | `show activities` | `activities`, `activity_evidence` (KAIROS 9종 기본 동사 `start`, `close`, `clone`, `open`, `exec`, `read`, `write`, `send`, `receive` 기준 `[Subject] -> Verb(+Data) -> [Object]` 행위와 근거 체인) | `--verb`, `--subject`, `--object`, `--subject-kind`, `--object-kind`, `--state`, `--certainty`, `--with-data-only`, `--evidence` |
 | `show timeline` | `activities`, `kernel_log` (`residual` → `retained` → `in_progress` 시간순 이벤트 흐름) | `--state`, `--include-log` |
 
