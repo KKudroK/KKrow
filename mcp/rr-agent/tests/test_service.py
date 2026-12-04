@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from html import unescape
 import json
 import os
 from pathlib import Path
@@ -142,16 +143,53 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(list((self.root/"state"/"trash").rglob("older-a.html")))
         self.assertEqual(self.service.call("cleanup",{"target":"runs","dry_run":False})["status"],"error")
 
-    def test_ioc_sent_only_after_exact_preview_approval(self):
+    def test_approved_iocs_read_stored_reputation_and_preserve_last_success(self):
         self.service.get_result("older",view="net")
-        items=self.service.extract_iocs("older")["items"]
-        self.assertEqual(items[0]["value"],"8.8.8.8")
-        with patch("mcp_server.ioc.IOCClient.lookup",return_value=[{"status":"ok"}]) as lookup:
-            pending=self.service.lookup_iocs("older",items)
-            lookup.assert_not_called()
-            result=self.service.approve(pending["approval"]["id"],True)
-            self.assertEqual(result["results"],[{"status":"ok"}])
-            lookup.assert_called_once_with(items)
+        run_dir = self.root / "existing"
+        # Exercise an observation beyond the first CLI page and the size of one audit evidence record.
+        self.cfg.limits.result_bytes = 500
+        rows = [{"indicator_kind": "domain", "indicator_value": f"host-{i}.kernel.org"} for i in range(200)]
+        last = {"indicator_kind": "sha256", "indicator_value": "AF" * 32}
+        first_page = {"items": rows, "offset": 0, "has_more": True, "total": 201, "limit": 200}
+        last_page = {"items": [last], "offset": 200, "has_more": False, "total": 201, "limit": 200}
+        with patch.object(self.cli, "show_page", create=True, side_effect=[first_page, last_page]) as show:
+            items = self.service.extract_iocs("older")["items"]
+            self.assertEqual(len(items), 202)  # Indicators plus the session/evidence IP.
+            file_hash = next(item for item in items if item["value"] == "af" * 32)
+            self.assertTrue(file_hash["evidence_ids"])
+
+            def approved_lookup(item):
+                pending = self.service.lookup_iocs("older", [item])
+                self.assertEqual(pending["status"], "approval_required")
+                show.assert_not_called()
+                result = self.service.approve(pending["approval"]["id"], True)
+                show.assert_called_once_with(run_dir, "indicators", limit=200, offset=0)
+                return result["results"]
+
+            show.reset_mock()
+            show.side_effect = None
+            show.return_value = {"items": [last], "offset": 0, "has_more": False, "total": 1, "limit": 200}
+            missing = approved_lookup(file_hash)
+            self.assertEqual(missing[0]["reason"], "reputation_not_stored")
+            self.assertEqual(self.service.audit.iocs("older"), missing)
+
+            # Current Rust stores reputation for network targets. Use a real domain for the stored report.
+            domain = next(item for item in items if item["value"] == "host-199.kernel.org")
+            show.reset_mock()
+            show.return_value["items"] = [{**rows[-1], "lookup_target": {"kind": "domain", "value": domain["value"]},
+                                           "reputation": {"last_analysis_stats": {"malicious": 3}, "fetched_at": 321}}]
+            saved = approved_lookup(domain)
+            self.assertEqual(saved[0]["data"]["malicious"], 3)
+            self.assertEqual(self.service.audit.iocs("older"), saved)
+
+            show.reset_mock()
+            del show.return_value["items"][0]["reputation"]
+            self.assertEqual(approved_lookup(domain)[0]["status"], "unavailable")
+            self.assertEqual(self.service.audit.iocs("older"), saved)
+        report = self.service.build_report("older", format="html")
+        html = unescape(Path(report["path"]).read_text(encoding="utf-8"))
+        self.assertIn('"source": "show_indicators"', html)
+        self.assertIn('"malicious": 3', html)
 
     def test_status_does_not_terminate_live_process(self):
         self.assertTrue(process_alive(os.getpid()))

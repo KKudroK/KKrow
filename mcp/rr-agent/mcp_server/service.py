@@ -1160,32 +1160,37 @@ class Service:
     IOC_VIEWS=("indicators","sessions","between")
 
     def extract_iocs(self,run_id):
-        """Public indicators of the whole run, not only of screens already viewed.
-
-        Before 12-01 this read only stored evidence, i.e. the shown pages
-        (10 rows of each screen the analyst had opened). Now every IOC view
-        is read whole here (rrudrok --all; never sent to the model), and the
-        indicators are stored as one evidence record so a later lookup can
-        only send values that were observed."""
-        from .ioc import extract_iocs, private_ips
+        """Collect public indicators from the whole run and previously viewed evidence."""
+        from .ioc import extract_iocs, indicator_pages, private_ips
         path=self._run(run_id)
-        found,scanned,failed,private=[],[],[],{}
+        found,scanned,failed,private=[],[],[],Counter()
         for view in self.IOC_VIEWS:
+            keys = set()
+            view_private = Counter()
             try:
-                raw=self.cli.show(path,view,limit=1,offset=0,all=True)
+                if view == "indicators" and callable(getattr(self.cli, "show_page", None)):
+                    pages = indicator_pages(self.cli, path)
+                else:
+                    pages = [self.cli.show(path, view, limit=1, offset=0, all=True)]
+                for page in pages:
+                    clean = redact(page, self.roots)
+                    keys.update((i["type"], i["value"]) for i in extract_iocs([{"id": view, "data": clean}]))
+                    view_private.update(private_ips(clean))
             except CLIError:
                 failed.append(view)
                 continue
             scanned.append(view)
-            clean=redact(raw,self.roots)
-            for item in extract_iocs([{"id":view,"data":clean}]):
-                field={"ip":"ip","domain":"domain"}.get(item["type"],item["type"])
-                found.append({"source_view":view,field:item["value"]})
-            for ip in private_ips(clean):
-                private[ip]=private.get(ip,0)+1
+            found.extend({"source_view": view, kind: value} for kind, value in sorted(keys))
+            private.update(view_private)
         if found:
-            evidence=shape(run_id,"ioc_scan",found,self.config.limits.result_bytes*4,self.roots,selector={"views":scanned})
-            self.audit.save_evidence(evidence)
+            # Keep later pages available for approval even when a single evidence record would truncate.
+            budget = self.config.limits.result_bytes * 4
+            row_bytes = max(len(canonical(row)) for row in found) + 1
+            batch_size = max(1, (budget - 1) // row_bytes)
+            for start in range(0, len(found), batch_size):
+                evidence = shape(run_id, "ioc_scan", found[start:start + batch_size], budget,
+                                 self.roots, selector={"views": scanned})
+                self.audit.save_evidence(evidence)
         items=extract_iocs(self.audit.evidence(run_id))
         return {"status":"ok","run_id":run_id,"items":items,"scanned":scanned,"failed":failed,
                 "private_ips":dict(sorted(private.items(),key=lambda kv:-kv[1])[:8]),"private_ip_count":len(private)}
@@ -1204,9 +1209,17 @@ class Service:
 
     def _lookup(self,p):
         from .ioc import IOCClient
-        result=IOCClient().lookup(p["items"])
+        result=IOCClient(self.cli, self._run(p["run_id"])).lookup(p["items"])
         result=redact(result,self.roots)
-        self.audit.save_iocs(p["run_id"],result)
+        # Check the existing record in the same write so concurrent sessions preserve a successful lookup.
+        with self.audit.connect() as db:
+            db.execute("""
+                INSERT INTO iocs(run_id, record) VALUES(?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET record = excluded.record
+                WHERE ? OR NOT EXISTS (
+                    SELECT 1 FROM json_each(iocs.record) WHERE json_extract(value, '$.status') = 'ok'
+                )
+            """, (p["run_id"], canonical(result).decode(), any(row["status"] == "ok" for row in result)))
         return {"status":"ok","results":result}
 
     def build_report(self,run_id,format="pdf",summary_text=""):

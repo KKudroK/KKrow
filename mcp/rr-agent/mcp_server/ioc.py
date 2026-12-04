@@ -1,20 +1,14 @@
-"""Extract public indicators and query reputation APIs without uploading files.
-
-The caller must obtain approval for the exact indicators and providers before
-calling ``lookup``. Extraction itself is entirely local. Credentials are read
-only from the process environment and never included in returned data.
-"""
+"""Extract observed public indicators and read their stored reputation through show."""
 from __future__ import annotations
 
 import ipaddress
-import json
-import os
 import re
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
+
+from .rrudrok_cli import CLIError
 
 
 _SECRET_KEY = re.compile(r"secret|token|password|credential|authorization|api[_-]?key|private[_-]?key", re.I)
@@ -31,16 +25,13 @@ _PRIVATE_SUFFIXES = (".local", ".internal", ".localhost", ".invalid", ".test", "
 # machine code of a function, a dossier): not file contents seen in memory.
 _REFERENCE_KEYS = frozenset({"technique", "techniques", "detail_sha256", "machine_code_sha256", "summary_sha256",
                              "catalog_sha256", "basis"})
-PROVIDERS = ("virustotal", "abuseipdb", "malwarebazaar")
-_KEY_NAMES = {"virustotal": "VIRUSTOTAL_API_KEY", "abuseipdb": "ABUSEIPDB_API_KEY", "malwarebazaar": "MALWAREBAZAAR_API_KEY"}
 
 
 def _public_ip(value: str) -> str | None:
     try:
-        address = ipaddress.ip_address(value.strip("[]"))
+        address = ipaddress.ip_address(value.strip().strip("[]"))
+        address = getattr(address, "ipv4_mapped", None) or address
         if address.is_global and not address.is_multicast and not address.is_reserved:
-            if getattr(address, "ipv4_mapped", None):
-                return _public_ip(str(address.ipv4_mapped))
             return str(address)
     except ValueError:
         pass
@@ -56,23 +47,32 @@ def _domain(value: str) -> str | None:
     return value if _DOMAIN.fullmatch(value) else None
 
 
-def normalize_item(item: Mapping[str, Any]) -> dict[str, str]:
-    """Validate every outbound value; reject extra paths, credentials and URLs."""
-    kind = item.get("type", item.get("kind"))
-    value = item.get("value")
+def _indicator_key(kind, value) -> tuple[str, str] | None:
     if not isinstance(value, str) or len(value) > 253:
-        raise ValueError("Invalid IOC value")
+        return None
     if kind == "ip":
         clean = _public_ip(value)
     elif kind == "domain":
         clean = _domain(value)
-    elif kind in {"md5", "sha1", "sha256"}:
+    elif kind in ("md5", "sha1", "sha256"):
         clean = value.lower() if re.fullmatch(r"[a-fA-F0-9]+", value) and _HASHES.get(len(value)) == kind else None
     else:
         clean = None
-    if not clean:
+    return (kind, clean) if clean else None
+
+
+def normalize_item(item: Mapping[str, Any]) -> dict[str, str]:
+    """Validate the requested public indicator and keep only its type and value."""
+    key = _indicator_key(item.get("type", item.get("kind")), item.get("value"))
+    if key is None:
         raise ValueError("IOC must be a public IP, public domain or valid file hash")
-    return {"type": str(kind), "value": clean}
+    return {"type": key[0], "value": key[1]}
+
+
+def _target_key(row):
+    target = row.get("lookup_target")
+    if isinstance(target, dict) and target.get("kind") in ("ip", "domain"):
+        return _indicator_key(target["kind"], target.get("value"))
 
 
 def private_ips(value: Any) -> list[str]:
@@ -105,16 +105,24 @@ def extract_iocs(evidence: list[dict]) -> list[dict]:
     found: dict[tuple[str, str], set[str]] = {}
 
     def add(kind: str, value: str, evidence_id: str) -> None:
-        try:
-            clean = normalize_item({"type": kind, "value": value})
-        except ValueError:
-            return
-        found.setdefault((clean["type"], clean["value"]), set()).add(evidence_id)
+        key = _indicator_key(kind, value)
+        if key:
+            found.setdefault(key, set()).add(evidence_id)
 
     def visit(node: Any, field: str, evidence_id: str) -> None:
         if _SECRET_KEY.search(field):
             return
         if isinstance(node, dict):
+            if "indicator_kind" in node and "indicator_value" in node:
+                target = _target_key(node)
+                if target:
+                    found.setdefault(target, set()).add(evidence_id)
+                kind, value = node["indicator_kind"], node["indicator_value"]
+                if kind == "url" and not target and isinstance(value, str) and "://" in value:
+                    visit(value, "url", evidence_id)
+                elif kind != "url":
+                    add(kind, value, evidence_id)
+                return
             for key, value in node.items():
                 if key not in _REFERENCE_KEYS:
                     visit(value, str(key), evidence_id)
@@ -126,7 +134,7 @@ def extract_iocs(evidence: list[dict]) -> list[dict]:
                 # Only a URL's host is an indicator. Credentials and query
                 # tokens may coincidentally contain public-looking IPs.
                 try:
-                    hostname = urllib.parse.urlsplit(node).hostname or ""
+                    hostname = urlsplit(node).hostname or ""
                 except ValueError:
                     return
                 add("ip", hostname, evidence_id)
@@ -149,87 +157,94 @@ def extract_iocs(evidence: list[dict]) -> list[dict]:
     return [{"type": kind, "value": value, "evidence_ids": sorted(ids)} for (kind, value), ids in sorted(found.items())]
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None  # Never forward API credentials to a redirected host.
+def indicator_pages(cli, run_dir):
+    """Yield each native indicators page once, advancing by the actual row count."""
+    offset = 0
+    while True:
+        page = cli.show_page(run_dir, "indicators", limit=200, offset=offset)
+        if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+            raise CLIError("show indicators returned an invalid page")
+        rows = page["items"]
+        has_more = page.get("has_more")
+        if page.get("offset") != offset or type(has_more) is not bool or (has_more and not rows):
+            raise CLIError("show indicators returned inconsistent pagination metadata")
+        yield rows
+        if not has_more:
+            return
+        offset += len(rows)
+
+
+@dataclass
+class _Observations:
+    count: int = 0
+    nodes: set[str] = field(default_factory=set)
+    pods: set[str] = field(default_factory=set)
+    reputation: dict | None = None
+    target: tuple[str, str] | None = None
+
+    def observe(self, row, target):
+        self.count += 1
+        if row.get("node_id"):
+            self.nodes.add(row["node_id"])
+        if row.get("pod_uid"):
+            self.pods.add(row["pod_uid"])
+        # Rust joins at most one stored report per normalized target.
+        if self.reputation is None and isinstance(row.get("reputation"), dict):
+            self.reputation = row["reputation"]
+            self.target = target
+
+    def result(self):
+        if not self.count:
+            return {"status": "not_found", "reason": "not_in_indicators"}
+        data = {"indicator_count": self.count, "nodes": sorted(self.nodes), "pods": sorted(self.pods)}
+        if self.reputation is None:
+            return {"status": "unavailable", "reason": "reputation_not_stored", "data": data,
+                    "error": "analysis.db에 이 지표의 평판이 없습니다. kkrow ioc search는 공개 IP와 도메인의 평판을 수집합니다."}
+        stats = self.reputation["last_analysis_stats"]
+        data.update(last_analysis_stats=stats, last_analysis_date=self.reputation.get("last_analysis_date"),
+                    fetched_at=self.reputation["fetched_at"],
+                    lookup_target={"kind": self.target[0], "value": self.target[1]} if self.target else None)
+        for name in ("malicious", "suspicious", "harmless", "undetected", "timeout"):
+            if name in stats:
+                data[name] = stats[name]
+        return {"status": "ok", "provider": "virustotal", "data": data}
 
 
 class IOCClient:
-    """Indicator-only reputation queries. No upload or sample download API exists."""
+    """Read the current run's observations and stored VirusTotal reports."""
 
-    def __init__(self, environ: Mapping[str, str] | None = None, *, timeout: float = 15, opener=None):
-        self._environ = os.environ if environ is None else environ
-        self.timeout = timeout
-        self._opener = opener or urllib.request.build_opener(_NoRedirect())
+    def __init__(self, cli=None, run_dir=None):
+        self.cli = cli
+        self.run_dir = run_dir
 
-    def available_providers(self) -> list[str]:
-        return [provider for provider in PROVIDERS if self._environ.get(_KEY_NAMES[provider])]
-
-    def lookup(self, items: list[dict], providers: list[str] | tuple[str, ...] | None = None) -> list[dict]:
+    def lookup(self, items: list[dict]) -> list[dict]:
         if len(items) > 100:
             raise ValueError("At most 100 indicators per approved lookup")
-        selected = list(providers) if providers is not None else ["virustotal"]
-        if not selected or len(selected) != len(set(selected)) or any(p not in PROVIDERS for p in selected):
-            raise ValueError("Unknown or duplicate IOC provider")
-        clean_items = [normalize_item(item) for item in items]
         results = []
-        for item in clean_items:
-            for provider in selected:
-                base = {"provider": provider, "item": item.copy()}
-                key = self._environ.get(_KEY_NAMES[provider])
-                if not key:
-                    results.append({**base, "status": "unavailable", "reason": "API key is not configured"})
-                    continue
-                request = self._request(provider, item, key)
-                if request is None:
-                    results.append({**base, "status": "unsupported"})
-                    continue
-                try:
-                    with self._opener.open(request, timeout=self.timeout) as response:
-                        payload = response.read(1024 * 1024 + 1)
-                    if len(payload) > 1024 * 1024:
-                        raise ValueError("oversized response")
-                    data = json.loads(payload)
-                    status, shaped = self._shape(provider, data)
-                    results.append({**base, "status": status, "data": shaped})
-                except urllib.error.HTTPError as exc:
-                    results.append({**base, "status": "not_found" if exc.code == 404 else "error", "http_status": exc.code})
-                except (OSError, ValueError, TypeError, KeyError):
-                    results.append({**base, "status": "error", "reason": "Reputation query failed"})
+        observations = {}
+        for requested in items:
+            item = normalize_item(requested)
+            kind, value = item["type"], item["value"]
+            results.append({"kind": kind, "value": value, "item": item,
+                            "source": "show_indicators", "provider": "show_indicators"})
+            observations[(kind, value)] = _Observations()
+        if not results:
+            return []
+        if self.cli is None or self.run_dir is None:
+            return [{**row, "status": "unavailable", "reason": "missing_run_context",
+                     "error": "저장된 평판을 읽으려면 CLI와 분석 결과 폴더가 필요합니다."} for row in results]
+
+        try:
+            for rows in indicator_pages(self.cli, self.run_dir):
+                for row in rows:
+                    target = _target_key(row)
+                    if target in observations:
+                        observations[target].observe(row, target)
+                    direct = _indicator_key(row["indicator_kind"], row["indicator_value"])
+                    if direct != target and direct in observations:
+                        observations[direct].observe(row, target)
+        except CLIError as exc:
+            return [{**row, "status": "error", "error": str(exc)} for row in results]
+        for row in results:
+            row.update(observations[(row["kind"], row["value"])].result())
         return results
-
-    @staticmethod
-    def _request(provider: str, item: dict[str, str], key: str):
-        kind, value = item["type"], item["value"]
-        if provider == "virustotal":
-            resource = "ip_addresses" if kind == "ip" else "domains" if kind == "domain" else "files"
-            return urllib.request.Request(f"https://www.virustotal.com/api/v3/{resource}/{urllib.parse.quote(value, safe='')}", headers={"x-apikey": key, "Accept": "application/json"})
-        if provider == "abuseipdb":
-            if kind != "ip":
-                return None
-            query = urllib.parse.urlencode({"ipAddress": value, "maxAgeInDays": 90})
-            return urllib.request.Request("https://api.abuseipdb.com/api/v2/check?" + query, headers={"Key": key, "Accept": "application/json"})
-        if kind not in {"md5", "sha1", "sha256"}:
-            return None
-        body = urllib.parse.urlencode({"query": "get_info", "hash": value}).encode("ascii")
-        return urllib.request.Request("https://mb-api.abuse.ch/api/v1/", data=body, headers={"Auth-Key": key, "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}, method="POST")
-
-    @staticmethod
-    def _shape(provider: str, data: Any) -> tuple[str, dict]:
-        if not isinstance(data, dict):
-            raise ValueError("Expected JSON object")
-        if provider == "virustotal":
-            attrs = data.get("data", {}).get("attributes", {})
-            keys = ("last_analysis_stats", "last_analysis_date", "reputation", "country", "as_owner", "type_description")
-            return "ok", {key: attrs[key] for key in keys if key in attrs}
-        if provider == "abuseipdb":
-            attrs = data.get("data", {})
-            keys = ("abuseConfidenceScore", "countryCode", "totalReports", "numDistinctUsers", "lastReportedAt", "isTor", "isWhitelisted")
-            return "ok", {key: attrs[key] for key in keys if key in attrs}
-        if data.get("query_status") == "hash_not_found":
-            return "not_found", {}
-        if data.get("query_status") != "ok":
-            return "error", {"query_status": str(data.get("query_status", "unknown"))[:80]}
-        rows = data.get("data", [])
-        keys = ("sha256_hash", "sha1_hash", "md5_hash", "signature", "file_type", "first_seen", "last_seen", "tags")
-        return "ok", {"matches": [{key: row[key] for key in keys if key in row} for row in rows[:10] if isinstance(row, dict)]}
