@@ -408,16 +408,6 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(match("drive-t1190-manual...", names)[0], self.LONG_RUN)
         self.assertEqual(match("drive-t1190…", names), (None, names))  # still ambiguous: ask
 
-    def test_pointed_ioc_limits_the_external_lookup(self):
-        agent = self.agent(decision(route="ioc", view="none", action="extract_iocs"),
-                           decision(route="ioc", view="none", action="lookup_iocs", refs=["#1"]))
-        agent.handle("/use w1-final")
-        agent.handle("공개 IP 뽑아 줘 (ioc)")
-        result = agent.handle("아까 그 IP 평판 조회해 봐")
-        self.assertEqual(result["status"], "approval_required")
-        sent = [args for name, args in self.service.calls if name == "lookup_iocs"][-1]
-        self.assertEqual([i["value"] for i in sent["items"]], ["203.0.113.7"])
-
     def test_approval_answer_does_not_repeat_the_question_in_history(self):
         agent = self.agent(decision(route="analyze", view="none", action="start_analysis", mentions={"case": "k3s-falco"}))
         agent.handle("k3s-falco 분석해")

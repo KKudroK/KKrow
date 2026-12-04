@@ -345,39 +345,46 @@ fn show_indicators_reads_saved_reputation_with_original_observations_and_paging(
 }
 
 #[test]
-fn external_rr_agent_reads_summary_and_pod_rows() {
+fn both_agent_profiles_read_compact_summary_and_pod_rows() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());
     let conn = Connection::open(dir.path().join("analysis.db")).unwrap();
     conn.execute("UPDATE pods SET target_count=2 WHERE pod_uid='pod-1'", [])
         .unwrap();
     drop(conn);
-    let read = |view: &[&str]| -> Value {
-        let out = Command::new(bin())
-            .env_remove("KKROW_JSON_PROFILE")
-            .env("RRUDROK_JSON_PROFILE", "rr-agent")
-            .args(["--json", "show", "--out"])
-            .arg(dir.path())
-            .args(["--limit", "1", "--offset", "0", "--all"])
-            .args(view)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap()
-    };
-    let rows = read(&["pods"]);
-    assert_eq!(rows.as_array().unwrap().len(), 1);
-    assert_eq!(rows[0]["pod_uid"], "pod-1");
-    assert_eq!(rows[0]["node_name"], "worker-1");
-    assert_eq!(rows[0]["target_dump_count"], 2);
-    assert_eq!(read(&["pod", "pod-1"])["pod"], rows[0]);
-    assert_eq!(read(&["summary"])["counts"]["nodes"], 1);
-    assert_eq!(read(&["fds"]), read(&["open-files"]));
-    assert_eq!(read(&["printk"]), read(&["log"]));
+    for (key, profile) in [
+        ("KKROW_JSON_PROFILE", "kk-agent"),
+        ("KKROW_JSON_PROFILE", "rr-agent"),
+        ("RRUDROK_JSON_PROFILE", "rr-agent"),
+    ] {
+        let read = |view: &[&str]| -> Value {
+            let out = Command::new(bin())
+                .env_remove("KKROW_JSON_PROFILE")
+                .env_remove("RRUDROK_JSON_PROFILE")
+                .env(key, profile)
+                .args(["--json", "show", "--out"])
+                .arg(dir.path())
+                .args(["--limit", "1", "--offset", "0", "--all"])
+                .args(view)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let rows = read(&["pods"]);
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["pod_uid"], "pod-1");
+        assert_eq!(rows[0]["node_name"], "worker-1");
+        assert_eq!(rows[0]["target_dump_count"], 2);
+        assert_eq!(read(&["pod", "pod-1"])["pod"], rows[0]);
+        assert_eq!(read(&["summary"])["counts"]["nodes"], 1);
+        assert_eq!(read(&["fds"]), read(&["open-files"]));
+        assert_eq!(read(&["printk"]), read(&["log"]));
+    }
     let output = Command::new(bin())
         .env("KKROW_JSON_PROFILE", "native")
         .env("RRUDROK_JSON_PROFILE", "rr-agent")
@@ -673,7 +680,7 @@ fn pod_dossier_uses_node_evidence_and_preserves_observation_counts() {
         cmd.env_remove("KKROW_JSON_PROFILE")
             .env_remove("RRUDROK_JSON_PROFILE");
         if agent {
-            cmd.env("KKROW_JSON_PROFILE", "rr-agent");
+            cmd.env("KKROW_JSON_PROFILE", "kk-agent");
         }
         let out = cmd
             .args(["--json", "show", "-o"])

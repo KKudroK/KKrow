@@ -133,12 +133,13 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("x" * 100, text)        # non-identity fields never enter
         self.assertNotIn("/data/private", text)
 
-    def test_ioc_only_explicit_and_app_approved(self):
+    def test_iocs_are_read_from_the_indicators_screen(self):
         self.agent.handle("/use run-one")
-        self.agent.handle("통신한 IP 보여 줘")
-        self.assertEqual(self.service.calls[-1][0], "get_result")
+        self.agent.handle("IOC 목록 보여 줘")
+        name, args = self.service.calls[-1]
+        self.assertEqual((name, args.get("view")), ("get_result", "indicators"))
         self.agent.handle("외부 IP 평판 조회해 봐")
-        self.assertEqual([x[0] for x in self.service.calls][-2:], ["extract_iocs", "lookup_iocs"])
+        self.assertFalse({"extract_iocs", "lookup_iocs"} & {x[0] for x in self.service.calls})
         self.assertEqual(self.service.approvals, [])
 
     def test_router_rejects_paths_commands_and_unknown_actions(self):
@@ -201,11 +202,12 @@ class AgentTests(unittest.TestCase):
             self.assertFalse(sent["stream"])
             self.assertEqual(sent["format"], {"type": "object"})
 
-    def test_langgraph_has_five_cells_when_installed(self):
+    def test_langgraph_has_four_cells_when_installed(self):
         if self.agent._graph is None:
             self.skipTest("LangGraph dependency is not installed")
         names = set(self.agent._graph.get_graph().nodes)
-        self.assertTrue({"route", "server", "analyze", "query", "ioc", "report", "application_approval"} <= names)
+        self.assertTrue({"route", "server", "analyze", "query", "report", "application_approval", "answer"} <= names)
+        self.assertNotIn("ioc", names)
 
     def test_offline_codeact_has_no_host_execution(self):
         self.agent.handle("/use run-one")

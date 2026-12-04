@@ -1,12 +1,12 @@
 # rrudrok + MCP
 
-Kubernetes에서 수집한 메모리를 내 컴퓨터에서 분석하고, 터미널에서 한국어로 질문할 수 있습니다. `rrudrok`이 파드의 프로세스 메모리와 노드의 커널 메모리를 읽어 `analysis.db`를 만듭니다. 대화 모드에서는 Ollama의 모델이 질문을 읽고, PC의 MCP가 분석 결과를 조회합니다. 모델은 PC나 서울 EC2에서 실행할 수 있습니다. 덤프와 DB를 읽는 본체는 Rust이고, 모델에 묻고 조회를 요청하는 `rr-agent`는 Python입니다. 답에 붙는 `E-…`는 그 답에 사용한 조회 기록의 번호입니다.
+Kubernetes에서 수집한 메모리를 내 컴퓨터에서 분석하고, 터미널에서 한국어로 질문할 수 있습니다. `rrudrok`이 파드의 프로세스 메모리와 노드의 커널 메모리를 읽어 `analysis.db`를 만듭니다. 대화 모드에서는 Ollama의 모델이 질문을 읽고, PC의 MCP가 분석 결과를 조회합니다. 모델은 PC나 서울 EC2에서 실행할 수 있습니다. 덤프와 DB를 읽는 본체는 Rust이고, 모델에 묻고 조회를 요청하는 `kk-agent`는 Python입니다. 답에 붙는 `E-…`는 그 답에 사용한 조회 기록의 번호입니다.
 
 ![rrudrok --mcp를 실제로 실행한 Windows 터미널. 하늘색 컨테이너 캐릭터 아래에서 질문을 입력할 수 있습니다.](docs/images/mcp_welcome.png)
 
 SSD에서 원본 덤프 18세트를 새로 분석하고, 이전 로컬 배포본에 한국어로 69회 질문했습니다. 기본 질문 54/54회, 여러 기록을 함께 묻는 질문 3/15회에서 원하는 답을 모두 확인했습니다. [측정 조건·그래프·질문별 결과](docs/benchmarks/local_ssd/README.md)
 
-모델이 서울 EC2에 있으면 서버를 켠 뒤 PC에서 `rrudrok mcp`를 실행합니다. 접속 권한이 있으면 자기 PC의 덤프를 열고 같은 모델에 질문할 수 있습니다. [AWS IAM 연결 설정과 서울 서버 측정값](docs/benchmarks/seoul_cpu/README.md)
+모델이 서울 EC2에 있으면 서버를 켠 뒤 PC에서 `kkrow mcp`를 실행합니다. 접속 권한이 있으면 자기 PC의 덤프를 열고 같은 모델에 질문할 수 있습니다. [AWS IAM 연결 설정과 서울 서버 측정값](docs/benchmarks/seoul_cpu/README.md)
 
 [RS07 S3 실습 · 원본 덤프부터 빌드 파드와 결제 DB 통신 조사까지](docs/rs07_investigation.md)
 
@@ -15,23 +15,23 @@ SSD에서 원본 덤프 18세트를 새로 분석하고, 이전 로컬 배포본
 Rust와 Python 3.11 이상이 필요합니다. 저장소 루트에서 아래 명령을 실행하세요. Python 가상환경을 쓴다면 먼저 활성화하세요. 아래 명령은 모델도 같은 컴퓨터에서 실행할 때 사용합니다. 서울 EC2의 모델을 쓰는 경우에는 PC에 CLI와 Python 패키지를 설치한 뒤 위의 AWS 연결 설정을 따르세요.
 
 ```sh
-cargo install --locked --path crates/rrudrok-cli
-python -m pip install ./mcp/rr-agent
+cargo install --locked --path crates/kkrow-cli
+python -m pip install ./mcp/kk-agent
 ollama pull gpt-oss:20b
-rrudrok --mcp
+kkrow --mcp
 ```
 
-Ollama가 꺼져 있으면 별도 터미널에서 `ollama serve`를 실행하세요. 처음 모델을 받을 때는 인터넷 연결이 필요합니다. 덤프 분석과 질문 응답은 로컬에서 진행합니다. 여러 기록을 비교할 때는 모델이 짧은 조회·계산 코드를 만들어 Docker 안에서 실행할 수 있습니다. 이 기능을 CodeAct라고 합니다. 저장소 루트에서 `docker build -t rr-codeact-runner:1 mcp/rr-agent/sandbox`로 실행 환경을 준비하세요. [MCP 설치 안내](mcp/rr-agent/README.md)
+Ollama가 꺼져 있으면 별도 터미널에서 `ollama serve`를 실행하세요. 처음 모델을 받을 때는 인터넷 연결이 필요합니다. 덤프 분석과 질문 응답은 로컬에서 진행합니다. 여러 기록을 비교할 때는 모델이 짧은 조회·계산 코드를 만들어 Docker 안에서 실행할 수 있습니다. 이 기능을 CodeAct라고 합니다. 저장소 루트에서 `docker build -t rr-codeact-runner:1 mcp/kk-agent/sandbox`로 실행 환경을 준비하세요. [MCP 설치 안내](mcp/kk-agent/README.md)
 
 ### 원본 덤프에서 시작하기
 
 1. `rrudrok init case.json`으로 입력 목록을 만들고, 노드별 커널 덤프·커널 심볼(ISF)·파드 수집 기록과 Core 위치를 채웁니다. 아래에 두 노드 예시가 있습니다.
-2. `rrudrok --mcp`를 열고 자연어로 분석을 요청합니다. 대상이 정해졌으면 **r7 분석해줘**, 파일을 직접 고르려면 **분석 시작해**처럼 입력합니다. 짧은 이름은 현재 덤프 목록에서 찾습니다. 같은 번호의 수집본이 여러 개면 이름 전체를 확인합니다.
+2. `kkrow --mcp`를 열고 자연어로 분석을 요청합니다. 대상이 정해졌으면 **r7 분석해줘**, 파일을 직접 고르려면 **분석 시작해**처럼 입력합니다. 짧은 이름은 현재 덤프 목록에서 찾습니다. 같은 번호의 수집본이 여러 개면 이름 전체를 확인합니다.
 3. `dump>`에 새 수집본의 `case.json` 경로 또는 그 파일이 들어 있는 폴더를 입력합니다. 현재 폴더는 `.`으로 선택할 수 있습니다. 찾은 덤프 이름을 보려면 `/list`를 입력하세요.
 4. 승인 화면에서 덤프 이름과 입력 검사 결과를 확인하고 `y`를 입력하세요. PC에서 `rrudrok analyze`가 실행되고 새 결과 폴더가 생깁니다. 같은 입력의 분석이 이미 진행 중이면 그 작업을 이어 봅니다. 이전 완료 결과를 열 때는 `/use RUN_ID`를 사용하세요.
 5. 같은 대화에서 **전체 요약을 보여줘**라고 물어보세요. 분석 중에 입력해도 질문을 보관하고, 해당 분석이 끝나면 새 결과로 답합니다. 기다리던 질문은 `Ctrl+C`로 취소할 수 있습니다.
 
-입력 파일을 이미 알고 있다면 `rrudrok --mcp --case ./case.json`으로 열고 **분석 시작해**라고 입력해도 됩니다.
+입력 파일을 이미 알고 있다면 `kkrow --mcp --case ./case.json`으로 열고 **분석 시작해**라고 입력해도 됩니다.
 
 **RS01 S3로 해 보기.** 대화창에 `r1 분석해줘`를 입력하고 승인 화면에서 `rs01_s3`를 확인하세요. `y`를 입력하고 완료 알림이 오면 다음 질문을 한 줄씩 입력합니다.
 
@@ -59,7 +59,7 @@ max_parallel_nodes = 1
 
 값을 생략하면 사용 가능한 메모리로 동시에 읽을 노드 수를 정합니다. 대화창에서 승인한 분석에 이 설정을 적용합니다. `rrudrok analyze`를 직접 실행할 때는 환경변수 `RRUDROK_NODE_BATCH_SIZE=1`로 같은 방식을 선택할 수 있습니다.
 
-rrudrok만 쓰는 Ollama 서버라면 설정 파일의 `[memory]`에 `dedicated_ollama = true`를 지정할 수 있습니다. 그러면 메모리가 부족할 때 이 대화가 올린 모델을 잠시 내리고, 다음 질문에서 같은 모델을 다시 올립니다. 공유 서버의 기본값은 `false`입니다. [설정 예시](mcp/rr-agent/config.toml) · [로컬 SSD 실측](docs/benchmarks/local_ssd/memory_guard.md)
+rrudrok만 쓰는 Ollama 서버라면 설정 파일의 `[memory]`에 `dedicated_ollama = true`를 지정할 수 있습니다. 그러면 메모리가 부족할 때 이 대화가 올린 모델을 잠시 내리고, 다음 질문에서 같은 모델을 다시 올립니다. 공유 서버의 기본값은 `false`입니다. [설정 예시](mcp/kk-agent/config.toml) · [로컬 SSD 실측](docs/benchmarks/local_ssd/memory_guard.md)
 
 ### 저장한 분석 결과 다시 열기
 
@@ -71,17 +71,17 @@ path = "./result"
 ```
 
 ```sh
-rrudrok --mcp --run sample
-rrudrok --mcp --run sample --once "이 덤프의 전체 요약을 보여줘" --json
+kkrow --mcp --run sample
+kkrow --mcp --run sample --once "이 덤프의 전체 요약을 보여줘" --json
 ```
 
-기본 설정은 첫 실행 때 Windows의 `%LOCALAPPDATA%/rrudrok/mcp.toml`, Linux의 `~/.config/rrudrok/mcp.toml`에 생깁니다. Linux에서 `XDG_CONFIG_HOME`을 지정하면 그 위치를 씁니다. 다른 설정 파일은 `--config FILE`로 엽니다. Python 환경을 매번 활성화하지 않으려면 설정의 `[paths]` 아래 `agent`에 설치한 `rr-agent` 실행 파일 경로를 적으세요. 환경변수 `RRUDROK_MCP_AGENT`를 지정하면 그 값을 우선합니다.
+기본 설정은 첫 실행 때 Windows의 `%LOCALAPPDATA%/kkrow/mcp.toml`, Linux의 `~/.config/kkrow/mcp.toml`에 생깁니다. Linux에서 `XDG_CONFIG_HOME`을 지정하면 그 위치를 씁니다. 다른 설정 파일은 `--config FILE`로 엽니다. Python 환경을 매번 활성화하지 않으려면 설정의 `[paths]` 아래 `agent`에 설치한 `kk-agent` 실행 파일 경로를 적으세요. 환경변수 `KKROW_MCP_AGENT`를 지정하면 그 값을 우선합니다. 경로를 지정하지 않으면 `kk-agent`를 먼저 찾고, 없으면 `rr-agent`를 실행합니다.
 
 대화 중 `/`를 입력하면 명령 목록이 열립니다. `/case`는 원본 입력, `/use`는 저장한 결과, `/pod`는 조사할 파드를 선택합니다. `/clear`는 대화의 선택과 근거를 비우고, `/quit`은 대화를 끝냅니다. 시작하면 14칸·4줄짜리 캐릭터가 바로 나옵니다. Windows에서는 콘솔의 색상 지원을 확인해 하늘색으로 그리고, 색상을 끈 터미널에서는 선으로 그립니다.
 
 “Go 객체에 연결된 소켓은 몇 개인가요?”라고 물으면 같은 노드와 같은 수집 대상에서 객체와 소켓이 연결된 기록 수를 보여줍니다. 같은 소켓에 여러 객체가 연결될 수 있습니다. 직접 조회할 때는 `rrudrok show bindings --out RESULT --runtime go --resource-kind socket --object-backed --json`을 실행하세요.
 
-통합한 원본은 [rrudrok 1536811](https://github.com/KKudroK/rrudrok/commit/1536811ffeea07689745fa5e954e0ed3a913b514)과 [KKudrokMCP 7b86f68](https://github.com/KKudroK/KKudrokMCP/commit/7b86f687def7b2172a91504af55cb21c4a55a134)입니다.
+통합한 원본은 [rrudrok 1536811](https://github.com/KKudroK/rrudrok/commit/1536811ffeea07689745fa5e954e0ed3a913b514)과 [KKudrokMCP dc41225](https://github.com/KKudroK/KKudrokMCP/commit/dc41225829a83cf9d4ed0047d24754dc87ae0aa3)입니다.
 
 ---
 
@@ -274,9 +274,9 @@ rrudrok show indicators --kind ip
 - **웹 대시보드 (`kkudrok_GUI`)**: `analyze`가 생성한 결과 디렉터리(`analysis.db` 포함)를 그대로 `kkudrok_GUI`에 넘겨 Workload Relation, Provenance Graph, CFG, Network, Indicators 화면에서 시각적으로 조사할 수 있습니다.
 - **MCP 연동 (`KKudrokMCP`)**:
   - 지원하는 모든 `show` 명령, 필터, 스키마 대응표는 결과 디렉터리 없이 `rrudrok show capabilities --json`으로 조회할 수 있습니다.
-  - 외부 `rr-agent`(KKudrokMCP)와 함께 실행할 때는 환경 변수 `RRUDROK_JSON_PROFILE=rr-agent`를 설정합니다.
-    - PowerShell: `$env:RRUDROK_JSON_PROFILE = 'rr-agent'`
-    - Linux/macOS: `RRUDROK_JSON_PROFILE=rr-agent rr-agent --config ./config.toml --mcp`
+  - `kk-agent`는 조회할 때 간단한 JSON 형식을 자동으로 선택합니다. `kkrow show`로 같은 형식을 보려면 `KKROW_JSON_PROFILE`에 `kk-agent` 또는 `rr-agent`를 넣으세요.
+    - PowerShell: `$env:KKROW_JSON_PROFILE = 'kk-agent'`
+    - Linux/macOS: `KKROW_JSON_PROFILE=kk-agent kkrow show capabilities --json`
 
 ---
 

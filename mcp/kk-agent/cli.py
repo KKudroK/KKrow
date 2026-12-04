@@ -185,7 +185,7 @@ class Progress:
 
 
     def start(self):
-        threading.Thread(target=self.heartbeat, name="rr-agent-progress", daemon=True).start()
+        threading.Thread(target=self.heartbeat, name="kk-agent-progress", daemon=True).start()
         return self
 
 
@@ -285,7 +285,7 @@ def _pick_case(agent, request, read):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="kkrow 로컬 대화형 조사 에이전트")
+    parser = argparse.ArgumentParser(prog="kk-agent", description="kkrow의 메모리 분석 결과를 대화로 조회합니다.")
     parser.add_argument("--config", type=Path, default=Path.cwd()/"config.toml")
     parser.add_argument("--once", help="질문 하나를 실행하고 종료; 승인 작업은 대기 상태로만 표시")
     parser.add_argument("--offline", action="store_true", help="Ollama 없이 고정 경로와 앱 흐름만 확인")
@@ -408,10 +408,10 @@ def _run(args, resources):
     except ImportError:
         output_context = nullcontext()
     with output_context:
-        monitor_thread = threading.Thread(target=monitor, name="rr-agent-jobs", daemon=True)
+        monitor_thread = threading.Thread(target=monitor, name="kk-agent-jobs", daemon=True)
         monitor_thread.start()
         if not args.offline:
-            threading.Thread(target=_warm_up, args=(agent, gate, stopped), name="rr-agent-warmup", daemon=True).start()
+            threading.Thread(target=_warm_up, args=(agent, gate, stopped), name="kk-agent-warmup", daemon=True).start()
         try:
             while True:
                 try:

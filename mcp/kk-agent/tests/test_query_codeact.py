@@ -159,7 +159,7 @@ class CodeActTests(unittest.TestCase):
         service.call.assert_not_called()
         prompt = model.calls[0][0][0]["content"]
         self.assertIn("never import them", prompt)
-        self.assertIn("extract_iocs() accepts no positional arguments", prompt)
+        self.assertIn("get_result(view='indicators')", prompt)
         feedback = json.loads(model.calls[1][0][-1]["content"].split(": ", 1)[1])
         self.assertEqual(feedback["trusted_execution"]["status"], "error")
         self.assertIn("predefined Python globals", feedback["trusted_guidance"])
@@ -194,7 +194,7 @@ class CodeActTests(unittest.TestCase):
         self.assertLessEqual(len(feedback["observation"].encode("utf-8")), 1600)
         self.assertTrue(feedback["observation_truncated"])
         self.assertEqual(feedback["trusted_execution"]["status"], "error")
-        self.assertIn("extract_iocs() accepts no positional", feedback["trusted_guidance"])
+        self.assertIn("IOCs are rows of the indicators view", feedback["trusted_guidance"])
 
     def test_invalid_citation_gets_one_bounded_repair_after_real_query(self):
         agent, model, _ = self.make_agent([code(), final(f"Confirmed HIGH [{EVIDENCE_ID}]"), final()])

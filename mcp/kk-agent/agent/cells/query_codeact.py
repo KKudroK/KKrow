@@ -66,7 +66,7 @@ def _feedback_message(result, shaped, *, run_id=None):
     observation = json.dumps({"tool_results": shaped["tool_results"], "output": shaped.get("output", "")}, ensure_ascii=False)
     feedback = {
         "trusted_execution": {"status": shaped.get("status"), "error": bounded_text(str(shaped.get("error") or ""), 200)},
-        "trusted_guidance": "get_result, find_rows, extract_iocs, get_evidence are predefined Python globals. Call them directly; do not import them. extract_iocs() accepts no positional arguments. get_result shows only a first page; use find_rows to search every row.",
+        "trusted_guidance": "get_result, find_rows, get_evidence are predefined Python globals. Call them directly; do not import them. get_result shows only a first page; use find_rows to search every row. IOCs are rows of the indicators view.",
         # The data was sanitized before JSON serialization. Do not reinterpret
         # escaped newlines in a traceback as Windows paths (e.g. 'k:\\n...').
         "observation": observation.encode("utf-8")[:1600].decode("utf-8", errors="ignore"),
@@ -111,14 +111,14 @@ def run(agent, decision, seed=None):
         "After observing evidence, return code again or a short final facts selection. "
         "Available functions: get_result(view='summary', limit=3, pod='namespace/pod'), "
         "find_rows(view, where={'comm': 'httpd'}, fields=['host_pid','path'], limit=20, kind=..., section=...), "
-        "extract_iocs(), get_evidence(evidence_id=None). The current run is inserted by the app; "
-        "These four helpers already exist in Python globals: call them directly, never import them. "
+        "get_evidence(evidence_id=None). The current run is inserted by the app; "
+        "These three helpers already exist in Python globals: call them directly, never import them. "
+        "IOCs (IP, domain, URL, SHA-256) are rows of get_result(view='indicators') or find_rows('indicators', ...). "
         "get_result returns only the FIRST PAGE of a view; never conclude that something is absent from it. "
         "find_rows searches a bounded declared scope and returns matched, scanned, and complete. An incomplete search cannot prove zero or a total. "
         "Follow validated values between views; include node_id when following a PID. where matches text by substring unless the field is typed; "
         "a dotted field such as 'process.host_pid' reads "
         "inside a row (pod section=tree rows keep the pid in process.host_pid). "
-        "extract_iocs() accepts no positional arguments. "
         "Selectors are direct keyword arguments such as pod, query, kind, section, and option. "
         "option is a list of up to two option names from that view's manual, for example option=['filters'] for sockets. "
         "There is no filters argument or selector dictionary. Do not pass a run ID positionally. Views and selectors are in the "
@@ -227,7 +227,7 @@ def run(agent, decision, seed=None):
         iteration_tools = []
 
         def relay(name, args):
-            if name not in ("get_result", "find_rows", "extract_iocs", "get_evidence") or args.get("run_id") != run_id:
+            if name not in ("get_result", "find_rows", "get_evidence") or args.get("run_id") != run_id:
                 raise ValueError("CodeAct attempted an out-of-scope tool")
             if pod and name in ("get_result", "find_rows"):
                 if args.get("view") not in POD_VIEWS and args.get("view") != "pod":
@@ -235,8 +235,6 @@ def run(agent, decision, seed=None):
                 if args.get("pod") not in (None, pod, scope.get("pod")):
                     return {"status": "error", "error": "Query Pod conflicts with the selected Pod"}
                 args = {**args, "pod": pod}
-            if pod and name == "extract_iocs":
-                return {"status": "error", "error": "Run-wide IOC extraction cannot be scoped to the selected Pod"}
             observed = agent.call(name, args)
             if pod and name == "get_evidence" and observed.get("status") == "ok":
                 observed = {**observed, "evidence": [row for row in observed.get("evidence") or []

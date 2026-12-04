@@ -805,7 +805,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
         ShowView::Summary => {
             validate_global_filters(cmd, "summary", &[])?;
             let item = reader.summary()?;
-            if json_out && crate::rr_agent_json::enabled() {
+            if json_out && crate::agent_json::enabled() {
                 let mut result = serde_json::to_value(&item)?;
                 result["counts"]["nodes"] = json!(item.total_nodes);
                 result["counts"]["pods"] = json!(item.unique_pods);
@@ -886,12 +886,12 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
         ShowView::Pods { namespace, state } => {
             validate_global_filters(cmd, "pods", &["--node", "--pod"])?;
             let page = reader.pods(&filter, namespace.as_deref(), state.as_deref())?;
-            if json_out && crate::rr_agent_json::enabled() {
-                let names = crate::rr_agent_json::node_names(&reader)?;
+            if json_out && crate::agent_json::enabled() {
+                let names = crate::agent_json::node_names(&reader)?;
                 let rows = page
                     .items
                     .iter()
-                    .map(|pod| crate::rr_agent_json::pod(pod, &names))
+                    .map(|pod| crate::agent_json::pod(pod, &names))
                     .collect::<Result<Vec<_>>>()?;
                 render::emit_item_json("pods/v1", &rows)?;
             } else if json_out {
@@ -907,10 +907,10 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
         ShowView::Pod { selector } => {
             validate_global_filters(cmd, "pod", &["--node"])?;
             let item = reader.pod_dossier(cmd.node.as_deref(), selector)?;
-            if json_out && crate::rr_agent_json::enabled() {
-                let names = crate::rr_agent_json::node_names(&reader)?;
+            if json_out && crate::agent_json::enabled() {
+                let names = crate::agent_json::node_names(&reader)?;
                 let mut result = serde_json::to_value(&item)?;
-                result["pod"] = crate::rr_agent_json::pod(&item.pod, &names)?;
+                result["pod"] = crate::agent_json::pod(&item.pod, &names)?;
                 render::emit_item_json("pod_dossier/v1", &result)?;
             } else if json_out {
                 render::emit_item_json("pod_dossier/v1", &item)?;

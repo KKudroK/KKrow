@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rr-agent"
+name = "kk-agent"
 version = "0.1.0"
-description = "Local, evidence-grounded conversational front end for rrudrok"
+description = "Local, evidence-grounded conversational front end for kkrow"
 requires-python = ">=3.11"
 dependencies = ["prompt-toolkit>=3.0,<4", "langgraph>=1,<2", "mcp>=1.20,<2", "reportlab>=4,<5", "jinja2>=3.1,<4"]
 
@@ -13,7 +13,9 @@ dependencies = ["prompt-toolkit>=3.0,<4", "langgraph>=1,<2", "mcp>=1.20,<2", "re
 test = ["pypdf>=5"]
 
 [project.scripts]
+kk-agent = "cli:main"
 rr-agent = "cli:main"
+kk-agent-mcp = "mcp_server.server:main"
 rr-agent-mcp = "mcp_server.server:main"
 
 [tool.setuptools]

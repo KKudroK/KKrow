@@ -202,28 +202,32 @@
       "id": "I01",
       "question": "외부랑 통신한 IP 평판 조회해 봐",
       "expected": {
-        "route": "ioc"
+        "route": "query",
+        "view": "indicators"
       }
     },
     {
       "id": "I02",
       "question": "찾은 파일 해시를 외부 IOC 서비스에 조회해 줘",
       "expected": {
-        "route": "ioc"
+        "route": "query",
+        "view": "indicators"
       }
     },
     {
       "id": "I03",
       "question": "관측된 도메인 reputation을 확인해 줘",
       "expected": {
-        "route": "ioc"
+        "route": "query",
+        "view": "indicators"
       }
     },
     {
       "id": "I04",
       "question": "공개 IP만 골라 외부 평판을 확인해 줘",
       "expected": {
-        "route": "ioc"
+        "route": "query",
+        "view": "indicators"
       }
     },
     {
@@ -490,7 +494,8 @@
         }
       },
       "expected": {
-        "route": "ioc",
+        "route": "query",
+        "view": "indicators",
         "refs": [
           "#1"
         ]

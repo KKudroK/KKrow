@@ -124,7 +124,7 @@ pub fn emit_list_json<T: Serialize>(
     page: &Page<T>,
     filters: Value,
 ) -> anyhow::Result<()> {
-    if crate::rr_agent_json::enabled() {
+    if crate::agent_json::enabled() {
         println!("{}", serde_json::to_string(&page.items)?);
         return Ok(());
     }
@@ -142,7 +142,7 @@ pub fn emit_list_json<T: Serialize>(
 }
 
 pub fn emit_item_json<T: Serialize>(schema: &str, item: &T) -> anyhow::Result<()> {
-    if crate::rr_agent_json::enabled() {
+    if crate::agent_json::enabled() {
         println!("{}", serde_json::to_string(item)?);
         return Ok(());
     }
@@ -156,7 +156,7 @@ pub fn emit_item_json<T: Serialize>(schema: &str, item: &T) -> anyhow::Result<()
 
 pub fn emit_error(json_out: bool, code: &str, message: &str, hint: Option<&str>) {
     if json_out {
-        if crate::rr_agent_json::enabled() {
+        if crate::agent_json::enabled() {
             eprintln!("error [{code}]: {message}");
         }
         let payload = json!({

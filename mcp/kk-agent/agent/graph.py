@@ -113,7 +113,7 @@ class InvestigationAgent:
         graph.add_node("application_approval", approve)
         graph.add_node("answer", answer)
         graph.add_edge(START, "route")
-        routes = ("server", "analyze", "query", "ioc", "report")
+        routes = ("server", "analyze", "query", "report")
         for cell in routes:
             graph.add_node(cell, execute_cell)
             graph.add_conditional_edges(cell, lambda state: "application_approval" if state["result"].get("status") == "approval_required" else "answer",
@@ -321,18 +321,15 @@ class InvestigationAgent:
             if candidate == "":
                 result["clarification_kind"] = "code_unit"
             return decision, result
-        if decision.route == "ioc" and not re.search(r"평판|reputation|ioc|외부.*조회|lookup", question, re.I):
-            return decision, {"status": "clarification", "message": "외부 평판 조회를 원하시는지 명시해 주세요. 전송할 지표는 승인 전에 보여드립니다."}
         if decision.route == "report" and not re.search(r"보고서|리포트|\breport\b(?!-api)|pdf|html", question, re.I):
             return decision, {"status": "clarification", "message": "보고서 생성이 필요하면 PDF 또는 HTML 보고서를 요청해 주세요."}
         # Names and #refs are decided here, by code, against real lists.
         return resolve(self, decision)
 
     def _execute_cell(self, decision):
-        from .cells import analyze, ioc, query, report, server
+        from .cells import analyze, query, report, server
         # The query cell grounds the router's proposed reads against resolved targets.
-        handler = {"server": server, "analyze": analyze, "ioc": ioc, "report": report,
-                   "query": query}[decision.route]
+        handler = {"server": server, "analyze": analyze, "report": report, "query": query}[decision.route]
         # The answer node turns every cell result into the analyst-facing text.
         return handler.run(self, decision)
 

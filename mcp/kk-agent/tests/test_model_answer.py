@@ -39,6 +39,16 @@ class CheckedAnswerTests(unittest.TestCase):
         self.assertEqual(checked_answer("198.51.100.77로 유출했습니다.", SCREEN, "q"), (None, 1))
         self.assertEqual(checked_answer("소켓 6건 [E-a746650426977789]", SCREEN, "q"), (None, 1))
 
+    def test_a_list_item_keeps_its_number_or_goes_whole(self):
+        text = "통신 6건입니다.\n1. compute-worker pid 6190\n2. compute-worker pid 9999\n3. compute-worker pid 6262"
+        self.assertEqual(checked_answer(text, SCREEN, "q"),
+                         ("통신 6건입니다.\n1. compute-worker pid 6190\n3. compute-worker pid 6262", 1))
+
+    def test_unicode_dashes_in_names_are_plain_dashes(self):
+        text = "compute\u2011worker pid 6190이 storefront\u2011gateway\u20116dc6bf7df8\u2011mpbfp에 있습니다."
+        self.assertEqual(checked_answer(text, SCREEN, "q"),
+                         ("compute-worker pid 6190이 storefront-gateway-6dc6bf7df8-mpbfp에 있습니다.", 0))
+
     def test_nothing_is_none(self):
         self.assertEqual(checked_answer("", SCREEN, "q"), (None, 0))
         self.assertEqual(checked_answer(None, SCREEN, "q"), (None, 0))
@@ -137,11 +147,12 @@ class ModelAnswerTests(unittest.TestCase):
         env = envelope("activities", 24, data=first, run_id="rs01-s3",
                        selector={"pod": "pod:payment", "limit": 10, "offset": 0})
         model = Model({"answer": "", "more": [1]}, {"answer": "proc12가 45.9.150.12:80으로 보냈습니다.", "more": []})
-        answer, extra = self.answer(make_agent(model, calls=calls), {"status": "ok", "evidence": [env]})
+        answer, extra = self.answer(make_agent(model, calls=calls), {"status": "ok", "evidence": [env]},
+                                    question="payment 파드 행위 전부 보여 줘")
         self.assertEqual(answer, "proc12가 45.9.150.12:80으로 보냈습니다.")
         self.assertEqual(calls, [("get_result", {"run_id": "rs01-s3", "view": "activities", "pod": "pod:payment",
                                                  "limit": 10, "offset": 10})])
-        self.assertIn("추가 행 11~20번째 (전체 24건, 화면 1)", extra)
+        self.assertIn("추가 행 11~20번째 (전체 24건 중 20건 봄, 화면 1)", extra)
         self.assertIn("proc12", extra)
         second, schema = model.seen[1]
         self.assertEqual(second[-2]["role"], "assistant")
@@ -154,7 +165,8 @@ class ModelAnswerTests(unittest.TestCase):
         env = envelope("activities", 24, data=[activity(i) for i in range(1, 11)], run_id="rs01-s3",
                        selector={"where": {"object": "45.9.150"}, "fields": [], "limit": 10})
         model = Model({"answer": "", "more": [1]}, {"answer": "proc11도 있습니다.", "more": []})
-        answer, extra = self.answer(make_agent(model, calls=calls), {"status": "ok", "evidence": [env]})
+        answer, extra = self.answer(make_agent(model, calls=calls), {"status": "ok", "evidence": [env]},
+                                    question="45.9.150으로 보낸 행위 모두 찾아 줘")
         self.assertEqual(calls[0][0], "find_rows")
         self.assertEqual(calls[0][1]["limit"], 20)
         self.assertNotIn("fields", calls[0][1])
@@ -167,10 +179,29 @@ class ModelAnswerTests(unittest.TestCase):
                        selector={"limit": 10, "offset": 0})
         agent = make_agent(Model({"answer": "", "more": [1]}, {"answer": "본 행으로는 소켓 6건입니다."}), calls=[])
         agent.call = lambda name, args: {"status": "error"}
-        self.assertEqual(self.answer(agent, {"status": "ok", "evidence": [env]}), ("본 행으로는 소켓 6건입니다.", ""))
+        self.assertEqual(self.answer(agent, {"status": "ok", "evidence": [env]}, question="행위 전부 보여 줘"),
+                         ("본 행으로는 소켓 6건입니다.", ""))
         last, schema = agent.model.seen[1]
         self.assertIn("추가 행을 가져오지 못했습니다", last[-1]["content"])
         self.assertNotIn("more", schema["properties"])
+
+
+class MoreRowsGateTests(unittest.TestCase):
+    def env(self):
+        return envelope("activities", 24, data=[activity(i) for i in range(1, 11)], run_id="rs01-s3",
+                        selector={"limit": 10, "offset": 0})
+
+    def test_a_list_question_is_answered_from_the_visible_rows(self):
+        model = Model({"answer": "소켓 6건입니다."})
+        AnswerNode(make_agent(model, calls=[]))._model_answer("파드 목록 보여 줘", {"status": "ok", "evidence": [self.env()]}, SCREEN)
+        self.assertNotIn("more", model.seen[0][1]["properties"])
+
+    def test_an_answer_written_with_more_is_kept_and_no_rows_are_read(self):
+        calls = []
+        model = Model({"answer": "소켓 6건입니다.", "more": [1]})
+        got = AnswerNode(make_agent(model, calls=calls))._model_answer(
+            "행위 전부 보여 줘", {"status": "ok", "evidence": [self.env()]}, SCREEN)
+        self.assertEqual((got, calls, len(model.seen)), (("소켓 6건입니다.", ""), [], 1))
 
 
 class EveryQuestionTests(unittest.TestCase):
@@ -201,6 +232,13 @@ class EveryQuestionTests(unittest.TestCase):
         (text, _), _ = self.compose({"status": "error", "error": "rrudrok timed out"},
                                     {"answer": "조회가 끝나지 않았습니다. 범위를 좁혀 다시 물어봐 주세요."})
         self.assertTrue(text.startswith("조회가 끝나지 않았습니다."))
+
+    def test_a_what_kind_of_function_question_asks_for_the_role_first(self):
+        result = {"status": "ok", "answer_mode": "code_followup", "code_question": "purpose",
+                  "message": "main.main [E-0123456789abcdef]\n호출하는 함수: net.DialTimeout\n문자열: \"198.51.100.77:3333\""}
+        (text, _), model = self.compose(result, {"answer": "이 함수는 198.51.100.77:3333에 접속하는 함수로 해석됩니다."})
+        self.assertIn("'이 함수는 ~하는 함수로 해석됩니다'", "\n".join(m["content"] for m in model.seen[0][0]))
+        self.assertTrue(text.startswith("이 함수는 198.51.100.77:3333에 접속하는 함수로 해석됩니다."))
 
     def test_cli_commands_and_model_errors_do_not_call_the_model(self):
         (text, _), model = self.compose({"status": "ok", "message": "run 선택: rs01-s3", "command": True})

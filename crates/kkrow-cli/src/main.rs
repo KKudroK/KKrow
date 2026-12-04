@@ -1,11 +1,11 @@
 //! Command-line entrypoint for `kkrow` (`init`, `use`, `analyze`, `show`, `ioc`, `mcp`).
 
+mod agent_json;
 mod analysis_progress;
 mod ioc;
 mod mcp;
 mod progress_view;
 mod render;
-mod rr_agent_json;
 mod show;
 mod terminal;
 mod workspace;

@@ -54,10 +54,6 @@ def main():
         arguments.setdefault("run_id", run_id)
         return call("find_rows", arguments)
 
-    def extract_iocs(**arguments):
-        arguments.setdefault("run_id", run_id)
-        return call("extract_iocs", arguments)
-
     def get_evidence(evidence_id=None, **arguments):
         if evidence_id is not None:
             arguments["evidence_id"] = evidence_id
@@ -68,7 +64,6 @@ def main():
         "__name__": "__codeact__",
         "get_result": get_result,
         "find_rows": find_rows,
-        "extract_iocs": extract_iocs,
         "get_evidence": get_evidence,
         "run_id": run_id,
     }

@@ -1,7 +1,7 @@
 # Run on the analysis server. Paths are resolved relative to THIS file.
 [paths]
-# Optional: path to the rr-agent executable, relative to this file or absolute.
-# agent = "./venv/Scripts/rr-agent.exe"
+# Optional: path to the kk-agent executable, relative to this file or absolute.
+# agent = "./venv/Scripts/kk-agent.exe"
 # Use the kkrow binary on PATH. The legacy rrudrok key is also accepted.
 kkrow = "kkrow"
 dumps = "./data/dumps"

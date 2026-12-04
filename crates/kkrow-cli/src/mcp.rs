@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 use serde::Deserialize;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ fn default_config(
     }
     std::fs::create_dir_all(&dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    temp.write_all(include_bytes!("../../../mcp/rr-agent/config.toml"))?;
+    temp.write_all(include_bytes!("../../../mcp/kk-agent/config.toml"))?;
     if let Err(err) = temp.persist_noclobber(&path) {
         if err.error.kind() != std::io::ErrorKind::AlreadyExists || !path.is_file() {
             return Err(err.into());
@@ -116,33 +116,37 @@ struct LauncherConfig {
     paths: AgentPaths,
 }
 
-fn agent_executable(config: Option<&Path>, override_path: Option<OsString>) -> Result<OsString> {
-    if let Some(agent) = override_path {
-        return Ok(agent);
+fn configured_agent(
+    config: Option<&Path>,
+    override_path: Option<OsString>,
+) -> Result<Option<OsString>> {
+    if override_path.is_some() {
+        return Ok(override_path);
     }
     let config = config.context("Cannot locate MCP configuration. Supply --config FILE.")?;
     let text = std::fs::read_to_string(config).context("Cannot read MCP configuration")?;
     let settings: LauncherConfig = toml::from_str(text.trim_start_matches('\u{feff}'))
         .context("Cannot parse MCP configuration")?;
-    if let Some(path) = settings.paths.agent {
-        let config = std::path::absolute(config)?;
-        let directory = config
-            .parent()
-            .context("Cannot locate MCP configuration directory")?;
-        return Ok(directory.join(path).into_os_string());
-    }
-    Ok(OsString::from("rr-agent"))
+    let Some(path) = settings.paths.agent else {
+        return Ok(None);
+    };
+    let config = std::path::absolute(config)?;
+    let directory = config
+        .parent()
+        .context("Cannot locate MCP configuration directory")?;
+    Ok(Some(directory.join(path).into_os_string()))
 }
 
-fn agent_command(
+fn start_agent<T>(
     chat: Chat,
     json: bool,
     quiet: bool,
     var: impl Fn(&str) -> Option<OsString>,
-) -> Result<Command> {
+    mut start: impl FnMut(Command) -> std::io::Result<T>,
+) -> Result<T> {
     let agent_override = var("KKROW_MCP_AGENT").or_else(|| var("RRUDROK_MCP_AGENT"));
     let config_optional = chat.debug && chat.config.is_none() && agent_override.is_some();
-    let config = match chat.config.or_else(|| {
+    let config = match chat.config.clone().or_else(|| {
         var("KKROW_MCP_CONFIG")
             .or_else(|| var("RRUDROK_MCP_CONFIG"))
             .map(PathBuf::from)
@@ -152,17 +156,42 @@ fn agent_command(
         Some(path) => anyhow::bail!("MCP configuration file not found: {}", path.display()),
         None => default_config(&var, config_optional)?,
     };
-    let agent = agent_executable(config.as_deref(), agent_override)?;
+    let configured = configured_agent(config.as_deref(), agent_override)?;
+    let search = var("PATH").unwrap_or_default();
+    let command =
+        |program: &OsStr| agent_command(&chat, config.as_deref(), program, &search, json, quiet);
+    let hint = "Activate its Python environment or set paths.agent in the MCP configuration.";
+    if let Some(program) = configured {
+        return start(command(&program)?)
+            .with_context(|| format!("Cannot start configured agent {program:?}. {hint}"));
+    }
+    match start(command(OsStr::new("kk-agent"))?) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            start(command(OsStr::new("rr-agent"))?).with_context(|| {
+                format!("Cannot find kk-agent or start its rr-agent fallback. {hint}")
+            })
+        }
+        result => result.with_context(|| format!("Cannot start kk-agent. {hint}")),
+    }
+}
+
+fn agent_command(
+    chat: &Chat,
+    config: Option<&Path>,
+    agent: &OsStr,
+    search: &OsStr,
+    json: bool,
+    quiet: bool,
+) -> Result<Command> {
     let executable = env::current_exe()?;
     let parent = executable
         .parent()
         .context("Cannot locate kkrow executable")?;
-    let search = var("PATH").unwrap_or_default();
-    let agent_dir = Path::new(&agent).parent().filter(|dir| dir.is_absolute());
+    let agent_dir = Path::new(agent).parent().filter(|dir| dir.is_absolute());
     let path = env::join_paths(
         std::iter::once(parent.to_owned())
             .chain(agent_dir.map(Path::to_owned))
-            .chain(env::split_paths(&search)),
+            .chain(env::split_paths(search)),
     )?;
     let mut command = Command::new(agent);
     command
@@ -181,16 +210,16 @@ fn agent_command(
     if chat.debug {
         command.arg("--debug");
     }
-    if let Some(run) = chat.run {
+    if let Some(run) = &chat.run {
         command.arg("--run").arg(run);
     }
-    if let Some(case) = chat.case {
+    if let Some(case) = &chat.case {
         command.arg("--case").arg(case);
     }
     if json {
         command.arg("--json");
     }
-    if let Some(question) = chat.once {
+    if let Some(question) = &chat.once {
         command.arg("--once").arg(question);
     } else if !json && !quiet {
         #[cfg(windows)]
@@ -215,8 +244,14 @@ pub fn launch(chat: Chat, json: bool, quiet: bool) -> Result<()> {
         chat.once.is_some() || (std::io::stdin().is_terminal() && std::io::stdout().is_terminal()),
         "Interactive chat requires a terminal. Use --once QUESTION for redirected input or output."
     );
-    let mut command = agent_command(chat, json, quiet, |key| env::var_os(key))?;
-    let status = command.status().context("Cannot start rr-agent. Activate its Python environment or set paths.agent in the MCP configuration.")?;
+    let mut child = start_agent(
+        chat,
+        json,
+        quiet,
+        |key| env::var_os(key),
+        |mut cmd| cmd.spawn(),
+    )?;
+    let status = child.wait().context("Cannot wait for the MCP agent")?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
@@ -227,18 +262,31 @@ pub fn launch(chat: Chat, json: bool, quiet: bool) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
-    use std::ffi::OsStr;
 
-    fn command(args: &[&str], vars: &[(&str, &str)]) -> Result<Command> {
+    fn try_start<T>(
+        args: &[&str],
+        vars: &[(&str, &str)],
+        start: impl FnMut(Command) -> std::io::Result<T>,
+    ) -> Result<T> {
         let cli = crate::Cli::try_parse_from(std::iter::once("kkrow").chain(args.iter().copied()))?;
         let crate::Commands::Mcp(chat) = cli.command else {
             panic!("Expected the mcp subcommand");
         };
-        agent_command(chat, cli.json, cli.quiet, |key| {
-            vars.iter()
-                .find(|(name, _)| *name == key)
-                .map(|(_, value)| OsString::from(value))
-        })
+        start_agent(
+            chat,
+            cli.json,
+            cli.quiet,
+            |key| {
+                vars.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| OsString::from(value))
+            },
+            start,
+        )
+    }
+
+    fn command(args: &[&str], vars: &[(&str, &str)]) -> Result<Command> {
+        try_start(args, vars, Ok)
     }
 
     #[test]
@@ -261,18 +309,61 @@ mod tests {
     fn resolves_agent_from_override_config_or_path() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("mcp.toml");
-        std::fs::write(&config, "[paths]\nagent = 'env/rr-agent'\n").unwrap();
+        let file = config.to_str().unwrap();
+        let args = ["mcp", "--config", file];
+        std::fs::write(&config, "[paths]\nagent = 'env/kk-agent'\n").unwrap();
         assert_eq!(
-            PathBuf::from(agent_executable(Some(&config), None).unwrap()),
-            dir.path().join("env/rr-agent")
+            command(&args, &[]).unwrap().get_program(),
+            dir.path().join("env/kk-agent").as_os_str()
         );
-        let explicit = OsString::from("other-agent");
         assert_eq!(
-            agent_executable(Some(&config), Some(explicit.clone())).unwrap(),
-            explicit
+            command(&args, &[("KKROW_MCP_AGENT", "other-agent")])
+                .unwrap()
+                .get_program(),
+            "other-agent"
         );
         std::fs::write(&config, "[paths]\n").unwrap();
-        assert_eq!(agent_executable(Some(&config), None).unwrap(), "rr-agent");
+        assert_eq!(command(&args, &[]).unwrap().get_program(), "kk-agent");
+    }
+
+    #[test]
+    fn falls_back_only_for_a_missing_default_agent() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("mcp.toml");
+        let args = [
+            "mcp",
+            "--config",
+            config.to_str().unwrap(),
+            "--once",
+            "hello",
+            "--json",
+        ];
+        for (settings, vars, failure, fallback) in [
+            ("", &[][..], NotFound, true),
+            ("", &[][..], PermissionDenied, false),
+            ("", &[("KKROW_MCP_AGENT", "kk-agent")][..], NotFound, false),
+            ("[paths]\nagent = 'kk-agent'", &[][..], NotFound, false),
+        ] {
+            std::fs::write(&config, settings).unwrap();
+            let mut attempts = Vec::new();
+            let result = try_start(&args, vars, |cmd| {
+                attempts.push(cmd);
+                if attempts.len() == 1 {
+                    Err(failure.into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result.is_ok(), fallback);
+            assert_eq!(attempts.len(), if fallback { 2 } else { 1 });
+            if fallback {
+                assert_eq!(attempts[0].get_program(), "kk-agent");
+                assert_eq!(attempts[1].get_program(), "rr-agent");
+                assert!(attempts[0].get_args().eq(attempts[1].get_args()));
+                assert!(attempts[0].get_envs().eq(attempts[1].get_envs()));
+            }
+        }
     }
 
     #[test]
@@ -302,7 +393,7 @@ mod tests {
         assert_eq!(cmd.get_args().last(), Some(current.as_os_str()));
         assert_eq!(
             std::fs::read(&current).unwrap(),
-            include_bytes!("../../../mcp/rr-agent/config.toml")
+            include_bytes!("../../../mcp/kk-agent/config.toml")
         );
 
         std::fs::write(&current, "[paths]\nagent = 'current-agent'\n").unwrap();
