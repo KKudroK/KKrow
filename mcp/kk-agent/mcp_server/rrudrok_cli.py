@@ -6,7 +6,7 @@ single items as a bare object, pod rows carry node_name and
 target_dump_count, and errors also go to stderr as "error [code]: message".
 
 COMMANDS defines the CLI arguments for kind and query. Section is interpreted
-by rr-agent, and OPTIONS defines the allowed extra arguments by view.
+by kk-agent, and OPTIONS defines the allowed extra arguments by view.
 Global filters (--pod, --node,
 --pid) are passed only to commands that list them in
 `kkrow show capabilities --json` (GLOBAL_FILTERS is that list for
@@ -21,11 +21,11 @@ import re
 import subprocess
 import tempfile
 
-PROFILE = "rr-agent"
+PROFILE = "rr-agent"  # Older kkrow binaries only recognize this profile name.
 POSITIONAL = "<positional>"
 
-# rr-agent command -> {selector: kkrow flag}. section is pod-only and is
-# applied by rr-agent itself (revision 27204e2 has no `pod --section`).
+# kk-agent command -> {selector: kkrow flag}. section is pod-only and is
+# applied by kk-agent itself (revision 27204e2 has no `pod --section`).
 COMMANDS = {
     "summary": {}, "nodes": {}, "inputs": {"kind": "--kind"}, "coverage": {"query": "--subsystem"},
     "diagnostics": {"kind": "--severity", "query": "--code"},

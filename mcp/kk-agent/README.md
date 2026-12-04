@@ -1,19 +1,19 @@
-# rr-agent
+# kk-agent
 
-rrudrok 분석 결과를 자연어로 조회하는 로컬 CLI다. 분석 판정은 rrudrok이 만들고, 앱은 경로와 승인을 관리한다. 모델은 조회할 항목과 근거 발췌문을 고른다.
+kkrow 분석 결과를 자연어로 조회하는 로컬 CLI다. 예전 명령 `rr-agent`로도 같은 앱을 열 수 있다. 분석 판정은 kkrow가 만들고, 앱은 경로와 승인을 관리한다. 모델은 조회할 항목과 근거 발췌문을 고른다.
 
 ## 설치
 
-분석 서버의 Python 3.11 이상과 rrudrok 27204e2(Schema v13, `show` 43개) 기준이다. rr-agent는 rrudrok을 부를 때 `RRUDROK_JSON_PROFILE=rr-agent`를 붙이고, 처음 한 번 `rrudrok show capabilities --json`으로 이 rrudrok에 있는 화면과 조건(--pod/--node/--pid)을 읽는다. 없는 화면은 조회 전에 그 이름으로 거절하고, 서버 상태(`server_status`)에 빠진 화면을 적는다. v10 이하로 분석한 run은 읽지 못하므로 다시 분석한다.
+분석 서버의 Python 3.11 이상과 rrudrok 27204e2(Schema v13, `show` 43개) 기준이다. kk-agent는 이전 실행 파일과 호환되도록 `KKROW_JSON_PROFILE`과 `RRUDROK_JSON_PROFILE`에 모두 `rr-agent`를 넣고, 처음 한 번 `kkrow show capabilities --json`으로 사용할 수 있는 화면과 조건(--pod/--node/--pid)을 읽는다. 없는 화면은 조회 전에 그 이름으로 거절하고, 서버 상태(`server_status`)에 빠진 화면을 적는다. v10 이하로 분석한 run은 읽지 못하므로 다시 분석한다.
 
 ```bash
-cd rr-agent
+cd mcp/kk-agent
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install .
 ollama pull gpt-oss:20b   # config.toml의 모델. qwen3:0.6b는 가벼운 시험용
 docker build -t rr-codeact-runner:1 sandbox
-rr-agent --config ./config.toml --mcp
+kk-agent --config ./config.toml --mcp
 ```
 
 Ollama는 별도로 실행되어 있어야 한다. 기본 주소는 `http://127.0.0.1:11434`다. Docker는 CodeAct를 사용할 때 필요하다. Docker가 없으면 생성 코드를 실행하지 않고 오류를 반환한다. 호스트 실행 대체 경로는 없다.
@@ -24,7 +24,7 @@ Ollama는 별도로 실행되어 있어야 한다. 기본 주소는 `http://127.
 
 ```toml
 [paths]
-rrudrok = "/usr/local/bin/rrudrok"
+kkrow = "/usr/local/bin/kkrow"
 dumps = "/data/dumps"
 runs = "/data/runs"
 reports = "/data/reports"
@@ -55,19 +55,19 @@ dumps/worker-a/
 ## 사용
 
 ```text
-rr> 덤프 뭐 있어?
-rr> /case worker-a
-rr> 입력 검사
-rr> 분석 시작
+kkrow> 덤프 뭐 있어?
+kkrow> /case worker-a
+kkrow> 입력 검사
+kkrow> 분석 시작
 [승인 필요] ...
 이 작업을 실행할까요? [y/N]
-rr> /use previous-w1
-rr> 파드 목록
-rr> /pod forensics-lab/report-api-6b595c46ff-bs6n8
-rr> 레플리카랑 뭐가 달라?
-rr> 그 memfd 프로세스가 뭘 했는지 파 봐
-rr> 외부 IP 평판 조회해 봐
-rr> 보고서 pdf로 만들어 줘
+kkrow> /use previous-w1
+kkrow> 파드 목록
+kkrow> /pod forensics-lab/report-api-6b595c46ff-bs6n8
+kkrow> 레플리카랑 뭐가 달라?
+kkrow> 그 memfd 프로세스가 뭘 했는지 파 봐
+kkrow> IOC 목록 보여 줘
+kkrow> 보고서 pdf로 만들어 줘
 ```
 
 분석은 승인 후 별도 작업으로 시작하고 즉시 run 이름을 반환한다. 같은 case의 진행 중이거나 완료된 작업은 재사용한다. CLI를 닫아도 worker는 계속하며, 다시 접속해 `분석 목록`이나 `분석 끝났어?`로 상태를 확인한다. 결과 조회는 `show --json`만 사용한다.
@@ -81,9 +81,9 @@ rr> 보고서 pdf로 만들어 줘
 화면마다 허용된 `option`을 최대 두 개 전달한다. 예를 들어 소켓 필터는 `sockets --filters`, 같은 토큰이 여러 파드에 보였는지는 `secrets --cross-pod --sightings`로 조회한다. 데이터 버퍼·카빙 조각·런타임 객체 화면은 유형과 출처 등 구조화된 메타데이터만 반환한다.
 
 1. 맥락 메모(`agent/memo.py`, 코드): 현재 선택, 직전 질문과 처리, 되물은 말, 직전 화면 항목 최대 10개(`#1`~`#10`, 화면 번호와 같음), 등록 덤프·최근 run, 이전 질문 4개를 1.5KB 이하로 적는다. 도구 결과 원문과 모델이 쓴 문장은 넣지 않는다.
-2. 라우터(`agent/router.py`, 모델 1회)는 해석 한 줄(`understood`), 범위(`scope`), 다섯 경로 중 하나, 직전 항목(`refs`), 사용자가 쓴 이름(`mentions`)을 고른다. `query`는 화면 1~3개와 처리 의도(`show`, `explain`, `investigate`)를 `plan`으로 반환한다. 서버 상태나 보고서 생성 등의 작업은 `action`으로 고른다.
+2. 라우터(`agent/router.py`, 모델 1회)는 해석 한 줄(`understood`), 범위(`scope`), 네 경로 중 하나, 직전 항목(`refs`), 사용자가 쓴 이름(`mentions`)을 고른다. `query`는 화면 1~3개와 처리 의도(`show`, `explain`, `investigate`)를 `plan`으로 반환한다. 서버 상태나 보고서 생성 등의 작업은 `action`으로 고른다.
 3. 검사·매칭(`agent/resolve.py`, 코드): 범위 밖·일반 개념 질문은 도구 없이 고정 안내로 끝낸다. `#번호`는 메모의 실제 항목으로 바꾸고, 덤프·run·Pod 이름은 서버의 실제 목록과 대조한다(정확히 → 대소문자·구분자 무시 → 4자 이상 유일한 앞부분·부분 일치). 맞는 이름이 없거나 여러 개면 실제 목록을 보여 주며 되묻는다. 정확히 같지 않은 이름으로 고른 경우 답 첫 줄에 어떤 이름을 골랐는지 적는다. 파드는 UID로 고른다(`list_pods`). 종료된 파드와 그 자리를 이은 파드가 같은 namespace/name을 쓰기 때문이다. 같은 이름이 여럿이면 rrudrok과 같은 기준(Pod 덤프 있음 → 살아 있는 프로세스 있음)으로 하나를 고르고 그렇게 했다고 적는다.
-4. 칸 실행: 서버 관리·분석 실행·외부 IOC·보고서는 라우터가 고른 도구를 코드가 정해진 순서대로 실행한다(예: 입력 검사 → 분석 시작 → 승인).
+4. 서버 관리·분석 실행·보고서는 선택한 작업에 맞는 도구를 실행한다. 분석을 시작할 때는 입력을 검사하고 승인을 받는다.
 5. 조회 계획(`agent/cells/query.py`)에서 화면과 필터를 실제 대상·질문의 조건에 맞게 검사한다. 계획 선택을 미룬 경우 확인된 범위와 상세 화면 설명으로 한 번 더 계획을 요청한다. 조회 대상이나 조건이 모호하면 실제 후보를 보여 주며 되묻는다. 전송 증거는 동일 목적지의 TCP 연결·복원 HTTP 요청·전송 행위를 구분해 조회한다.
 6. 실행과 요약표(`mcp_server/service.py`, `mcp_server/digest.py`, 코드): rrudrok JSON에는 전체 개수가 없다. 그래서 서비스가 rrudrok에 모든 행을 받고(`--all`), 코드가 전체를 센 요약표(개수, 상태·종류별 개수, 파드별 개수, 같은 이름 파드, 조건 없이 본 개수)를 만든 다음, 중요한 순으로 정렬한 행에서 보여 줄 페이지만 잘라 12KB 안에 담는다. 요약표는 잘리지 않는다. 파드 상세처럼 목록 여러 개가 든 결과는 바이트 앞부분이 아니라 긴 목록부터 줄인다.
 7. 화면(`agent/screens.py`)은 `show` 계획의 요약표와 실제 행을 표시한다. 코드 화면은 함수 하나의 의사코드(최대 120줄)와 호출·문자열을 표시한다. 같은 함수가 여러 프로세스에 있으면 후보를 번호로 보여 준다. 번호는 메모의 `#번호`와 같다. 의사코드 후보를 되물은 직후에는 유일한 PID로도 고를 수 있다.
@@ -113,7 +113,7 @@ python cli.py --config ./config.toml --offline --run previous-w1 --once "전체 
 | 분석 | 실제 입력 검사, 앱 승인, 백그라운드 worker, 종료 코드, 시간 제한, 재시작 후 상태 조회 |
 | 고정 조회 | PDF의 10개 유형, 추가 세부 조회, 페이지 제한, 근거 ID, 원본 결과 해시, 비밀값 가리기 |
 | CodeAct | Docker 격리, stdout/stdin 도구 중계, 현재 run에 한정한 읽기, 코드와 결과 해시 기록 |
-| IOC | 관측한 공개 지표만 추출, 정확한 전송 목록 승인 후 VT, AbuseIPDB, MalwareBazaar 조회 |
+| IOC | 관측한 IP·도메인·URL·해시와 DB에 저장된 평판을 `show indicators --json`으로 조회 |
 | 보고서 | 저장된 근거로 PDF와 HTML 생성, 근거 검증, 한국어, 파일 해시와 감사 기록 |
 
 `--mcp`는 실제 Python MCP SDK의 stdio 서버에 연결한다. 기본 모드는 동일한 서비스 구현을 프로세스 안에서 호출한다. 두 모드의 승인과 조회 정책은 같다. MCP 서버는 외부 HTTP 포트를 열지 않는다.
@@ -128,19 +128,11 @@ CodeAct의 최종 `facts`는 이번 조사에서 실제 조회한 근거 ID와 J
 
 ## 승인과 데이터
 
-분석 시작, 정리, 외부 조회는 앱이 구체적 대상을 보여 주고 y/N을 받는다. 승인 대기 중 입력한 자연어와 모델의 “승인됨” 문장은 승인으로 해석하지 않는다. 승인 토큰은 한 번만 사용하며 입력과 정리 대상이 바뀌면 다시 확인한다.
+분석 시작과 정리는 앱이 구체적 대상을 보여 주고 y/N을 받는다. 승인 대기 중 입력한 자연어와 모델의 “승인됨” 문장은 승인으로 해석하지 않는다. 승인 토큰은 한 번만 사용하며 입력과 정리 대상이 바뀌면 다시 확인한다.
 
 덤프와 분석 결과는 정리 대상이 아니다. 정리는 앱 로그 또는 보고서를 `state/trash/<recovery_id>/`로 옮긴다. 복구가 필요하면 이 디렉터리에서 원래 위치로 돌려놓는다.
 
-IOC API 키는 환경변수로만 전달한다.
-
-```bash
-export VIRUSTOTAL_API_KEY='...'
-export ABUSEIPDB_API_KEY='...'
-export MALWAREBAZAAR_API_KEY='...'
-```
-
-파일 업로드는 구현하지 않는다. 내부 IP, 로컬 도메인, 토큰과 URL 경로는 외부 조회에 넣지 않는다. `audit.db`에는 호출 인자, 결과 해시, 가려진 생성 코드를 저장하고, 근거 테이블에는 제한된 조회 결과를 저장한다. API 키는 기록하지 않는다.
+IOC 질문은 선택한 분석 DB를 읽는다. 지표에 저장된 평판이 있으면 함께 보여 준다. `audit.db`에는 호출 인자, 결과 해시, 가려진 생성 코드를 저장하고, 근거 테이블에는 제한된 조회 결과를 저장한다. API 키는 기록하지 않는다.
 
 기본 CodeAct 제한은 실행 60초, 도구 호출 30회, 질문당 코드 생성 8회, 출력 4KB다. 네트워크, 호스트 마운트, Docker 소켓은 전달하지 않는다. 메모리에서 추출한 페이로드를 실행하거나 역직렬화하지 않는다.
 

@@ -16,10 +16,10 @@ paths=sorted(set(paths))
 manifest={str(p.relative_to(root)).replace("\\","/"):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 out=root/"dist"
 out.mkdir(exist_ok=True)
-target=out/"rr-agent-0.1.0-source.zip"
+target=out/"kk-agent-0.1.0-source.zip"
 with zipfile.ZipFile(target,"w",zipfile.ZIP_DEFLATED) as archive:
-    for path in paths:archive.write(path,"rr-agent/"+path.relative_to(root).as_posix())
-    archive.writestr("rr-agent/source-manifest.json",json.dumps(manifest,ensure_ascii=False,indent=2))
+    for path in paths:archive.write(path,"kk-agent/"+path.relative_to(root).as_posix())
+    archive.writestr("kk-agent/source-manifest.json",json.dumps(manifest,ensure_ascii=False,indent=2))
 record={"filename":target.name,"files":len(paths),"sha256":hashlib.sha256(target.read_bytes()).hexdigest(),"size":target.stat().st_size}
 (out/"release.json").write_text(json.dumps(record,indent=2),encoding="utf-8")
 print(json.dumps(record))
