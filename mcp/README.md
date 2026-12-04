@@ -1,15 +1,15 @@
 # KKudrokMCP
 
-rrudrok의 JSON CLI를 MCP 도구와 대화형 CLI로 연결한 `rr-agent` 구현이다. 2026-11-24에 작성한 소스와 실제 EC2 검증 결과를 정리했다.
+kkrow의 JSON CLI를 MCP 도구와 대화형 CLI로 연결한 `kk-agent` 구현이다. 2026-11-24에 작성한 소스와 실제 EC2 검증 결과를 정리했다.
 
-2026-11-25에는 일반 출력의 한국어 표시와 CodeAct의 필드 기반 근거 검증을 추가했다. 커밋 `47722f3`을 EC2에 배포해 디스크·요약·세션/변조 조회를 실제 `gpt-oss:20b` CPU·MCP·Docker로 확인했다. 이전 실패 기록은 보존한다. 범위와 제한은 [검증 기록](rr-agent/VALIDATION.md)에 있다.
+2026-11-25에는 일반 출력의 한국어 표시와 CodeAct의 필드 기반 근거 검증을 추가했다. 커밋 `47722f3`을 EC2에 배포해 디스크·요약·세션/변조 조회를 실제 `gpt-oss:20b` CPU·MCP·Docker로 확인했다. 이전 실패 기록은 보존한다. 범위와 제한은 [검증 기록](kk-agent/VALIDATION.md)에 있다.
 
-- [설치·설정·CLI 사용법](rr-agent/README.md)
-- [검증 범위와 실패 결과](rr-agent/VALIDATION.md)
+- [설치·설정·CLI 사용법](kk-agent/README.md)
+- [검증 범위와 실패 결과](kk-agent/VALIDATION.md)
 
 ```text
 KKudrokMCP/
-├── rr-agent/              # Python CLI, LangGraph, MCP, Docker sandbox
+├── kk-agent/              # Python CLI, LangGraph, MCP, Docker sandbox
 │   ├── agent/
 │   ├── mcp_server/
 │   ├── sandbox/
@@ -22,16 +22,16 @@ KKudrokMCP/
 
 ## 실행
 
-분석 서버에 Python 3.11 이상, rrudrok 1.0.1, 실행 중인 Ollama가 필요하다. 생성 코드 실행에는 Docker도 필요하다. 실제 덤프와 rrudrok 결과를 `config.toml`에 등록한 다음 실행한다.
+분석 서버에 Python 3.11 이상, kkrow, 실행 중인 Ollama가 필요하다. 생성 코드 실행에는 Docker도 필요하다. 실제 덤프와 rrudrok 결과를 `config.toml`에 등록한 다음 실행한다.
 
 ```bash
-cd rr-agent
+cd mcp/kk-agent
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install '.[test]'
 ollama pull qwen3:0.6b
 docker build -t rr-codeact-runner:1 sandbox
-rr-agent --config ./config.toml --mcp
+kk-agent --config ./config.toml --mcp
 ```
 
 모델 없이 고정 조회와 앱 흐름을 확인하려면 `--offline`을 사용한다. JSON 출력의 원인이 모델 프롬프트에 있다는 의미는 아니다.

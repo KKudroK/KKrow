@@ -1,0 +1,55 @@
+# Run on the analysis server. Paths are resolved relative to THIS file.
+[paths]
+# Optional: path to the kk-agent executable, relative to this file or absolute.
+# agent = "./venv/Scripts/kk-agent.exe"
+# Use the kkrow binary on PATH. The legacy rrudrok key is also accepted.
+kkrow = "kkrow"
+dumps = "./data/dumps"
+runs = "./data/runs"
+reports = "./data/reports"
+state = "./data/state"
+
+[model]
+name = "gpt-oss:20b" # r7i.xlarge CPU profile (MoE: 3.6B active of 21B); lighter test model: qwen3:0.6b
+host = "http://127.0.0.1:11434"
+temperature = 0
+num_ctx = 8192
+timeout_s = 180 # CPU inference; maximum 300.
+keep_alive = -1 # keep the model loaded between questions (-1 = never unload; or "30m")
+confidence_threshold = 0.6
+model_answer = true # every question: the model answers from what came back and asks for more rows when it needs them (false: code writes counts only)
+
+# For an EC2-hosted model, add placement = "remote" in [model].
+# The optional [model.ssm] table opens an authenticated per-session loopback tunnel.
+# See docs/benchmarks/seoul_cpu/README.md for the endpoint and profile settings.
+
+[limits]
+query_timeout_s = 60
+analysis_timeout_s = 3600
+max_rows = 100
+result_bytes = 12000
+raw_result_bytes = 16777216
+approval_ttl_s = 300
+
+[memory]
+reserve_mib = 1536
+analysis_mib = 8192
+# Optional upper limit for an approved analysis. A node can still use several CPU cores.
+# max_parallel_nodes = 1
+# Only enable on an Ollama endpoint reserved for this app.
+dedicated_ollama = false
+
+[sandbox]
+image = "rr-codeact-runner:1"
+timeout_s = 60
+max_calls = 30
+max_iterations = 8
+output_bytes = 4096
+
+# Existing layouts: explicitly register the real case.json; no copying dumps.
+# [cases.worker-a]
+# case_file = "/evidence/trial/W1/case.json"
+# Existing result directories are read only through kkrow show.
+# [runs.previous-w1]
+# path = "/home/ubuntu/result-manual-20261120T042357Z"
+

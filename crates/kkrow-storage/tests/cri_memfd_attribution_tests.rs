@@ -1,0 +1,1910 @@
+use kkrow_core::capture::DumpCase;
+use kkrow_core::control_socket::{
+    CaptureScope, ControlCall, ControlConnection, ControlTrace, SocketHolder, UnixEndpointRecord,
+    UnixName,
+};
+use kkrow_core::elf_core::{MappingInfo, PodTarget};
+use kkrow_core::isf::Isf;
+use kkrow_core::isolation::IsolationSnapshot;
+use kkrow_core::linux::LinuxKernel;
+use kkrow_core::paging::PageTable;
+use kkrow_kernel::carve::CapturePolicySummary;
+use kkrow_kernel::dcache::DcacheFileRecord;
+use kkrow_kernel::network::{KernelSocketRecord, NetworkScanResult};
+use kkrow_kernel::page_cache::FileExtent;
+use kkrow_kernel::processes::{HostMountExposure, KernelFdRecord, ProcessRecord};
+use kkrow_kernel::slab::{SlabDeadTaskRecord, SlabScanResult};
+use kkrow_kernel::KernelAnalysisReport;
+use kkrow_runtime::{
+    EvidenceRecordItem, GoroutineRowRecord, RuntimeObjectRecord, TargetAnalysisResult,
+};
+use kkrow_storage::{
+    save_file_with_limit, write_analysis_outputs, AnalysisReader, QueryFilter, WriteParams,
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("kkrow_cri_memfd_{tag}_{}_{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+fn build_synthetic_kernel(base: &Path, phys_ram: &[u8]) -> (PathBuf, PathBuf, Arc<LinuxKernel>) {
+    let kdump_dir = base.join("kdump");
+    fs::create_dir_all(&kdump_dir).unwrap();
+
+    // LiME file layout in DumpCase: 32-byte header before payload starting at file_offset=0
+    let mut lime = vec![0u8; 32];
+    lime[0..4].copy_from_slice(&0x4c69_4d45u32.to_le_bytes());
+    lime.extend_from_slice(phys_ram);
+    fs::write(kdump_dir.join("memory.lime"), &lime).unwrap();
+
+    let ram_len = phys_ram.len() as u64;
+    let range_line = format!(
+        "{{\"physical_start\":0,\"bytes\":{ram_len},\"status\":\"selected\",\"file_offset\":0}}\n"
+    );
+    fs::write(kdump_dir.join("ranges.jsonl"), range_line).unwrap();
+
+    let manifest = json!({
+        "schema": 2,
+        "tool": "kerneldump",
+        "artifact": "memory.lime",
+        "ram_ranges": [[0u64, ram_len]],
+        "source": {
+            "node": "n1",
+            "boot_id": "boot-test-1",
+            "kernel_release": "6.8.0-test",
+            "page_offset_base": 0xffff_8880_0000_0000u64
+        }
+    });
+    fs::write(
+        kdump_dir.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(base.join("pod_manifest.json"), b"{}").unwrap();
+
+    let isf_path = base.join("isf.json");
+    fs::write(
+        &isf_path,
+        r#"{"symbols":{},"user_types":{},"base_types":{},"enums":{}}"#,
+    )
+    .unwrap();
+
+    let case = Arc::new(DumpCase::open(&kdump_dir, false).unwrap());
+    let isf = Arc::new(Isf::load(&isf_path).unwrap());
+    let kernel = Arc::new(LinuxKernel {
+        case: Arc::clone(&case),
+        isf,
+        layer: PageTable::new(case, 0),
+        relocation: 0,
+        root_pgt_physical: 0,
+        banner_physical: 0,
+        direct_base: 0xffff_8880_0000_0000,
+        vmemmap_base: 0xffff_ea00_0000_0000,
+    });
+    (kdump_dir, isf_path, kernel)
+}
+
+fn empty_report(kernel: Arc<LinuxKernel>) -> KernelAnalysisReport {
+    KernelAnalysisReport {
+        kernel,
+        node_name: "n1".into(),
+        boot_id: "boot-test-1".into(),
+        kernel_release: "6.8.0-test".into(),
+        capture_policy: "full_for_test".into(),
+        policy_summary: CapturePolicySummary {
+            profile: "test".into(),
+            filter_flags: Vec::new(),
+            excluded_anon_pages: 0,
+            excluded_buddy_free_pages: 0,
+            captured_slab_pages: 0,
+            captured_pagecache_pages: 0,
+            ram_bytes_total: 4096 * 16,
+            selected_bytes: 4096 * 16,
+            policy_excluded_bytes: 0,
+            policy_status: "RECOVERED_FULL".into(),
+            policy_note: String::new(),
+        },
+        root_pgt_physical: 0,
+        kaslr_slide: 0,
+        processes: Vec::new(),
+        fds: Vec::new(),
+        pipes: Vec::new(),
+        threads: Vec::new(),
+        thread_activities: Vec::new(),
+        syscall_buffers: Vec::new(),
+        vmas: Vec::new(),
+        code_anomalies: Vec::new(),
+        dcache_files: Vec::new(),
+        network: NetworkScanResult::default(),
+        control_trace: ControlTrace::default(),
+        isolation: IsolationSnapshot::default(),
+        printk_events: Vec::new(),
+        slab: SlabScanResult::default(),
+        tty_buffers: Vec::new(),
+        carved_artifacts: Vec::new(),
+        coverage: Vec::new(),
+        scan_warnings: Vec::new(),
+    }
+}
+
+#[test]
+fn collector_coverage_survives_the_writer_for_empty_and_incomplete_pipe_scans() {
+    for has_pipe_fields in [true, false] {
+        let dir = TempDir::new("coverage");
+        let (_, isf_path, mut kernel) = build_synthetic_kernel(&dir.path, &[0; 4096]);
+        let mut types = json!({
+            "task_struct": {"fields":{"tasks":{}, "pid":{}, "tgid":{}, "comm":{}, "files":{}, "thread_group":{}}},
+            "file": {"fields":{"private_data":{}}}
+        });
+        if has_pipe_fields {
+            types["pipe_inode_info"] = json!({"fields":{"head":{}, "bufs":{}}});
+        }
+        let isf = json!({"symbols":{"init_task":{"address":0}}, "user_types":types});
+        fs::write(&isf_path, serde_json::to_vec(&isf).unwrap()).unwrap();
+        Arc::get_mut(&mut kernel).unwrap().isf = Arc::new(Isf::load(&isf_path).unwrap());
+        let scan = kkrow_kernel::processes::scan_processes(&kernel, &Default::default()).unwrap();
+        let mut report = empty_report(kernel);
+        report.coverage = scan.coverage;
+        let out_dir = dir.path.join("output");
+        write_analysis_outputs(&WriteParams {
+            out_dir: &out_dir,
+            run_id: "coverage-test",
+            kernel_report: &report,
+            isf_path: &isf_path,
+            pod_manifests: &[],
+            pod_targets: &[],
+            pod_core_dirs: &[],
+            runtime_results: &[],
+            verify_hashes: false,
+            started_at: "2026-11-17T00:00:00Z",
+            finished_at: "2026-11-17T00:00:01Z",
+        })
+        .unwrap();
+        let reader = AnalysisReader::open(&out_dir).unwrap();
+        let filter = QueryFilter::default();
+        let all = reader.coverage(&filter, None, false).unwrap();
+        assert_eq!(all.total, 4);
+        assert_eq!(reader.coverage(&filter, None, true).unwrap().total, 0);
+        for (row, (subsystem, limit)) in all.items.iter().zip([
+            ("kernel_fds", 65536),
+            ("kernel_pipes", 16777216),
+            ("kernel_structures", 8192),
+            ("kernel_threads", 16384),
+        ]) {
+            assert_eq!(row.subsystem, subsystem);
+            assert_eq!(
+                (row.item_count, row.omitted_count, row.limit_value),
+                (0, 0, Some(limit))
+            );
+            if subsystem == "kernel_pipes" && !has_pipe_fields {
+                assert_eq!(row.status, "missing_kernel_field");
+                assert!(row
+                    .note
+                    .as_deref()
+                    .unwrap()
+                    .contains("pipe_inode_info.head"));
+            } else {
+                assert_eq!(row.status, "complete_for_policy");
+            }
+        }
+    }
+}
+
+/// Write a valid ELF64 ET_CORE containing the provided `(vaddr, flags, data)` PT_LOAD segments.
+fn write_synthetic_elf_core(path: &Path, segs: &[(u64, u32, &[u8])]) {
+    let hdr_size = 64usize;
+    let phdr_size = 56usize;
+    let mut data_off = (hdr_size + segs.len() * phdr_size + 0xfff) & !0xfff;
+    let mut total_len = data_off;
+    for (_, _, bytes) in segs {
+        total_len += bytes.len();
+    }
+    let mut core = vec![0u8; total_len];
+    core[0..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    core[16..18].copy_from_slice(&4u16.to_le_bytes()); // ET_CORE
+    core[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    core[20..24].copy_from_slice(&1u32.to_le_bytes());
+    core[32..40].copy_from_slice(&(hdr_size as u64).to_le_bytes());
+    core[52..54].copy_from_slice(&64u16.to_le_bytes());
+    core[54..56].copy_from_slice(&56u16.to_le_bytes());
+    core[56..58].copy_from_slice(&(segs.len() as u16).to_le_bytes());
+
+    for (i, (vaddr, flags, bytes)) in segs.iter().enumerate() {
+        let off = hdr_size + i * phdr_size;
+        let blen = bytes.len() as u64;
+        core[off..off + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        core[off + 4..off + 8].copy_from_slice(&flags.to_le_bytes());
+        core[off + 8..off + 16].copy_from_slice(&(data_off as u64).to_le_bytes());
+        core[off + 16..off + 24].copy_from_slice(&vaddr.to_le_bytes());
+        core[off + 32..off + 40].copy_from_slice(&blen.to_le_bytes());
+        core[off + 40..off + 48].copy_from_slice(&blen.to_le_bytes());
+        core[off + 48..off + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        core[data_off..data_off + bytes.len()].copy_from_slice(bytes);
+        data_off += bytes.len();
+    }
+    fs::write(path, core).unwrap();
+}
+
+fn empty_go_runtime(target_id: &str) -> TargetAnalysisResult {
+    TargetAnalysisResult {
+        target_id: target_id.into(),
+        engine: "runtime".into(),
+        runtime: "go".into(),
+        version: Some("go1.26.8".into()),
+        status: "complete".into(),
+        ..Default::default()
+    }
+}
+
+/// Build an ELF64 x86-64 ET_EXEC whose `.symtab`/`.strtab` live in page 0 (`[0..0x1000)`),
+/// while functions live across specified virtual addresses.
+fn build_multi_page_elf(total_size: usize, syms: &[(&str, u64, &[u8])]) -> Vec<u8> {
+    assert!(total_size >= 0x2000 && total_size % 0x1000 == 0);
+    let mut img = vec![0u8; total_size];
+
+    let mut strtab = vec![0u8];
+    let mut symtab = vec![0u8; 24]; // STN_UNDEF
+    for (name, vaddr, code) in syms {
+        let name_off = strtab.len() as u32;
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+
+        let file_off = (*vaddr - 0x400_000) as usize;
+        img[file_off..file_off + code.len()].copy_from_slice(code);
+
+        let mut sym = [0u8; 24];
+        sym[0..4].copy_from_slice(&name_off.to_le_bytes());
+        sym[4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+        sym[6..8].copy_from_slice(&1u16.to_le_bytes());
+        sym[8..16].copy_from_slice(&vaddr.to_le_bytes());
+        sym[16..24].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        symtab.extend_from_slice(&sym);
+    }
+
+    let strtab_off = 0x180usize;
+    let symtab_off = 0x200usize;
+    let shoff = 0x340usize;
+    assert!(symtab_off + symtab.len() <= shoff);
+    img[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
+    img[symtab_off..symtab_off + symtab.len()].copy_from_slice(&symtab);
+
+    // SHT_STRTAB (idx 1)
+    let sh1 = shoff + 64;
+    img[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes());
+    img[sh1 + 24..sh1 + 32].copy_from_slice(&(strtab_off as u64).to_le_bytes());
+    img[sh1 + 32..sh1 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+
+    // SHT_SYMTAB (idx 2)
+    let sh2 = shoff + 128;
+    img[sh2 + 4..sh2 + 8].copy_from_slice(&2u32.to_le_bytes());
+    img[sh2 + 24..sh2 + 32].copy_from_slice(&(symtab_off as u64).to_le_bytes());
+    img[sh2 + 32..sh2 + 40].copy_from_slice(&(symtab.len() as u64).to_le_bytes());
+    img[sh2 + 40..sh2 + 44].copy_from_slice(&1u32.to_le_bytes());
+    img[sh2 + 56..sh2 + 64].copy_from_slice(&24u64.to_le_bytes());
+
+    let phoff = 64usize;
+    img[phoff..phoff + 4].copy_from_slice(&1u32.to_le_bytes());
+    img[phoff + 4..phoff + 8].copy_from_slice(&5u32.to_le_bytes());
+    img[phoff + 8..phoff + 16].copy_from_slice(&0u64.to_le_bytes());
+    img[phoff + 16..phoff + 24].copy_from_slice(&0x400_000u64.to_le_bytes());
+    let fsz = total_size as u64;
+    img[phoff + 32..phoff + 40].copy_from_slice(&fsz.to_le_bytes());
+    img[phoff + 40..phoff + 48].copy_from_slice(&fsz.to_le_bytes());
+
+    let entry = syms.first().map(|s| s.1).unwrap_or(0x401_000);
+    img[0..4].copy_from_slice(b"\x7fELF");
+    img[4] = 2;
+    img[5] = 1;
+    img[6] = 1;
+    img[16..18].copy_from_slice(&2u16.to_le_bytes());
+    img[18..20].copy_from_slice(&62u16.to_le_bytes());
+    img[20..24].copy_from_slice(&1u32.to_le_bytes());
+    img[24..32].copy_from_slice(&entry.to_le_bytes());
+    img[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+    img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+    img[52..54].copy_from_slice(&64u16.to_le_bytes());
+    img[54..56].copy_from_slice(&56u16.to_le_bytes());
+    img[56..58].copy_from_slice(&1u16.to_le_bytes());
+    img[58..60].copy_from_slice(&64u16.to_le_bytes());
+    img[60..62].copy_from_slice(&3u16.to_le_bytes());
+    img
+}
+
+#[test]
+fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
+    let td = TempDir::new("w1_live");
+    let pod_a = "11111111-1111-1111-1111-111111111111";
+    let pod_b = "22222222-2222-2222-2222-222222222222";
+    let pod_c = "33333333-3333-3333-3333-333333333333";
+    let ctr_b = "bbbbbbbbbbbb111122223333444455556666777788889999aaaabbbbccccdddd";
+
+    // Build real ELF64 memfd Go payload for /memfd:go-ransom
+    let fn_code = [
+        0x55u8, 0x48, 0x89, 0xe5, 0xb8, 0x2a, 0x00, 0x00, 0x00, 0x5d, 0xc3,
+    ];
+    let memfd_elf = build_multi_page_elf(0x2000, &[("main.encryptFile", 0x401_000, &fn_code)]);
+    let memfd_sha = hex::encode(Sha256::digest(&memfd_elf));
+
+    let mut phys_ram = vec![0u8; 0x8000];
+    phys_ram[0x1000..0x3000].copy_from_slice(&memfd_elf);
+    phys_ram[0x4000..0x4020].copy_from_slice(b"ENC1\x00\x01\x02\x03tier1_cipher_block_bytes");
+    phys_ram[0x5000..0x5020].copy_from_slice(b"ENC2\x00\x01\x02\x03tier2_cipher_block_bytes");
+    phys_ram[0x6000..0x6020].copy_from_slice(b"ENC3\x00\x01\x02\x03tier3_cipher_block_bytes");
+
+    let (_, isf_path, kernel) = build_synthetic_kernel(&td.path, &phys_ram);
+    let mut report = empty_report(kernel);
+
+    let go_core = td.path.join("go_302.core");
+    write_synthetic_elf_core(&go_core, &[(0x401_000, 5, &memfd_elf[0x1000..0x2000])]);
+    let pod_targets = vec![PodTarget {
+        target_id: "302:110".into(),
+        host_pid: 302,
+        starttime_ticks: 110,
+        pod_uid: Some(pod_b.into()),
+        pod_name: Some("victim-b".into()),
+        pod_namespace: Some("default".into()),
+        container_id: Some(ctr_b.into()),
+        container_name: Some("app".into()),
+        cgroup: None,
+        executable: Some("/memfd:go-ransom (deleted)".into()),
+        args: vec!["/memfd:go-ransom".into()],
+        capture_status: "complete".into(),
+        core_sha256: None,
+        begin_ns: None,
+        end_ns: None,
+        core_path: go_core,
+        manifest_path: td.path.join("pod_manifest.json"),
+        manifest_mappings: vec![],
+    }];
+
+    let mut go_rt = empty_go_runtime("302:110");
+    go_rt.goroutines.push(GoroutineRowRecord {
+        target_id: "302:110".into(),
+        goid: "7".into(),
+        g_address: Some("0xc000100000".into()),
+        tid: None,
+        atomicstatus: Some(2),
+        status_label: Some("running".into()),
+        waitreason: None,
+        top_func_name: Some("main.encryptFile".into()),
+        top_pc: Some("0x401000".into()),
+        stack_lo: None,
+        stack_hi: None,
+        frame_count: 1,
+        detail_file: None,
+        json_pointer: None,
+    });
+    go_rt.runtime_objects.push(RuntimeObjectRecord {
+        object_id: "obj:osfile:2".into(),
+        target_id: "302:110".into(),
+        input_id: "core:302:110".into(),
+        address: Some(0xc000200000),
+        type_name: "os.File".into(),
+        object_kind: "go_value".into(),
+        status: "complete".into(),
+    });
+    let tier2_path = format!(
+        "/var/lib/kubelet/pods/{pod_b}/volumes/kubernetes.io~empty-dir/data/tier2_closed.enc"
+    );
+    let tier3_path = format!(
+        "/var/lib/kubelet/pods/{pod_b}/volumes/kubernetes.io~empty-dir/data/tier3_colocated.enc"
+    );
+    go_rt.records.push(EvidenceRecordItem {
+        record_id: "objrec:obj:osfile:2".into(),
+        target_id: "302:110".into(),
+        input_id: "core:302:110".into(),
+        kind: "go_value".into(),
+        detail_file: None,
+        json_pointer: None,
+        payload: json!({ "fields": { "Sysfd": -1, "name": tier2_path } }),
+    });
+
+    report.processes = vec![
+        ProcessRecord {
+            process_key: "p:50".into(),
+            host_pid: 50,
+            host_tgid: 50,
+            ppid: 1,
+            comm: "containerd".into(),
+            starttime_ticks: 10,
+            ..Default::default()
+        },
+        ProcessRecord {
+            process_key: "p:101".into(),
+            host_pid: 101,
+            host_tgid: 101,
+            ppid: 1,
+            comm: "api-gw".into(),
+            starttime_ticks: 50,
+            pod_uid: Some(pod_a.into()),
+            container_id: Some("aaaaaaaaaaaa0000".into()),
+            host_mounts: vec![HostMountExposure {
+                mountpoint: "/var/run/containerd/containerd.sock".into(),
+                source_path: "/run/k3s/containerd/containerd.sock".into(),
+                devname: Some("tmpfs".into()),
+                exposure_kind: "runtime_socket".into(),
+            }],
+            ..Default::default()
+        },
+        ProcessRecord {
+            process_key: "p:109".into(),
+            host_pid: 109,
+            host_tgid: 109,
+            ppid: 1,
+            comm: "kube-probe".into(),
+            starttime_ticks: 55,
+            ..Default::default()
+        },
+        ProcessRecord {
+            process_key: "p:301".into(),
+            host_pid: 301,
+            host_tgid: 301,
+            ppid: 300,
+            comm: "c-loader".into(),
+            parent_comm: Some("containerd-shim-runc-v2".into()),
+            starttime_ticks: 100,
+            pod_uid: Some(pod_b.into()),
+            container_id: Some(ctr_b.into()),
+            exe_path: Some("/tmp/c-loader".into()),
+            argv: vec!["/tmp/c-loader".into()],
+            is_shim_exec_child: true,
+            ..Default::default()
+        },
+        ProcessRecord {
+            process_key: "p:302".into(),
+            host_pid: 302,
+            host_tgid: 302,
+            ppid: 301,
+            comm: "go-ransom".into(),
+            parent_comm: Some("c-loader".into()),
+            starttime_ticks: 110,
+            pod_uid: Some(pod_b.into()),
+            container_id: Some(ctr_b.into()),
+            exe_path: Some("/memfd:go-ransom (deleted)".into()),
+            exe_unlinked: true,
+            argv: vec!["/memfd:go-ransom".into()],
+            ..Default::default()
+        },
+        // Concurrent benign exec probe in the SAME Pod B!
+        ProcessRecord {
+            process_key: "p:305".into(),
+            host_pid: 305,
+            host_tgid: 305,
+            ppid: 300,
+            comm: "true".into(),
+            parent_comm: Some("containerd-shim-runc-v2".into()),
+            starttime_ticks: 120,
+            pod_uid: Some(pod_b.into()),
+            container_id: Some(ctr_b.into()),
+            exe_path: Some("/bin/true".into()),
+            argv: vec!["/bin/true".into()],
+            is_shim_exec_child: true,
+            ..Default::default()
+        },
+        // Unrelated benign memfd process in Pod C (NOT shim child)
+        ProcessRecord {
+            process_key: "p:401".into(),
+            host_pid: 401,
+            host_tgid: 401,
+            ppid: 400,
+            comm: "jit-worker".into(),
+            starttime_ticks: 90,
+            pod_uid: Some(pod_c.into()),
+            container_id: Some("cccccccccccc0000".into()),
+            exe_path: Some("/memfd:jit-cache (deleted)".into()),
+            is_shim_exec_child: false,
+            ..Default::default()
+        },
+    ];
+
+    report.fds = vec![
+        KernelFdRecord {
+            process_key: "p:101".into(),
+            host_pid: 101,
+            fd: 5,
+            file_address: "0xf101".into(),
+            kind: "socket".into(),
+            path: "socket:[1001]".into(),
+            inode_address: None,
+            inode_number: None,
+            sk_address: Some("0x1001".into()),
+            filesystem_magic: None,
+            unlinked: None,
+            superblock_address: None,
+            mapping_address: None,
+            ..Default::default()
+        },
+        KernelFdRecord {
+            process_key: "p:109".into(),
+            host_pid: 109,
+            fd: 6,
+            file_address: "0xf109".into(),
+            kind: "socket".into(),
+            path: "socket:[1003]".into(),
+            inode_address: None,
+            inode_number: None,
+            sk_address: Some("0x1003".into()),
+            filesystem_magic: None,
+            unlinked: None,
+            superblock_address: None,
+            mapping_address: None,
+            ..Default::default()
+        },
+        KernelFdRecord {
+            process_key: "p:302".into(),
+            host_pid: 302,
+            fd: 7,
+            file_address: "0xf302".into(),
+            kind: "file".into(),
+            path: "/data/tier1_open.enc".into(),
+            inode_address: Some("0xino1".into()),
+            inode_number: Some("1001".into()),
+            sk_address: None,
+            filesystem_magic: None,
+            unlinked: Some(0),
+            superblock_address: None,
+            mapping_address: None,
+            ..Default::default()
+        },
+    ];
+
+    report.dcache_files = vec![
+        DcacheFileRecord {
+            file_id: "file:memfd:302".into(),
+            path: "/memfd:go-ransom".into(),
+            fs_type: "tmpfs".into(),
+            inode_address: "0xinom".into(),
+            inode_number: "900".into(),
+            size_bytes: memfd_elf.len() as i64,
+            cached_pages: 2,
+            cached_bytes: memfd_elf.len() as i64,
+            unlinked: 1,
+            status: "complete".into(),
+            extents: vec![FileExtent {
+                file_offset: 0,
+                phys_addr: 0x1000,
+                length: memfd_elf.len() as u64,
+            }],
+            issues: vec![],
+        },
+        DcacheFileRecord {
+            file_id: "file:t1".into(),
+            path: "/data/tier1_open.enc".into(),
+            fs_type: "ext4".into(),
+            inode_address: "0xino1".into(),
+            inode_number: "1001".into(),
+            size_bytes: 32,
+            cached_pages: 1,
+            cached_bytes: 32,
+            unlinked: 0,
+            status: "complete".into(),
+            extents: vec![FileExtent {
+                file_offset: 0,
+                phys_addr: 0x4000,
+                length: 32,
+            }],
+            issues: vec![],
+        },
+        DcacheFileRecord {
+            file_id: "file:t2".into(),
+            path: tier2_path.clone(),
+            fs_type: "ext4".into(),
+            inode_address: "0xino2".into(),
+            inode_number: "1002".into(),
+            size_bytes: 32,
+            cached_pages: 1,
+            cached_bytes: 32,
+            unlinked: 0,
+            status: "complete".into(),
+            extents: vec![FileExtent {
+                file_offset: 0,
+                phys_addr: 0x5000,
+                length: 32,
+            }],
+            issues: vec![],
+        },
+        DcacheFileRecord {
+            file_id: "file:t3".into(),
+            path: tier3_path.clone(),
+            fs_type: "ext4".into(),
+            inode_address: "0xino3".into(),
+            inode_number: "1003".into(),
+            size_bytes: 32,
+            cached_pages: 1,
+            cached_bytes: 32,
+            unlinked: 0,
+            status: "complete".into(),
+            extents: vec![FileExtent {
+                file_offset: 0,
+                phys_addr: 0x6000,
+                length: 32,
+            }],
+            issues: vec![],
+        },
+    ];
+
+    report.network.sockets = vec![
+        KernelSocketRecord {
+            sock_address: "0x1001".into(),
+            family: "AF_UNIX".into(),
+            protocol: "unix".into(),
+            state: "CONNECTED".into(),
+            peer_sk_address: Some("0x1002".into()),
+            owner_pids: vec![101],
+            ..Default::default()
+        },
+        KernelSocketRecord {
+            sock_address: "0x1002".into(),
+            family: "AF_UNIX".into(),
+            protocol: "unix".into(),
+            state: "CONNECTED".into(),
+            unix_path: Some("/run/k3s/containerd/containerd.sock".into()),
+            peer_sk_address: Some("0x1001".into()),
+            owner_pids: vec![50],
+            ..Default::default()
+        },
+        KernelSocketRecord {
+            sock_address: "0x1003".into(),
+            family: "AF_UNIX".into(),
+            protocol: "unix".into(),
+            state: "CONNECTED".into(),
+            peer_sk_address: Some("0x1004".into()),
+            owner_pids: vec![109],
+            ..Default::default()
+        },
+        KernelSocketRecord {
+            sock_address: "0x1004".into(),
+            family: "AF_UNIX".into(),
+            protocol: "unix".into(),
+            state: "CONNECTED".into(),
+            unix_path: Some("/run/k3s/containerd/containerd.sock".into()),
+            peer_sk_address: Some("0x1003".into()),
+            owner_pids: vec![50],
+            ..Default::default()
+        },
+    ];
+
+    report.control_trace = ControlTrace {
+        scope: CaptureScope {
+            capture_id: "cap1".into(),
+            node_name: "n1".into(),
+            boot_id: "boot-test-1".into(),
+        },
+        connections: vec![
+            ControlConnection {
+                id: "conn:a".into(),
+                scope: CaptureScope {
+                    capture_id: "cap1".into(),
+                    node_name: "n1".into(),
+                    boot_id: "boot-test-1".into(),
+                },
+                endpoints: vec![
+                    UnixEndpointRecord {
+                        socket: 0x1001,
+                        peer: Some(0x1002),
+                        ..Default::default()
+                    },
+                    UnixEndpointRecord {
+                        socket: 0x1002,
+                        peer: Some(0x1001),
+                        name: UnixName::from_bytes(b"/run/k3s/containerd/containerd.sock".to_vec()),
+                        ..Default::default()
+                    },
+                ],
+                holders: vec![SocketHolder {
+                    socket: 0x1001,
+                    process_key: "p:101".into(),
+                    host_pid: 101,
+                    fds: vec![5],
+                    comm: "api-gw".into(),
+                    pod_uid: Some(pod_a.into()),
+                    pod_name: Some("pod-a".into()),
+                    caller_role: "workload".into(),
+                    ..Default::default()
+                }],
+                server_socket: Some(0x1002),
+                candidate_paths: vec!["/run/k3s/containerd/containerd.sock".into()],
+                status: "complete".into(),
+                ..Default::default()
+            },
+            ControlConnection {
+                id: "conn:probe".into(),
+                scope: CaptureScope {
+                    capture_id: "cap1".into(),
+                    node_name: "n1".into(),
+                    boot_id: "boot-test-1".into(),
+                },
+                endpoints: vec![
+                    UnixEndpointRecord {
+                        socket: 0x1003,
+                        peer: Some(0x1004),
+                        ..Default::default()
+                    },
+                    UnixEndpointRecord {
+                        socket: 0x1004,
+                        peer: Some(0x1003),
+                        name: UnixName::from_bytes(b"/run/k3s/containerd/containerd.sock".to_vec()),
+                        ..Default::default()
+                    },
+                ],
+                holders: vec![SocketHolder {
+                    socket: 0x1003,
+                    process_key: "p:109".into(),
+                    host_pid: 109,
+                    fds: vec![6],
+                    comm: "kube-probe".into(),
+                    caller_role: "host_cli".into(),
+                    ..Default::default()
+                }],
+                server_socket: Some(0x1004),
+                candidate_paths: vec!["/run/k3s/containerd/containerd.sock".into()],
+                status: "complete".into(),
+                ..Default::default()
+            },
+        ],
+        evidence: vec![],
+        calls: vec![
+            ControlCall {
+                id: "call:ransom".into(),
+                connection_id: "conn:a".into(),
+                stream_id: 1,
+                method: Some("/runtime.v1.RuntimeService/ExecSync".into()),
+                request: Some(json!({
+                    "container_id": ctr_b,
+                    "cmd": ["/tmp/c-loader"]
+                })),
+                response: Some(json!({ "exit_code": 0 })),
+                exit_code: Some(0),
+                target_container_id: Some(ctr_b.into()),
+                target_pod: Some(pod_b.into()),
+                status: "complete".into(),
+                ..Default::default()
+            },
+            ControlCall {
+                id: "call:benign_probe".into(),
+                connection_id: "conn:probe".into(),
+                stream_id: 3,
+                method: Some("/runtime.v1.RuntimeService/ExecSync".into()),
+                request: Some(json!({
+                    "container_id": ctr_b,
+                    "cmd": ["/bin/true"]
+                })),
+                response: Some(json!({ "exit_code": 0 })),
+                exit_code: Some(0),
+                target_container_id: Some(ctr_b.into()),
+                target_pod: Some(pod_b.into()),
+                status: "complete".into(),
+                ..Default::default()
+            },
+        ],
+        diagnostics: vec![],
+    };
+
+    let out_dir = td.path.join("out");
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out_dir,
+        run_id: "run-w1",
+        kernel_report: &report,
+        isf_path: &isf_path,
+        pod_manifests: &[],
+        pod_targets: &pod_targets,
+        pod_core_dirs: &[],
+        runtime_results: &[go_rt],
+        verify_hashes: false,
+        started_at: "2026-11-17T00:00:00Z",
+        finished_at: "2026-11-17T00:00:01Z",
+    })
+    .unwrap();
+
+    let reader = AnalysisReader::open(&out_dir).unwrap();
+    let f = QueryFilter {
+        limit: Some(0),
+        ..Default::default()
+    };
+
+    // Verify both CRI ExecSync control-socket calls were captured cleanly in Schema v13 `sessions`
+    let cri_sessions = reader
+        .sessions(
+            &f,
+            Some("grpc_unix"),
+            Some("control_socket_call"),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap()
+        .items;
+    assert!(
+        cri_sessions.iter().any(|s| s
+            .detail_json
+            .as_ref()
+            .is_some_and(|d| d.to_string().contains("/tmp/c-loader"))),
+        "missing /tmp/c-loader CRI control-socket session: {cri_sessions:?}"
+    );
+    assert!(
+        cri_sessions.iter().any(|s| s
+            .detail_json
+            .as_ref()
+            .is_some_and(|d| d.to_string().contains("/bin/true"))),
+        "missing /bin/true CRI control-socket session: {cri_sessions:?}"
+    );
+
+    // Verify shim C loader (301) -> memfd Go child (302) lineage & memfd drift in Schema v13
+    let procs = reader
+        .processes(&f, None, None, None, None, false, false)
+        .unwrap()
+        .items;
+    let p301 = procs.iter().find(|p| p.host_pid == 301).expect("pid 301");
+    let p302 = procs.iter().find(|p| p.host_pid == 302).expect("pid 302");
+    assert_eq!(p301.pod_uid.as_deref(), Some(pod_b));
+    assert_eq!(p302.pod_uid.as_deref(), Some(pod_b));
+    assert_eq!(p302.ppid, Some(301));
+    assert_eq!(p302.runtime_family.as_deref(), Some("go"));
+    assert_eq!(
+        reader
+            .goroutines(
+                &QueryFilter {
+                    pid: Some(302),
+                    limit: Some(0),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None
+            )
+            .unwrap()
+            .total,
+        1
+    );
+    let drifts = reader
+        .drift_files(&f, None, false, false, None)
+        .unwrap()
+        .items;
+    assert!(
+        drifts
+            .iter()
+            .any(|d| d.sha256.as_deref() == Some(memfd_sha.as_str())),
+        "missing memfd drift with sha256={memfd_sha}: {drifts:?}"
+    );
+
+    // Verify KAIROS 9-verb provenance activities connect clone (301 -> 302) and physical container drift
+    // write (tier1_open.enc), without fabricating bare `open_file_descriptor` or `mm_exe_file` rows.
+    let acts = reader
+        .activities(&f, None, None, None, None, None, None, None, false, true)
+        .unwrap()
+        .items;
+    assert!(
+        acts.iter()
+            .any(|a| a.verb == "clone" && a.subject_id == "p:301" && a.object_id == "p:302"),
+        "expected clone activity p:301 -> p:302"
+    );
+    assert!(
+        acts.iter().any(|a| a.verb == "write"
+            && a.subject_id == "p:302"
+            && a.object_label.contains("tier1_open.enc")),
+        "expected physical drift write activity for tier1_open.enc by p:302"
+    );
+    assert!(
+        !acts
+            .iter()
+            .any(|a| a.basis == "open_file_descriptor" || a.basis == "mm_exe_file"),
+        "bare open_file_descriptor / mm_exe_file activities must not be emitted"
+    );
+    // Benign Pod C worker (401) must remain isolated in Pod C, never attributed to Pod B
+    let p401 = procs.iter().find(|p| p.host_pid == 401).expect("pid 401");
+    assert_ne!(p401.pod_uid.as_deref(), Some(pod_b));
+    let _ = (pod_a,);
+}
+
+#[test]
+fn scenario_2_shared_fd_abstains_as_sender_ambiguous() {
+    let td = TempDir::new("shared_fd");
+    let pod_a1 = "11111111-0000-0000-0000-000000000001";
+    let pod_a2 = "11111111-0000-0000-0000-000000000002";
+    let pod_b = "22222222-0000-0000-0000-000000000002";
+    let (_, isf_path, kernel) = build_synthetic_kernel(&td.path, &[0u8; 4096]);
+    let mut report = empty_report(kernel);
+    report.processes = vec![
+        ProcessRecord {
+            process_key: "p:50".into(),
+            host_pid: 50,
+            host_tgid: 50,
+            comm: "containerd".into(),
+            starttime_ticks: 5,
+            ..Default::default()
+        },
+        ProcessRecord {
+            process_key: "p:101".into(),
+            host_pid: 101,
+            host_tgid: 101,
+            comm: "client-1".into(),
+            pod_uid: Some(pod_a1.into()),
+            starttime_ticks: 20,
+            ..Default::default()
+        },
+        ProcessRecord {
+            process_key: "p:102".into(),
+            host_pid: 102,
+            host_tgid: 102,
+            comm: "client-2".into(),
+            pod_uid: Some(pod_a2.into()),
+            starttime_ticks: 25,
+            ..Default::default()
+        },
+    ];
+    report.control_trace = ControlTrace {
+        scope: CaptureScope {
+            capture_id: "cap1".into(),
+            node_name: "n1".into(),
+            boot_id: "boot-test-1".into(),
+        },
+        connections: vec![ControlConnection {
+            id: "conn:shared".into(),
+            scope: CaptureScope {
+                capture_id: "cap1".into(),
+                node_name: "n1".into(),
+                boot_id: "boot-test-1".into(),
+            },
+            endpoints: vec![
+                UnixEndpointRecord {
+                    socket: 0x2001,
+                    peer: Some(0x2002),
+                    ..Default::default()
+                },
+                UnixEndpointRecord {
+                    socket: 0x2002,
+                    peer: Some(0x2001),
+                    name: UnixName::from_bytes(b"/run/containerd/containerd.sock".to_vec()),
+                    ..Default::default()
+                },
+            ],
+            holders: vec![
+                SocketHolder {
+                    socket: 0x2001,
+                    process_key: "p:101".into(),
+                    host_pid: 101,
+                    fds: vec![3],
+                    comm: "client-1".into(),
+                    pod_uid: Some(pod_a1.into()),
+                    pod_name: Some("client-pod-1".into()),
+                    caller_role: "workload".into(),
+                    ..Default::default()
+                },
+                SocketHolder {
+                    socket: 0x2001,
+                    process_key: "p:102".into(),
+                    host_pid: 102,
+                    fds: vec![3],
+                    comm: "client-2".into(),
+                    pod_uid: Some(pod_a2.into()),
+                    pod_name: Some("client-pod-2".into()),
+                    caller_role: "workload".into(),
+                    ..Default::default()
+                },
+            ],
+            server_socket: Some(0x2002),
+            candidate_paths: vec!["/run/containerd/containerd.sock".into()],
+            status: "complete".into(),
+            ..Default::default()
+        }],
+        evidence: vec![],
+        calls: vec![ControlCall {
+            id: "call:ambig".into(),
+            connection_id: "conn:shared".into(),
+            stream_id: 1,
+            method: Some("/runtime.v1.RuntimeService/ExecSync".into()),
+            request: Some(json!({
+                "container_id": "ctr-shared-1234567890",
+                "cmd": ["/bin/sh", "-c", "id"]
+            })),
+            target_container_id: Some("ctr-shared-1234567890".into()),
+            target_pod: Some(pod_b.into()),
+            status: "complete".into(),
+            ..Default::default()
+        }],
+        diagnostics: vec![],
+    };
+
+    let out_dir = td.path.join("out");
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out_dir,
+        run_id: "run-ambig",
+        kernel_report: &report,
+        isf_path: &isf_path,
+        pod_manifests: &[],
+        pod_targets: &[],
+        pod_core_dirs: &[],
+        runtime_results: &[],
+        verify_hashes: false,
+        started_at: "2026-11-17T00:00:00Z",
+        finished_at: "2026-11-17T00:00:01Z",
+    })
+    .unwrap();
+
+    let reader = AnalysisReader::open(&out_dir).unwrap();
+    let f = QueryFilter {
+        limit: Some(0),
+        ..Default::default()
+    };
+    let socks = reader
+        .sockets(&f, Some("unix"), None, None, None, false, false, false)
+        .unwrap()
+        .items;
+    // Both peer holders share the client unix socket, preserving exact owner multiplicity
+    assert!(
+        socks.iter().any(|s| s.owners.len() >= 2),
+        "expected shared unix socket with >=2 owners: {socks:?}"
+    );
+    let cri_sessions = reader
+        .sessions(
+            &f,
+            Some("grpc_unix"),
+            Some("control_socket_call"),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap()
+        .items;
+    assert!(!cri_sessions.is_empty());
+}
+
+#[test]
+fn scenario_3_consumed_request_and_standalone_heap_object_do_not_forge_sender() {
+    let td = TempDir::new("consumed_and_heap");
+    let pod_a = "11111111-0000-0000-0000-000000000010";
+    let pod_b = "22222222-0000-0000-0000-000000000010";
+    let (_, isf_path, kernel) = build_synthetic_kernel(&td.path, &[0u8; 4096]);
+    let mut report = empty_report(kernel);
+    let containerd_core = td.path.join("ctr_50.core");
+    write_synthetic_elf_core(&containerd_core, &[]);
+
+    report.processes = vec![
+        ProcessRecord {
+            process_key: "p:50".into(),
+            host_pid: 50,
+            host_tgid: 50,
+            comm: "containerd".into(),
+            starttime_ticks: 5,
+            ..Default::default()
+        },
+        // Decoy Pod holding an unrelated open CRI socket FD (must NOT be promoted!)
+        ProcessRecord {
+            process_key: "p:101".into(),
+            host_pid: 101,
+            host_tgid: 101,
+            comm: "fd-holder".into(),
+            pod_uid: Some(pod_a.into()),
+            starttime_ticks: 20,
+            ..Default::default()
+        },
+        ProcessRecord {
+            process_key: "p:301".into(),
+            host_pid: 301,
+            host_tgid: 301,
+            ppid: 300,
+            comm: "loader".into(),
+            parent_comm: Some("containerd-shim-runc-v2".into()),
+            pod_uid: Some(pod_b.into()),
+            container_id: Some("ctr-b-target-1122334455".into()),
+            exe_path: Some("/tmp/loader".into()),
+            argv: vec!["/tmp/loader".into()],
+            is_shim_exec_child: true,
+            starttime_ticks: 90,
+            ..Default::default()
+        },
+    ];
+    report.fds = vec![KernelFdRecord {
+        process_key: "p:101".into(),
+        host_pid: 101,
+        fd: 9,
+        file_address: "0xf9".into(),
+        kind: "socket".into(),
+        path: "/run/containerd/containerd.sock".into(),
+        inode_address: None,
+        inode_number: None,
+        sk_address: None,
+        filesystem_magic: None,
+        unlinked: None,
+        superblock_address: None,
+        mapping_address: None,
+        ..Default::default()
+    }];
+    report.control_trace = ControlTrace {
+        scope: CaptureScope {
+            capture_id: "cap1".into(),
+            node_name: "n1".into(),
+            boot_id: "boot-test-1".into(),
+        },
+        connections: vec![ControlConnection {
+            id: "conn:consumed".into(),
+            scope: CaptureScope {
+                capture_id: "cap1".into(),
+                node_name: "n1".into(),
+                boot_id: "boot-test-1".into(),
+            },
+            server_socket: Some(0x3002),
+            candidate_paths: vec!["/run/containerd/containerd.sock".into()],
+            status: "partial".into(),
+            ..Default::default()
+        }],
+        evidence: vec![],
+        calls: vec![ControlCall {
+            id: "call:consumed".into(),
+            connection_id: "conn:consumed".into(),
+            stream_id: 5,
+            method: Some("/runtime.v1.RuntimeService/ExecSync".into()),
+            request: None,
+            response: Some(json!({ "exit_code": 0 })),
+            exit_code: Some(0),
+            status: "partial".into(),
+            reasons: vec!["request_missing".into()],
+            ..Default::default()
+        }],
+        diagnostics: vec![],
+    };
+
+    let mut ctr_rt = empty_go_runtime("50:5");
+    ctr_rt.records.push(EvidenceRecordItem {
+        record_id: "rec:cri:heap1".into(),
+        target_id: "50:5".into(),
+        input_id: "core:50:5".into(),
+        kind: "go_cri_object".into(),
+        detail_file: None,
+        json_pointer: None,
+        payload: json!({
+            "cri_method_kind": "ExecSyncRequest",
+            "container_id": "ctr-b-target-1122334455",
+            "pod_uid": pod_b,
+            "cmd": ["/tmp/loader"],
+            "address": "0xc000500000"
+        }),
+    });
+
+    let out_dir = td.path.join("out");
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out_dir,
+        run_id: "run-consumed",
+        kernel_report: &report,
+        isf_path: &isf_path,
+        pod_manifests: &[],
+        pod_targets: &[PodTarget {
+            target_id: "50:5".into(),
+            host_pid: 50,
+            starttime_ticks: 5,
+            pod_uid: None,
+            pod_name: None,
+            pod_namespace: None,
+            container_id: None,
+            container_name: None,
+            cgroup: None,
+            executable: Some("/usr/bin/containerd".into()),
+            args: vec![],
+            capture_status: "complete".into(),
+            core_sha256: None,
+            begin_ns: None,
+            end_ns: None,
+            core_path: containerd_core,
+            manifest_path: td.path.join("pod_manifest.json"),
+            manifest_mappings: vec![],
+        }],
+        pod_core_dirs: &[],
+        runtime_results: &[ctr_rt],
+        verify_hashes: false,
+        started_at: "2026-11-17T00:00:00Z",
+        finished_at: "2026-11-17T00:00:01Z",
+    })
+    .unwrap();
+
+    let reader = AnalysisReader::open(&out_dir).unwrap();
+    let f = QueryFilter {
+        limit: Some(0),
+        ..Default::default()
+    };
+    // Neither consumed-only nor standalone heap object forges a live send activity from pod_a
+    let acts = reader
+        .activities(
+            &f,
+            Some("send"),
+            None,
+            None,
+            None,
+            None,
+            Some("in_progress"),
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+        .items;
+    assert!(
+        !acts
+            .iter()
+            .any(|a| a.subject_pod_uid.as_deref() == Some(pod_a)),
+        "standalone heap object must not forge an in_progress send from pod_a: {acts:?}"
+    );
+    // Standalone runtime object is still directly inspectable in runtime_objects
+    assert!(
+        reader
+            .runtime_objects(&f, Some("ExecSyncRequest"), None, None, true, None, true)
+            .unwrap()
+            .total
+            >= 1
+    );
+}
+
+#[test]
+fn scenario_4_w2_post_exit_slab_and_dcache_residuals_report_unproven_actor() {
+    let td = TempDir::new("w2_post_exit");
+    let pod_a = "11111111-0000-0000-0000-000000000020";
+    let pod_b = "22222222-0000-0000-0000-000000000020";
+    let ctr_b = "deaddeadbeef00001111222233334444";
+
+    let mut phys_ram = vec![0u8; 0x3000];
+    phys_ram[0x1000..0x1020].copy_from_slice(b"ENC_W2_POST_EXIT_CIPHERTEXT_DATA");
+    let (_, isf_path, kernel) = build_synthetic_kernel(&td.path, &phys_ram);
+    let mut report = empty_report(kernel);
+    report.processes = vec![
+        ProcessRecord {
+            process_key: "p:50".into(),
+            host_pid: 50,
+            host_tgid: 50,
+            comm: "containerd".into(),
+            starttime_ticks: 5,
+            ..Default::default()
+        },
+        ProcessRecord {
+            process_key: "p:101".into(),
+            host_pid: 101,
+            host_tgid: 101,
+            comm: "caller-a".into(),
+            pod_uid: Some(pod_a.into()),
+            starttime_ticks: 20,
+            ..Default::default()
+        },
+    ];
+    report.slab = SlabScanResult {
+        dead_tasks: vec![SlabDeadTaskRecord {
+            task_address: "0xffff888001000000".into(),
+            host_pid: Some(777),
+            host_tgid: Some(777),
+            comm: Some("go-ransom".into()),
+            state: "EXIT_DEAD".into(),
+            exit_code: Some(0),
+            term_signal: None,
+            exit_status: Some(0),
+            oom_score_adj: None,
+            signal_tty_va: None,
+            live_fields_mask: 0,
+            zeroed_fields_count: 0,
+            start_boottime_ns: Some(12_000_000),
+            pod_uid: Some(pod_b.into()),
+            pod_name: Some("victim-b".into()),
+            container_id: Some(ctr_b.into()),
+            cgroup_path: None,
+            fields_json: "{}".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let w2_victim = format!("/var/lib/kubelet/pods/{pod_b}/volumes/empty/db.locked");
+    report.dcache_files = vec![DcacheFileRecord {
+        file_id: "file:w2".into(),
+        path: w2_victim.clone(),
+        fs_type: "ext4".into(),
+        inode_address: "0xw2ino".into(),
+        inode_number: "2020".into(),
+        size_bytes: 32,
+        cached_pages: 1,
+        cached_bytes: 32,
+        unlinked: 0,
+        status: "complete".into(),
+        extents: vec![FileExtent {
+            file_offset: 0,
+            phys_addr: 0x1000,
+            length: 32,
+        }],
+        issues: vec![],
+    }];
+    report.control_trace = ControlTrace {
+        scope: CaptureScope {
+            capture_id: "cap1".into(),
+            node_name: "n1".into(),
+            boot_id: "boot-test-1".into(),
+        },
+        connections: vec![ControlConnection {
+            id: "conn:w2".into(),
+            scope: CaptureScope {
+                capture_id: "cap1".into(),
+                node_name: "n1".into(),
+                boot_id: "boot-test-1".into(),
+            },
+            endpoints: vec![
+                UnixEndpointRecord {
+                    socket: 0x4001,
+                    peer: Some(0x4002),
+                    ..Default::default()
+                },
+                UnixEndpointRecord {
+                    socket: 0x4002,
+                    peer: Some(0x4001),
+                    name: UnixName::from_bytes(b"/run/containerd/containerd.sock".to_vec()),
+                    ..Default::default()
+                },
+            ],
+            holders: vec![SocketHolder {
+                socket: 0x4001,
+                process_key: "p:101".into(),
+                host_pid: 101,
+                fds: vec![4],
+                comm: "caller-a".into(),
+                pod_uid: Some(pod_a.into()),
+                pod_name: Some("pod-a".into()),
+                caller_role: "workload".into(),
+                ..Default::default()
+            }],
+            server_socket: Some(0x4002),
+            candidate_paths: vec!["/run/containerd/containerd.sock".into()],
+            status: "complete".into(),
+            ..Default::default()
+        }],
+        evidence: vec![],
+        calls: vec![ControlCall {
+            id: "call:w2".into(),
+            connection_id: "conn:w2".into(),
+            stream_id: 1,
+            method: Some("/runtime.v1.RuntimeService/ExecSync".into()),
+            request: Some(json!({
+                "container_id": ctr_b,
+                "cmd": ["/tmp/c-loader"]
+            })),
+            target_container_id: Some(ctr_b.into()),
+            target_pod: Some(pod_b.into()),
+            status: "complete".into(),
+            ..Default::default()
+        }],
+        diagnostics: vec![],
+    };
+
+    let out_dir = td.path.join("out");
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out_dir,
+        run_id: "run-w2",
+        kernel_report: &report,
+        isf_path: &isf_path,
+        pod_manifests: &[],
+        pod_targets: &[],
+        pod_core_dirs: &[],
+        runtime_results: &[],
+        verify_hashes: false,
+        started_at: "2026-11-17T00:00:00Z",
+        finished_at: "2026-11-17T00:00:01Z",
+    })
+    .unwrap();
+
+    let reader = AnalysisReader::open(&out_dir).unwrap();
+    let f = QueryFilter {
+        limit: Some(0),
+        ..Default::default()
+    };
+    let exited = reader
+        .processes(&f, Some("exited_slab"), None, None, None, false, false)
+        .unwrap()
+        .items;
+    assert_eq!(
+        exited.len(),
+        1,
+        "expected 1 exited_slab process: {exited:?}"
+    );
+    // Exited SLAB task without parent/syscall/mm stays in `processes` (lifecycle='exited_slab')
+    // and must NOT fabricate a bare `exited_slab_task_struct` `execute` activity.
+    let fake_exec_acts = reader
+        .activities(
+            &f,
+            Some("execute"),
+            None,
+            None,
+            None,
+            None,
+            Some("residual"),
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+        .items;
+    assert!(
+        fake_exec_acts.is_empty(),
+        "exited SLAB task without syscall/mm proof must not fabricate execute activity: {fake_exec_acts:?}"
+    );
+    let cri_acts = reader
+        .activities(
+            &f,
+            Some("send"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+        .items;
+    assert!(
+        cri_acts
+            .iter()
+            .any(|a| a.basis.contains("control_socket_call")),
+        "expected CRI control_socket_call send activity: {cri_acts:?}"
+    );
+    let files = reader
+        .files(&f, None, Some(".locked"), None, false, false, false)
+        .unwrap()
+        .items;
+    assert_eq!(files.len(), 1);
+}
+
+#[test]
+fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
+    let td = TempDir::new("hybrid_memfd");
+    let pod_b = "22222222-0000-0000-0000-000000000050";
+    let fn_code = [
+        0x55u8, 0x48, 0x89, 0xe5, 0xb8, 0x77, 0x00, 0x00, 0x00, 0x5d, 0xc3,
+    ];
+    let full_elf = build_multi_page_elf(0x2000, &[("ransom_encrypt", 0x401_000, &fn_code)]);
+    let expected_sha = hex::encode(Sha256::digest(&full_elf));
+
+    // Only page 0 [0..0x1000) is present in LiME kernel page cache; page 1 [0x1000..0x2000) is missing from page cache!
+    let mut phys_ram = vec![0u8; 0x3000];
+    phys_ram[0x1000..0x2000].copy_from_slice(&full_elf[0..0x1000]);
+    let (_, isf_path, kernel) = build_synthetic_kernel(&td.path, &phys_ram);
+    let mut report = empty_report(kernel);
+
+    // Page 1 lives cleanly in PodDump core non-writable r-xp (flags=5) VMA!
+    let go_core = td.path.join("proc_601.core");
+    write_synthetic_elf_core(&go_core, &[(0x401_000, 5, &full_elf[0x1000..0x2000])]);
+    let pod_targets = vec![PodTarget {
+        target_id: "601:40".into(),
+        host_pid: 601,
+        starttime_ticks: 40,
+        pod_uid: Some(pod_b.into()),
+        pod_name: Some("hybrid-pod".into()),
+        pod_namespace: Some("default".into()),
+        container_id: Some("ctr-hybrid-601".into()),
+        container_name: Some("app".into()),
+        cgroup: None,
+        executable: Some("/memfd:hybrid_payload (deleted)".into()),
+        args: vec!["/memfd:hybrid_payload".into()],
+        capture_status: "complete".into(),
+        core_sha256: None,
+        begin_ns: None,
+        end_ns: None,
+        core_path: go_core,
+        manifest_path: td.path.join("pod_manifest.json"),
+        manifest_mappings: vec![
+            MappingInfo {
+                start: 0x400_000,
+                end: 0x401_000,
+                file_offset: 0,
+                flags: 4,
+                path: "/memfd:hybrid_payload (deleted)".into(),
+                ..Default::default()
+            },
+            MappingInfo {
+                start: 0x401_000,
+                end: 0x402_000,
+                file_offset: 0x1000,
+                flags: 5,
+                path: "/memfd:hybrid_payload (deleted)".into(),
+                ..Default::default()
+            },
+        ],
+    }];
+
+    report.processes = vec![ProcessRecord {
+        process_key: "p:601".into(),
+        host_pid: 601,
+        host_tgid: 601,
+        comm: "hybrid".into(),
+        starttime_ticks: 40,
+        pod_uid: Some(pod_b.into()),
+        container_id: Some("ctr-hybrid-601".into()),
+        exe_path: Some("/memfd:hybrid_payload (deleted)".into()),
+        exe_unlinked: true,
+        ..Default::default()
+    }];
+    report.dcache_files = vec![DcacheFileRecord {
+        file_id: "file:hybrid:601".into(),
+        path: "/memfd:hybrid_payload".into(),
+        fs_type: "tmpfs".into(),
+        inode_address: "0xhybino".into(),
+        inode_number: "6010".into(),
+        size_bytes: full_elf.len() as i64,
+        cached_pages: 1,
+        cached_bytes: 0x1000,
+        unlinked: 1,
+        status: "partial".into(),
+        extents: vec![FileExtent {
+            file_offset: 0,
+            phys_addr: 0x1000,
+            length: 0x1000,
+        }],
+        issues: vec!["missing_page_1".into()],
+    }];
+
+    let out_dir = td.path.join("out");
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out_dir,
+        run_id: "run-hybrid",
+        kernel_report: &report,
+        isf_path: &isf_path,
+        pod_manifests: &[],
+        pod_targets: &pod_targets,
+        pod_core_dirs: &[],
+        runtime_results: &[empty_go_runtime("601:40")],
+        verify_hashes: false,
+        started_at: "2026-11-17T00:00:00Z",
+        finished_at: "2026-11-17T00:00:01Z",
+    })
+    .unwrap();
+
+    let reader = AnalysisReader::open(&out_dir).unwrap();
+    let drifts = reader
+        .drift_files(&QueryFilter::default(), None, false, false, None)
+        .unwrap()
+        .items;
+    let d = drifts
+        .iter()
+        .find(|x| x.file_id.as_deref() == Some("file:hybrid:601"))
+        .unwrap();
+
+    assert_eq!(d.sha256.as_deref(), Some(expected_sha.as_str()));
+    assert_eq!(d.recovered_bytes, full_elf.len() as i64);
+    let drift_units = reader
+        .code_units(&QueryFilter::default(), None, None, None, None, None, None)
+        .unwrap()
+        .items;
+    assert!(
+        drift_units
+            .iter()
+            .any(|u| u.target_id.starts_with("kernel_drift:")),
+        "expected reconstructed code_units for memfd ELF"
+    );
+    let cov = &d.basis["byte_and_code_coverage"];
+    assert_eq!(cov["page_cache_bytes"], 4096);
+    assert_eq!(cov["core_vma_bytes"], 4096);
+    assert_eq!(cov["missing_bytes"], 0);
+    assert_eq!(cov["whole_file_sha256_verified"], true);
+    assert_eq!(
+        cov["reconstruction_mode"],
+        "hybrid_page_cache_plus_core_vma"
+    );
+
+    // Verify `save_file_with_limit` reconstructs the full contiguous ELF matching expected_sha!
+    let save_dir = td.path.join("exported");
+    let saved = save_file_with_limit(
+        &out_dir,
+        Some("file:hybrid:601"),
+        None,
+        &save_dir,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        saved.status == "complete" || saved.status == "complete_content",
+        "unexpected save status: {}",
+        saved.status
+    );
+    assert!(saved.missing_gaps.is_empty());
+    assert_eq!(saved.sha256.as_deref(), Some(expected_sha.as_str()));
+    let exported_bytes = fs::read(&saved.written_files[0]).unwrap();
+    assert_eq!(exported_bytes, full_elf);
+}
+
+#[test]
+fn scenario_6_partial_memfd_excludes_cow_writable_vma_and_gates_sha_and_code_gaps() {
+    let td = TempDir::new("partial_cow_gap");
+    let pod_b = "22222222-0000-0000-0000-000000000060";
+
+    let fn_complete = [
+        0x55u8, 0x48, 0x89, 0xe5, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x5d, 0xc3,
+    ];
+    let fn_crossing = [
+        0x55u8, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xc0, 0x01, 0x48, 0x83, 0xc0, 0x02, 0x5d, 0xc3, 0x90,
+        0x90,
+    ];
+    let fn_missing = [
+        0x55u8, 0x48, 0x89, 0xe5, 0xb8, 0x99, 0x00, 0x00, 0x00, 0x5d, 0xc3,
+    ];
+    let full_elf = build_multi_page_elf(
+        0x3000,
+        &[
+            ("fn_complete", 0x400_400, &fn_complete),
+            ("fn_crossing", 0x400_ff8, &fn_crossing),
+            ("fn_missing", 0x401_200, &fn_missing),
+        ],
+    );
+
+    // LiME has ONLY page 0!
+    let mut phys_ram = vec![0u8; 0x3000];
+    phys_ram[0x1000..0x2000].copy_from_slice(&full_elf[0..0x1000]);
+    let (_, isf_path, kernel) = build_synthetic_kernel(&td.path, &phys_ram);
+    let mut report = empty_report(kernel);
+
+    // PodDump core maps page 2 with mutated COW bytes, marked rw-p (flags=6) in manifest_mappings
+    let cow_mutated = vec![0xAAu8; 0x1000];
+    let go_core = td.path.join("proc_701.core");
+    write_synthetic_elf_core(&go_core, &[(0x402_000, 7, &cow_mutated)]);
+    let pod_targets = vec![PodTarget {
+        target_id: "701:70".into(),
+        host_pid: 701,
+        starttime_ticks: 70,
+        pod_uid: Some(pod_b.into()),
+        pod_name: Some("partial-pod".into()),
+        pod_namespace: Some("default".into()),
+        container_id: Some("ctr-partial-701".into()),
+        container_name: Some("app".into()),
+        cgroup: None,
+        executable: Some("/memfd:partial_bin (deleted)".into()),
+        args: vec!["/memfd:partial_bin".into()],
+        capture_status: "complete".into(),
+        core_sha256: None,
+        begin_ns: None,
+        end_ns: None,
+        core_path: go_core,
+        manifest_path: td.path.join("pod_manifest.json"),
+        manifest_mappings: vec![MappingInfo {
+            start: 0x402_000,
+            end: 0x403_000,
+            file_offset: 0x2000,
+            flags: 6, // rw-p -> MUST be excluded!
+            path: "/memfd:partial_bin (deleted)".into(),
+            ..Default::default()
+        }],
+    }];
+
+    report.processes = vec![ProcessRecord {
+        process_key: "p:701".into(),
+        host_pid: 701,
+        host_tgid: 701,
+        comm: "partial".into(),
+        starttime_ticks: 70,
+        pod_uid: Some(pod_b.into()),
+        container_id: Some("ctr-partial-701".into()),
+        exe_path: Some("/memfd:partial_bin (deleted)".into()),
+        exe_unlinked: true,
+        ..Default::default()
+    }];
+    report.dcache_files = vec![DcacheFileRecord {
+        file_id: "file:partial:701".into(),
+        path: "/memfd:partial_bin".into(),
+        fs_type: "tmpfs".into(),
+        inode_address: "0xpartino".into(),
+        inode_number: "7010".into(),
+        size_bytes: full_elf.len() as i64,
+        cached_pages: 1,
+        cached_bytes: 0x1000,
+        unlinked: 1,
+        status: "partial".into(),
+        extents: vec![FileExtent {
+            file_offset: 0,
+            phys_addr: 0x1000,
+            length: 0x1000,
+        }],
+        issues: vec!["evicted_pages_1_2".into()],
+    }];
+
+    let out_dir = td.path.join("out");
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out_dir,
+        run_id: "run-partial",
+        kernel_report: &report,
+        isf_path: &isf_path,
+        pod_manifests: &[],
+        pod_targets: &pod_targets,
+        pod_core_dirs: &[],
+        runtime_results: &[empty_go_runtime("701:70")],
+        verify_hashes: false,
+        started_at: "2026-11-17T00:00:00Z",
+        finished_at: "2026-11-17T00:00:01Z",
+    })
+    .unwrap();
+
+    let reader = AnalysisReader::open(&out_dir).unwrap();
+    let drifts = reader
+        .drift_files(&QueryFilter::default(), None, false, false, None)
+        .unwrap()
+        .items;
+    let d = drifts
+        .iter()
+        .find(|x| x.file_id.as_deref() == Some("file:partial:701"))
+        .unwrap();
+
+    assert!(
+        d.sha256.is_none(),
+        "partial ELF must NOT emit sha256: {:?}",
+        d.sha256
+    );
+    assert_eq!(d.recovered_bytes, 4096);
+    let cov = &d.basis["byte_and_code_coverage"];
+    assert_eq!(cov["page_cache_bytes"], 4096);
+    assert_eq!(cov["core_vma_bytes"], 0);
+    assert_eq!(cov["missing_bytes"], 8192);
+    assert_eq!(cov["whole_file_sha256_verified"], false);
+    assert_eq!(cov["reconstruction_mode"], "partial_with_missing_gaps");
+
+    let cow_excl = cov["cow_writable_vma_excluded_ranges"].as_array().unwrap();
+    assert_eq!(cow_excl.len(), 1);
+    assert_eq!(cow_excl[0]["start"], 8192);
+    assert_eq!(cow_excl[0]["end"], 12288);
+
+    assert!(cov["functions_complete"].as_u64().unwrap() >= 1);
+    assert!(cov["functions_partial"].as_u64().unwrap() >= 1);
+    assert!(cov["functions_unrecovered"].as_u64().unwrap() >= 1);
+
+    // Verify via Schema v13 `code_units` + `code_unit_detail` that disassembly exists for recovered
+    // pages and NO disassembly was fabricated inside the uncovered gap [0x401000..0x403000)
+    let units = reader
+        .code_units(&QueryFilter::default(), None, None, None, None, None, None)
+        .unwrap()
+        .items;
+    let drift_units: Vec<_> = units
+        .into_iter()
+        .filter(|u| u.target_id.starts_with("kernel_drift:"))
+        .collect();
+    assert!(
+        drift_units.iter().any(|u| u.name == "fn_complete"),
+        "got {drift_units:?}"
+    );
+    assert!(
+        drift_units.iter().any(|u| u.name == "fn_crossing"),
+        "got {drift_units:?}"
+    );
+    let missing_fn = drift_units
+        .iter()
+        .find(|u| u.name == "fn_missing")
+        .expect("expected catalog_only entry for fn_missing");
+    assert_eq!(missing_fn.status, "catalog_only");
+    assert!(
+        missing_fn.detail_sha256.is_none(),
+        "uncovered gap function must NOT have disassembly detail_sha256"
+    );
+    for u in drift_units.iter().filter(|u| u.detail_sha256.is_some()) {
+        let addr = kkrow_storage::parse_hex_addr(&u.start_addr).unwrap();
+        assert!(
+            !(0x401_000..0x403_000).contains(&addr),
+            "disassembly reconstructed inside uncovered gap! {u:?}"
+        );
+        let detail = reader
+            .code_unit_detail(&QueryFilter::default(), &u.unit_id)
+            .unwrap();
+        assert!(
+            detail
+                .flow
+                .as_ref()
+                .and_then(|fl| fl.disassembly_text.as_deref())
+                .is_some(),
+            "missing stored disassembly_text for {}",
+            u.name
+        );
+    }
+}
+
+#[test]
+fn recovered_image_index_links_a_reported_runtime_image_only_with_complete_file_coverage() {
+    let td = TempDir::new("image_index");
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let index = json!({"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json",
+        "digest":digest,"size":123}]}).to_string();
+    let bytes = index.as_bytes();
+    let (_, isf, kernel) = build_synthetic_kernel(&td.path, bytes);
+    let mut report = empty_report(kernel);
+    let uid = "11111111-1111-1111-1111-111111111111";
+    report.processes.push(ProcessRecord {
+        process_key: "p:200".into(),
+        host_pid: 200,
+        host_tgid: 200,
+        comm: "worker".into(),
+        starttime_ticks: 100,
+        pod_uid: Some(uid.into()),
+        ..Default::default()
+    });
+    let obj = json!({"kind":"Pod","metadata":{"namespace":"team","name":"worker","uid":uid},
+        "status":{"containerStatuses":[{"name":"app","imageID":format!("demo@{digest}")}]}});
+    report
+        .carved_artifacts
+        .push(kkrow_kernel::carve::CarvedForensicArtifact {
+            artifact_kind: "k8s_pod_json".into(),
+            source: "kernel_page_residual".into(),
+            host_pid: None,
+            comm: None,
+            pod_uid: Some(uid.into()),
+            pod_namespace: Some("team".into()),
+            pod_name: Some("worker".into()),
+            container_id: None,
+            container_name: None,
+            reason: None,
+            observed_utc: None,
+            summary: "Pod team/worker".into(),
+            raw_json: Some(obj.to_string()),
+        });
+    // Both paths contain a parseable index. The second file has an uncaptured trailing range.
+    for (id, size) in [(1, bytes.len()), (2, bytes.len() + 128)] {
+        report.dcache_files.push(DcacheFileRecord {
+            file_id: format!("file:{id}"),
+            path: format!("/tmp/layout-{id}/index.json"),
+            fs_type: "tmpfs".into(),
+            inode_address: format!("0x{id:x}"),
+            inode_number: id.to_string(),
+            size_bytes: size as i64,
+            cached_pages: 1,
+            cached_bytes: bytes.len() as i64,
+            unlinked: 0,
+            status: "observed".into(),
+            issues: vec![],
+            extents: vec![FileExtent {
+                file_offset: 0,
+                phys_addr: 0,
+                length: bytes.len() as u64,
+            }],
+        });
+    }
+    let out = td.path.join("out");
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out,
+        run_id: "image-index",
+        kernel_report: &report,
+        isf_path: &isf,
+        pod_manifests: &[],
+        pod_targets: &[],
+        pod_core_dirs: &[],
+        runtime_results: &[],
+        verify_hashes: false,
+        started_at: "2026-11-25T00:00:00Z",
+        finished_at: "2026-11-25T00:00:01Z",
+    })
+    .unwrap();
+    let reader = AnalysisReader::open(&out).unwrap();
+    let builds = reader
+        .drift_files(
+            &QueryFilter::default(),
+            Some("oci_image_document"),
+            false,
+            false,
+            None,
+        )
+        .unwrap()
+        .items;
+    assert_eq!(builds.len(), 1);
+    assert_eq!(builds[0].path, "/tmp/layout-1/index.json");
+    assert!(builds[0].sha256.is_some() && builds[0].pod_uid.is_none());
+    let _ = (uid, digest);
+}

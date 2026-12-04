@@ -1,0 +1,1476 @@
+//! End-to-end Schema v13 CLI & MCP-friendliness integration tests for `kkrow`.
+//!
+//! Verifies:
+//! 1. `analyze --help` exposes zero compression flags and zero legacy `replay`/`mitre`/`control-sockets`/`share-host` commands.
+//! 2. `show capabilities --json` works without `-o` and covers all 51/51 Schema v13 tables.
+//! 3. Uniform JSON pagination envelope (`schema`, `items`, `total`, `offset`, `limit`, `has_more`, `filters`)
+//!    and single-item envelope (`schema`, `item`) across all `show` commands.
+//! 4. Strict global filter validation rejects inapplicable flags with non-zero exit + structured JSON error.
+//! 5. Standalone code reconstruction (`show code`, `show code --unit ... --detail`, `show code --edges`, `show flow`)
+//!    works independently of any activity linkage.
+//! 6. `show entity`, `show find`, `show bytes`, `show files --save-to`, `show structure`, `show vmas`,
+//!    `show anomalies`, `show namespaces`, `show conntrack`, `show neighbors`, `show log`, `show carved`,
+//!    `show roots`, `show links`, `show bindings`, `show inputs`, `show coverage`, `show diagnostics`,
+//!    `show indicators`, `show activities`, `show timeline` all work on a moved standalone `analysis.db`.
+//! 7. Control sequences in raw unmasked values are escaped in text mode and preserved verbatim in `--json`.
+//! 8. Static check: `show.rs` and `kkrow-storage/src/reader/` never import `DumpCase`, `ElfCore`, or `Isf`.
+
+use kkrow_storage::{
+    addr_to_blob, FunctionFlowArgument, FunctionFlowBlock, FunctionFlowCall, FunctionFlowEdge,
+    StoredFunctionFlow, SCHEMA_V13,
+};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_kkrow")
+}
+
+fn show_json(dir: &Path, args: &[&str]) -> Value {
+    let out = Command::new(bin())
+        .env_remove("KKROW_JSON_PROFILE")
+        .env_remove("RRUDROK_JSON_PROFILE")
+        .args(["show", "--json", "-o"])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn pod_priority_and_repeatable_namespace_filters_precede_paging_across_views() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    // The target sorts last by PID, path and time within its original query.
+    db.execute_batch("UPDATE pods SET target_count=1;
+        INSERT INTO pods(node_id,pod_uid,pod_namespace,state,confidence) VALUES
+          ('node:w1','sys','kube-system','running','high'),('node:w1','infra','kube-flannel','running','high'),
+          ('node:w1','app','default','running','high');
+        INSERT INTO processes(node_id,process_key,lifecycle,host_pid,comm,pod_uid) VALUES
+          ('node:w1','sys','exited_slab',1,'sys','sys'),('node:w1','infra','exited_slab',2,'infra','infra'),
+          ('node:w1','app','exited_slab',3,'app','app'),('node:w1','host','exited_slab',4,'host',NULL);
+        INSERT INTO files(node_id,file_id,path,fs_type,inode_addr_be,unlinked,status) VALUES
+          ('node:w1','target','/z','tmpfs',X'0000000000000030',1,'complete'),
+          ('node:w1','app','/b','tmpfs',X'0000000000000020',1,'complete'),
+          ('node:w1','sys','/a','tmpfs',X'0000000000000010',1,'complete'),
+          ('node:w1','infra','/c','tmpfs',X'0000000000000040',1,'complete'),
+          ('node:w1','host','/d','tmpfs',NULL,1,'complete');
+        INSERT INTO open_files(node_id,process_key,fd,kind,path,inode_addr_be)
+          SELECT node_id,CASE file_id WHEN 'target' THEN '10:1' ELSE file_id END,4,'file',path,inode_addr_be FROM files;
+        UPDATE processes SET exe_inode_addr_be=X'0000000000000030' WHERE host_pid=10;
+        INSERT INTO activities(node_id,subject_kind,subject_id,subject_label,subject_pod_uid,verb,object_kind,object_id,object_label,temporal_state,certainty,basis)
+          SELECT node_id,'process',process_key,comm,pod_uid,'read','file','/x','/x','residual','observed','test'
+          FROM processes WHERE host_pid<10;
+        INSERT INTO process_candidates(node_id,target_id,candidate_key,host_pid,kernel_process_key,candidate_status,basis)
+          VALUES ('node:w1','tgt:10','p',10,'10:1','matched','test');").unwrap();
+    for (base, key, target, app) in [
+        (
+            &["processes", "--lifecycle", "exited_slab"][..],
+            "comm",
+            "helper",
+            "app",
+        ),
+        (
+            &["files", "--unlinked-only"][..],
+            "file_id",
+            "target",
+            "app",
+        ),
+        (
+            &["activities", "--state", "residual"][..],
+            "subject_label",
+            "web (pid=10)",
+            "app",
+        ),
+        (
+            &["timeline", "--state", "residual"][..],
+            "subject_label",
+            "web (pid=10)",
+            "app",
+        ),
+    ] {
+        let query = |more: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(more);
+            show_json(dir.path(), &args)
+        };
+        let page = query(&["--limit", "2"]);
+        assert_eq!(page["total"], 5, "{base:?}");
+        assert_eq!(page["items"][0][key], target);
+        assert_eq!(page["items"][1][key], app);
+        let target_page = query(&["--target-only"]);
+        assert_eq!(target_page["total"], 1);
+        assert_eq!(target_page["items"][0][key], target);
+        assert_eq!(target_page["filters"]["target_only"], true);
+        let reduced = query(&[
+            "--exclude-namespace",
+            "kube-system",
+            "--exclude-namespace",
+            "kube-flannel",
+            "--offset",
+            "2",
+            "--limit",
+            "1",
+        ]);
+        assert_eq!(reduced["total"], 3);
+        assert_eq!(reduced["items"][0][key], "host");
+        assert_eq!(
+            reduced["filters"]["exclude_namespace"],
+            json!(["kube-system", "kube-flannel"])
+        );
+        assert_eq!(
+            query(&["--target-only", "--exclude-namespace", "prod"])["total"],
+            0
+        );
+    }
+    assert_eq!(
+        show_json(dir.path(), &["timeline", "--target-only", "--include-log"])["total"],
+        1
+    );
+    assert_eq!(
+        show_json(dir.path(), &["processes", "--candidates", "--target-only"])["total"],
+        1
+    );
+}
+
+#[test]
+fn bindings_comm_matches_only_process_names_and_basenames() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    db.execute_batch(r#"UPDATE processes SET exe_path='/ignored-directory/Worker-Bin (deleted)',
+        argv_json='["/usr/local/Worker-Arg","ignore-this-argument"]' WHERE host_pid=10;
+        INSERT INTO resource_bindings(node_id,target_id,process_key,runtime_family,object_id,handle_type,binding_kind,resource_kind,resource_key,basis) VALUES
+        ('node:w1','tgt:10','10:1','go','1','fd','file','file','a','fixture'),
+        ('node:w1','tgt:10',NULL,'go','2','fd','file','file','b','fixture'),
+        ('node:w1','tgt:99',NULL,'go','3','fd','file','file','c','fixture');"#).unwrap();
+    for name in ["WeB", "ker-bi", "WORKER-ARG"] {
+        let page = show_json(
+            dir.path(),
+            &[
+                "bindings", "--comm", name, "--pid", "10", "--limit", "1", "--offset", "1",
+            ],
+        );
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["items"][0]["host_pid"], 10);
+        assert_eq!(page["filters"]["comm"], name);
+    }
+    for name in ["directory", "ignore-this-argument"] {
+        assert_eq!(
+            show_json(dir.path(), &["bindings", "--comm", name])["total"],
+            0
+        );
+    }
+}
+
+#[test]
+fn timewait_pod_filters_use_unique_node_evidence_and_never_create_owners() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    db.execute_batch("UPDATE pods SET netns_inum=101;
+        INSERT INTO pods(node_id,pod_uid,pod_ip,netns_inum,state,confidence) VALUES
+          ('node:w1','other','10.1.2.3',102,'running','high'),
+          ('node:w1','duplicate','10.1.2.3',103,'running','high'),
+          ('node:w1','shared','10.1.2.4',103,'running','high');
+        INSERT INTO processes(node_id,process_key,lifecycle,host_pid,comm,netns_inum)
+          VALUES ('node:w1','init','live',1,'init',999);
+        INSERT INTO sockets(node_id,sock_addr_be,family,protocol,state,src_ip,netns_inum,is_timewait) VALUES
+          ('node:w1',X'0000000000000001','AF_INET','TCP','TIME_WAIT','10.244.0.5',101,1),
+          ('node:w1',X'0000000000000002','AF_INET6','TCP','TIME_WAIT','::ffff:af4:5',NULL,1),
+          ('node:w1',X'0000000000000003','AF_INET','TCP','TIME_WAIT','10.244.0.5',999,1),
+          ('node:w1',X'0000000000000004','AF_INET','TCP','TIME_WAIT','10.244.0.5',102,1),
+          ('node:w1',X'0000000000000005','AF_INET','TCP','TIME_WAIT','10.1.2.3',101,1),
+          ('node:w1',X'0000000000000006','AF_INET','TCP','TIME_WAIT','10.244.0.5',103,1),
+          ('node:w1',X'0000000000000007','AF_INET','TCP','TIME_WAIT','10.244.0.5',101,1);
+        INSERT INTO socket_owners(node_id,sock_addr_be,process_key,host_pid,fd,pod_uid)
+          VALUES ('node:w1',X'0000000000000007','10:1',10,4,'other');").unwrap();
+    let view = |flags: &[&str]| {
+        let mut args = vec!["sockets", "--timewait-only"];
+        args.extend_from_slice(flags);
+        show_json(dir.path(), &args)
+    };
+    let page = view(&["--pod", "web-0", "--limit", "1", "--offset", "1"]);
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["items"][0]["attribution_basis"], "timewait_local_ip");
+    assert_eq!(page["items"][0]["owners"], json!([]));
+    let rows = view(&[]);
+    assert_eq!(rows["items"][0]["attribution_basis"], "timewait_netns");
+    for row in &rows["items"].as_array().unwrap()[2..] {
+        assert!(row.get("attributed_pod_uid").is_none());
+    }
+    assert_eq!(view(&["--pod", "web-0", "--pid", "10"])["total"], 0);
+    assert_eq!(view(&["--pod", "other", "--pid", "10"])["total"], 1);
+}
+
+#[test]
+fn coverage_exposes_complete_zero_count_collectors_without_marking_them_capped() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    for (subsystem, scope, limit) in [
+        ("kernel_fds", "live_processes", 65536),
+        ("kernel_threads", "live_processes", 16384),
+        ("kernel_pipes", "pipe_ring_buffers", 16777216),
+        ("kernel_structures", "isf_structs", 8192),
+    ] {
+        db.execute("INSERT INTO coverage(node_id,subsystem,scope_kind,item_count,capped,limit_value,omitted_count,status)
+                    VALUES ('node:w1',?1,?2,0,0,?3,0,'complete_for_policy')", params![subsystem,scope,limit]).unwrap();
+        let page = show_json(dir.path(), &["coverage", "--subsystem", subsystem]);
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"][0]["limit_value"], limit);
+        assert_eq!(page["items"][0]["status"], "complete_for_policy");
+    }
+    assert_eq!(
+        show_json(dir.path(), &["coverage", "--capped-only"])["total"],
+        0
+    );
+}
+
+#[test]
+fn ioc_key_rejects_visible_values_and_conflicting_commands() {
+    let dir = TempDir::new().unwrap();
+    let secret = "fake-key-should-not-be-in-diagnostics";
+    let inline = format!("--key={secret}");
+    let typo = format!("--key:{secret}");
+    for args in [
+        &["ioc", "--key", secret][..],
+        &["--json", "ioc", &inline],
+        &["ioc", "--key", "search"],
+        &["ioc", "search", "--key"],
+        &["ioc", "search", &inline],
+        &["--json", "ioc", secret],
+        &["ioc", "search", secret],
+        &["ioc", &typo],
+        &["ioc", "--width", secret],
+        &["help", "ioc", &inline],
+        &["help", "ioc", "search", secret],
+    ] {
+        let mut command = Command::new(bin());
+        // Clap may use the Windows executable basename in its usage context.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.arg0("kkrow.exe");
+        }
+        let out = command.current_dir(dir.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(secret));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains(secret));
+        assert!(stderr.contains("kkrow ioc --key"), "{stderr}");
+        assert!(stderr.contains("kkrow ioc search"), "{stderr}");
+    }
+}
+
+#[test]
+fn ioc_key_requires_terminal_without_opening_a_database() {
+    let dir = TempDir::new().unwrap();
+    let out = Command::new(bin())
+        .current_dir(dir.path())
+        .args(["ioc", "--key", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "ioc_key_terminal_required");
+    assert!(!dir.path().join("analysis.db").exists());
+}
+
+#[test]
+fn ioc_search_initializes_selected_result_and_skips_saved_reputation() {
+    let dir = TempDir::new().unwrap();
+    let stored = dir.path().join("stored");
+    let from_env = dir.path().join("from-env");
+    let explicit = dir.path().join("explicit");
+    for path in [dir.path(), &stored, &from_env, &explicit] {
+        fs::create_dir_all(path).unwrap();
+        seed_cli_v13_db(path);
+    }
+    let explicit_db = explicit.join("analysis.db");
+    let conn = Connection::open(&explicit_db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO indicators
+            (indicator_kind, indicator_value, node_id, pod_uid, host_pid, source_table, source_key)
+         VALUES
+            ('domain', 'Docs.Rust-Lang.org.', 'node:w1', 'pod-1', 12, 'sessions', 'sni'),
+            ('url', 'https://user:pass@docs.rust-lang.org:443/path?private-query#frag', 'node:w1', 'pod-2', 13, 'sessions', 'url'),
+            ('domain', 'docs.rust-lang.org', 'node:w1', 'pod-2', 13, 'sessions', 'host'),
+            ('ip', '8.8.4.4', 'node:w1', 'pod-2', 13, 'sockets', 'public'),
+            ('ip', '::ffff:8.8.4.4', 'node:w1', NULL, NULL, 'conntrack', 'mapped'),
+            ('url', 'https://[2606:4700::1111]/query', 'node:w1', 'pod-2', 13, 'sessions', 'ipv6'),
+            ('ip', '10.244.1.2', 'node:w1', 'pod-1', 12, 'sockets', 'private'),
+            ('domain', 'db.prod.svc.corp.rust-lang.org', 'node:w1', 'pod-1', 12, 'sessions', 'svc'),
+            ('domain', CAST(X'FF' AS TEXT), 'node:w1', 'pod-1', 12, 'sessions', 'invalid-utf8'),
+            ('sha256', 'docs.rust-lang.org', 'node:w1', 'pod-1', 12, 'drift_files', 'sha');",
+    )
+    .unwrap();
+    drop(conn);
+    let check_search = |env_path: Option<&Path>, opt_path: Option<&Path>, db: &Path, saved| {
+        let mut command = Command::new(bin());
+        command
+            .current_dir(dir.path())
+            .env_remove("KKROW_OUT")
+            .env_remove("RRUDROK_OUT")
+            .args(["ioc", "--json", "--quiet", "--width", "100", "search"]);
+        if let Some(path) = env_path {
+            command.env("RRUDROK_OUT", path);
+        }
+        if let Some(path) = opt_path {
+            command.arg("-o").arg(path);
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let output = String::from_utf8(out.stdout).unwrap();
+        let json: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(json["status"], "complete");
+        let reported_db = Path::new(json["database"].as_str().unwrap());
+        assert!(reported_db.is_absolute());
+        assert_eq!(
+            reported_db.canonicalize().unwrap(),
+            db.canonicalize().unwrap()
+        );
+        assert_eq!(json["already_saved"], saved);
+        assert_eq!(json["saved"], 0);
+        assert_eq!(json["remaining"], 0);
+        assert!(!output.contains("private-query"));
+        assert!(!output.contains("docs.rust-lang.org"));
+        let reader = kkrow_storage::AnalysisReader::open(db).unwrap();
+        assert_eq!(
+            reader
+                .connection()
+                .query_row("SELECT count(*) FROM ioc_reputation", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            saved
+        );
+    };
+    let work_dir = dir.path().canonicalize().unwrap();
+    let explicit_before = fs::read(&explicit_db).unwrap();
+    check_search(None, None, &work_dir.join("analysis.db"), 0);
+    assert!(Command::new(bin())
+        .current_dir(&work_dir)
+        .arg("use")
+        .arg(&stored)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    check_search(None, None, &work_dir.join("stored/analysis.db"), 0);
+    check_search(Some(&from_env), None, &from_env.join("analysis.db"), 0);
+    assert_eq!(fs::read(&explicit_db).unwrap(), explicit_before);
+    // Seed every eligible candidate before invoking the actual executable so
+    // this test exercises cache reuse without keyring access or real HTTP.
+    drop(kkrow_storage::ioc::IocStore::open_for_search(&explicit_db).unwrap());
+    let conn = Connection::open(&explicit_db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO ioc_reputation VALUES
+            ('domain', 'docs.rust-lang.org', '{\"malicious\":0}', NULL, 42),
+            ('ip', '8.8.4.4', '{\"malicious\":0}', NULL, 42),
+            ('ip', '2606:4700::1111', '{\"malicious\":0}', NULL, 42);",
+    )
+    .unwrap();
+    drop(conn);
+    let saved_bytes = fs::read(&explicit_db).unwrap();
+    check_search(Some(&from_env), Some(&explicit_db), &explicit_db, 3);
+    assert_eq!(fs::read(&explicit_db).unwrap(), saved_bytes);
+}
+
+#[test]
+fn show_indicators_reads_saved_reputation_with_original_observations_and_paging() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = dir.path().join("analysis.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO pods(node_id,pod_uid,pod_name,pod_namespace,state,confidence)
+         VALUES ('node:w1','pod-2','web-1','prod','running','high');
+         INSERT INTO indicators(indicator_kind,indicator_value,node_id,pod_uid,host_pid,source_table,source_key)
+         VALUES
+            ('domain','Docs.Rust-Lang.org.','node:w1','pod-1',10,'sessions','sni'),
+            ('url','https://docs.rust-lang.org/forensics?q=fixture','node:w1','pod-2',20,'sessions','url'),
+            ('url','https://[2606:4700::1111]/test','node:w1','pod-2',21,'sessions','ip-url'),
+            ('ip','10.244.1.2','node:w1','pod-1',10,'sockets','internal'),
+            ('url','http://10.244.1.2/test','node:w1','pod-1',10,'sessions','private-url'),
+            ('url','https://downloads.rust-lang.org/tool','node:w1','pod-2',20,'sessions','unlooked');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let show = |db: &Path, args: &[&str], json: bool| {
+        let mut command = Command::new(bin());
+        command.args(["--color", "never", "--width", "260"]);
+        if json {
+            command.arg("--json");
+        }
+        let out = command
+            .arg("show")
+            .arg("-o")
+            .arg(db)
+            .arg("indicators")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let page = |db: &Path, args: &[&str]| -> Value {
+        serde_json::from_str(&show(db, args, true)).unwrap()
+    };
+    let old_bytes = fs::read(&db).unwrap();
+    let old_page = page(&db, &["--kind", "domain", "--all"]);
+    assert_eq!(old_page["schema"], "indicators/v1");
+    assert!(old_page["items"][0].get("reputation").is_none());
+    assert_eq!(fs::read(&db).unwrap(), old_bytes);
+
+    drop(kkrow_storage::ioc::IocStore::open_for_search(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO ioc_reputation VALUES
+            ('domain','docs.rust-lang.org','{\"malicious\":0,\"undetected\":8}',1735689600,1735776000),
+            ('ip','2606:4700::1111','{\"malicious\":2}',NULL,1735776000);",
+    )
+    .unwrap();
+    drop(conn);
+    let moved_dir = dir.path().join("moved");
+    fs::create_dir(&moved_dir).unwrap();
+    let moved = moved_dir.join("analysis.db");
+    fs::copy(&db, &moved).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    let moved_bytes = fs::read(&moved).unwrap();
+
+    let all = page(&moved, &["--kind", "domain", "--all"]);
+    assert_eq!(all["total"], 3);
+    assert_eq!(all["offset"], 0);
+    assert_eq!(all["limit"], 0);
+    assert_eq!(all["has_more"], false);
+    let items = all["items"].as_array().unwrap();
+    let direct = &items[0];
+    let url = &items[1];
+    assert_eq!(direct["indicator_value"], "Docs.Rust-Lang.org.");
+    assert_eq!(direct["pod_uid"], "pod-1");
+    assert_eq!(direct["source_key"], "sni");
+    assert_eq!(url["indicator_kind"], "url");
+    assert_eq!(
+        url["indicator_value"],
+        "https://docs.rust-lang.org/forensics?q=fixture"
+    );
+    assert_eq!(url["pod_uid"], "pod-2");
+    assert_eq!(url["host_pid"], 20);
+    assert_eq!(url["source_table"], "sessions");
+    assert_eq!(url["source_key"], "url");
+    assert_ne!(url["indicator_id"], direct["indicator_id"]);
+    assert_eq!(
+        url["lookup_target"],
+        json!({"kind":"domain","value":"docs.rust-lang.org"})
+    );
+    assert_eq!(url["reputation"], direct["reputation"]);
+    assert_eq!(
+        url["reputation"],
+        json!({
+            "last_analysis_stats":{"malicious":0,"undetected":8},
+            "last_analysis_date":1735689600,"fetched_at":1735776000
+        })
+    );
+    assert_eq!(
+        items[2]["lookup_target"]["value"],
+        "downloads.rust-lang.org"
+    );
+    assert!(items[2].get("reputation").is_none());
+
+    let paged = page(
+        &moved,
+        &["--kind", "DOMAIN", "--limit", "1", "--offset", "1"],
+    );
+    assert_eq!(paged["total"], 3);
+    assert_eq!(paged["has_more"], true);
+    assert_eq!(paged["items"], json!([url]));
+    let beyond_end = page(&moved, &["--kind", "domain", "--offset", "5"]);
+    assert_eq!(beyond_end["total"], 3);
+    assert_eq!(beyond_end["items"], json!([]));
+    let scoped_args = [
+        "--kind",
+        "domain",
+        "--node",
+        "worker-1",
+        "--pod",
+        "prod/web-1",
+        "--pid",
+        "20",
+        "--value",
+        "forensics",
+    ];
+    let scoped = page(&moved, &scoped_args);
+    assert_eq!(scoped["total"], 1);
+    assert_eq!(scoped["items"], json!([url]));
+
+    let ips = page(&moved, &["--kind", "ip"]);
+    assert_eq!(ips["total"], 2);
+    assert!(ips["items"][1].get("reputation").is_none());
+    assert_eq!(ips["items"][0]["lookup_target"]["value"], "2606:4700::1111");
+    assert_eq!(
+        ips["items"][0]["reputation"]["last_analysis_stats"]["malicious"],
+        2
+    );
+    assert_eq!(ips["items"][0]["ip_scope"], "public");
+    assert_eq!(ips["items"][1]["ip_scope"], "private");
+    assert!(ips["items"][0].get("occurrence_count").is_none());
+    assert_eq!(page(&moved, &["--kind", "url"])["total"], 4);
+
+    let text = show(&moved, &scoped_args, false);
+    for value in [
+        "pod=pod-2",
+        "pid=20",
+        "sessions:url",
+        "malicious=0",
+        "docs.rust-lang.org",
+    ] {
+        assert!(text.contains(value), "{text}");
+    }
+    assert!(show(&moved, &["--kind", "ip", "--pid", "10"], false).contains("VirusTotal: —"));
+    assert_eq!(fs::read(&moved).unwrap(), moved_bytes);
+}
+
+#[test]
+fn show_reputation_filter_orders_and_pages_the_same_rows_in_both_profiles() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = dir.path().join("analysis.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO indicators(indicator_id,indicator_kind,indicator_value,node_id,source_table,source_key) VALUES
+         (11,'domain','docs.rust-lang.org','node:w1','sessions','a'),
+         (12,'ip','8.8.8.8','node:w1','sockets','b'),
+         (13,'url','https://8.8.8.8/z','node:w1','sessions','c'),
+         (14,'url','https://8.8.8.8/a','node:w1','sessions','d'),
+         (15,'url','https://8.8.8.8/a','node:w1','sessions','e'),
+         (16,'ip','1.1.1.1','node:w1','sockets','f'),
+         (17,'ip','9.9.9.9','node:w1','sockets','g');",
+    ).unwrap();
+    drop(conn);
+    let show = |args: &[&str], profile: Option<(&str, &str)>| -> Value {
+        let mut cmd = Command::new(bin());
+        cmd.env_remove("KKROW_JSON_PROFILE")
+            .env_remove("RRUDROK_JSON_PROFILE");
+        if let Some((key, value)) = profile {
+            cmd.env(key, value);
+        }
+        let out = cmd
+            .args(["show", "--json", "-o"])
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let filtered = ["indicators", "--with-reputation"];
+    let before = fs::read(&db).unwrap();
+    let empty = show(&filtered, None);
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["items"], json!([]));
+    let entity = ["entity", "indicator", "14"];
+    let old = show(&entity, None);
+    assert_eq!(
+        old["item"]["entity"]["lookup_target"],
+        json!({"kind":"ip","value":"8.8.8.8"})
+    );
+    assert!(old["item"]["entity"].get("reputation").is_none());
+    assert_eq!(fs::read(&db).unwrap(), before);
+
+    drop(kkrow_storage::ioc::IocStore::open_for_search(&db).unwrap());
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            r#"INSERT INTO ioc_reputation VALUES
+         ('ip','1.1.1.1','{"malicious":10}',NULL,1),
+         ('ip','8.8.8.8','{"malicious":2,"suspicious":3}',NULL,2),
+         ('domain','docs.rust-lang.org','{"malicious":2}',1,3);"#,
+        )
+        .unwrap();
+    let before = fs::read(&db).unwrap();
+    let page = show(&filtered, None);
+    let groups = show(
+        &[
+            "indicators",
+            "--with-reputation",
+            "--scope",
+            "PUBLIC",
+            "--distinct",
+            "--limit",
+            "1",
+            "--offset",
+            "2",
+        ],
+        None,
+    );
+    assert_eq!(
+        groups["filters"],
+        json!({"with_reputation": true, "scope":"public", "distinct":true})
+    );
+    assert_eq!(groups["total"], 4);
+    let grouped = &groups["items"][0];
+    assert_eq!(grouped["indicator_id"], 14);
+    assert_eq!(grouped["occurrence_count"], 2);
+    assert_eq!(grouped["source_tables"], json!(["sessions"]));
+    assert_eq!(grouped["nodes"], json!(["node:w1"]));
+    assert_eq!(grouped["pods"], json!([]));
+    assert!(!Command::new(bin())
+        .args(["show", "indicators", "--scope", "bogus"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let rows = page["items"].as_array().unwrap();
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|item| item["indicator_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, [16, 12, 14, 15, 13, 11]);
+    assert_eq!(page["total"], 6);
+    assert_eq!(page["filters"], json!({"with_reputation":true}));
+    assert_eq!(show(&entity, None)["item"]["entity"], rows[2]);
+    let slice = show(
+        &[
+            "indicators",
+            "--with-reputation",
+            "--offset",
+            "2",
+            "--limit",
+            "1",
+        ],
+        None,
+    );
+    assert_eq!(slice["items"], json!([rows[2]]));
+    assert_eq!(slice["total"], 6);
+    assert_eq!(slice["has_more"], true);
+    for profile in [
+        ("KKROW_JSON_PROFILE", "kk-agent"),
+        ("RRUDROK_JSON_PROFILE", "rr-agent"),
+    ] {
+        assert_eq!(show(&filtered, Some(profile)), page["items"]);
+        assert_eq!(show(&entity, Some(profile))["entity"], rows[2]);
+    }
+    assert_eq!(fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn both_agent_profiles_read_compact_summary_and_pod_rows() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let conn = Connection::open(dir.path().join("analysis.db")).unwrap();
+    conn.execute("UPDATE pods SET target_count=2 WHERE pod_uid='pod-1'", [])
+        .unwrap();
+    drop(conn);
+    for (key, profile) in [
+        ("KKROW_JSON_PROFILE", "kk-agent"),
+        ("KKROW_JSON_PROFILE", "rr-agent"),
+        ("RRUDROK_JSON_PROFILE", "rr-agent"),
+    ] {
+        let read = |view: &[&str]| -> Value {
+            let out = Command::new(bin())
+                .env_remove("KKROW_JSON_PROFILE")
+                .env_remove("RRUDROK_JSON_PROFILE")
+                .env(key, profile)
+                .args(["--json", "show", "--out"])
+                .arg(dir.path())
+                .args(["--limit", "1", "--offset", "0", "--all"])
+                .args(view)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let rows = read(&["pods"]);
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["pod_uid"], "pod-1");
+        assert_eq!(rows[0]["node_name"], "worker-1");
+        assert_eq!(rows[0]["target_dump_count"], 2);
+        assert_eq!(read(&["pod", "pod-1"])["pod"], rows[0]);
+        assert_eq!(read(&["summary"])["counts"]["nodes"], 1);
+        assert_eq!(read(&["fds"]), read(&["open-files"]));
+        assert_eq!(read(&["printk"]), read(&["log"]));
+    }
+    let output = Command::new(bin())
+        .env("KKROW_JSON_PROFILE", "native")
+        .env("RRUDROK_JSON_PROFILE", "rr-agent")
+        .args(["--json", "show", "--out"])
+        .arg(dir.path())
+        .arg("pods")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let native: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(native["items"][0]["pod_uid"], "pod-1");
+}
+
+fn put_blob(conn: &Connection, raw: &[u8]) -> Vec<u8> {
+    let sha: [u8; 32] = Sha256::digest(raw).into();
+    conn.execute(
+        "INSERT OR IGNORE INTO content_blobs(sha256, encoding, raw_length, data) VALUES (?1, 'raw', ?2, ?3)",
+        params![&sha[..], raw.len() as i64, raw],
+    )
+    .unwrap();
+    sha.to_vec()
+}
+
+fn seed_cli_v13_db(dir: &Path) -> (String, String) {
+    let db_path = dir.join("analysis.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    conn.execute_batch(SCHEMA_V13).unwrap();
+
+    conn.execute(
+        "INSERT INTO analysis_runs(run_id, schema_version, tool_version, mode, started_at, finished_at, overall_status, view_state, total_nodes, total_pods, total_processes, total_activities)
+         VALUES ('cli-run-1', 13, '1.0.1', 'single', '2026-12-01T00:00:00Z', '2026-12-01T00:00:02Z', 'complete', 'complete', 1, 1, 2, 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO capture_nodes(node_id, run_id, node_name, boot_id, capture_id, kernel_release, capture_policy, policy_status, overall_status, isf_path)
+         VALUES ('node:w1', 'cli-run-1', 'worker-1', 'boot-1', 'cap:1', '6.8.0', 'full', 'RECOVERED_FULL', 'complete', 'isf.json')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO inputs(node_id, input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status, address_space, target_id)
+         VALUES ('node:w1', 'inp:1', 'cli-run-1', 'elf_core', 'core.10', 'aaaa', 4096, 'complete', 'process_virtual', 'tgt:10')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO coverage(node_id, subsystem, scope_kind, item_count, capped, omitted_count, status)
+         VALUES ('node:w1', 'code_units', 'node', 2, 0, 0, 'complete')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO diagnostics(node_id, stage, severity, code, message)
+         VALUES ('node:w1', 'runtime', 'info', 'ok', 'completed')",
+        [],
+    )
+    .unwrap();
+
+    let payload = b"STANDALONE_BYTES_WITHOUT_DUMP_FILE";
+    let payload_sha = put_blob(&conn, payload);
+    let payload_sha_hex = hex::encode(&payload_sha);
+
+    conn.execute(
+        "INSERT INTO memory_regions(node_id, input_id, region_index, start_addr_be, byte_length, status, kind, path)
+         VALUES ('node:w1', 'inp:1', 0, ?1, 4096, 'captured', 'pt_load', '/app/bin')",
+        params![&addr_to_blob(0x400000)[..]],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO memory_extents(node_id, input_id, region_index, extent_offset, byte_length, status, content_sha256)
+         VALUES ('node:w1', 'inp:1', 0, 0, ?1, 'stored', ?2)",
+        params![payload.len() as i64, &payload_sha[..]],
+    )
+    .unwrap();
+
+    conn.execute(
+        "INSERT INTO pods(node_id, pod_uid, pod_name, pod_namespace, pod_ip, state, confidence, live_proc_count)
+         VALUES ('node:w1', 'pod-1', 'web-0', 'prod', '10.244.0.5', 'running', 'high', 2)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO processes(node_id, process_key, lifecycle, target_id, host_pid, comm, exe_path, pod_uid, pod_name, pod_namespace, match_status, environ_json)
+         VALUES ('node:w1', '10:1', 'live', 'tgt:10', 10, 'web', '/app/bin', 'pod-1', 'web-0', 'prod', 'matched', '[\"SECRET=raw\\u001b]0;pwn\\u0007val\"]')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO processes(node_id, process_key, lifecycle, host_pid, ppid, parent_process_key, comm, pod_uid, pod_name, pod_namespace, match_status)
+         VALUES ('node:w1', '11:2', 'exited_slab', 11, 10, '10:1', 'helper', 'pod-1', 'web-0', 'prod', 'kernel_only')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO vmas(node_id, process_key, start_va_be, end_va_be, perms, is_anonymous, is_exec, is_writable)
+         VALUES ('node:w1', '10:1', ?1, ?2, 'rwxp', 1, 1, 1)",
+        params![&addr_to_blob(0x700000)[..], &addr_to_blob(0x701000)[..]],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO neighbors(node_id, neigh_addr_be, ip_addr, mac_addr, dev_name, state)
+         VALUES ('node:w1', ?1, '10.244.0.1', 'aa:bb:cc:dd:ee:01', 'eth0', 'REACHABLE')",
+        params![&addr_to_blob(0xffff_8880_0001_0000)[..]],
+    )
+    .unwrap();
+
+    // Standalone reconstructed code NOT linked to any activity!
+    let mc_sha = put_blob(&conn, &[0x55, 0x48, 0x89, 0xe5, 0xc3]);
+    let flow = StoredFunctionFlow {
+        status: "complete".into(),
+        issues: vec![],
+        gaps: vec![],
+        cfg_closed: Some(true),
+        instruction_count: 3,
+        disassembly_text: Some("0x401000: push rbp\n0x401001: mov rbp, rsp\n0x401004: ret".into()),
+        pseudocode_text: Some("func main.orphan() { main.leaf(\"arg0\") }".into()),
+        pseudocode_mode: Some("structured".into()),
+        pseudocode_line_map: vec![],
+        rust_like_text: Some("fn orphan() { leaf(\"arg0\"); }".into()),
+        rust_like_mode: Some("decompiled".into()),
+        rust_like_line_map: vec![],
+        literals: vec![json!({"text": "arg0"})],
+        machine_code_sha256: Some(hex::encode(&mc_sha)),
+        blocks: vec![FunctionFlowBlock {
+            start: "0x401000".into(),
+            end: "0x401005".into(),
+            instructions: 3,
+            terminator: "ret".into(),
+            terminator_pc: Some("0x401004".into()),
+            condition: None,
+        }],
+        edges: vec![FunctionFlowEdge {
+            source: "0x401000".into(),
+            target: Some("0x401005".into()),
+            kind: "fallthrough".into(),
+            status: "resolved".into(),
+            in_cycle: false,
+        }],
+        calls: vec![FunctionFlowCall {
+            pc: "0x401002".into(),
+            block: Some("0x401000".into()),
+            target: Some("0x401100".into()),
+            target_name: Some("main.leaf".into()),
+            kind: "direct".into(),
+            target_status: "resolved".into(),
+            target_basis: Some("symtab".into()),
+            arg_status: "recovered".into(),
+            arguments: vec![FunctionFlowArgument {
+                name: "s".into(),
+                location: "rax".into(),
+                status: "resolved".into(),
+                value: Some("0x480000".into()),
+                captured_text: Some("arg0".into()),
+                origin_pcs: vec![],
+                source: None,
+                value_class: Some("string".into()),
+                length: Some(4),
+                capacity: None,
+                width_bits: Some(64),
+                whole_return: false,
+                input_use: None,
+            }],
+            legacy_arg_candidates: vec![],
+            signature_basis: None,
+            target_slot: None,
+            reachability: "reachable".into(),
+            tail: false,
+        }],
+        evidence: vec![],
+    };
+    let flow_sha = put_blob(&conn, &serde_json::to_vec(&flow).unwrap());
+    conn.execute(
+        "INSERT INTO code_units(node_id, target_id, unit_id, input_id, name, kind, dialect, start_addr_be, end_addr_be, status, cfg_closed, detail_sha256)
+         VALUES ('node:w1', 'tgt:10', 'u:orphan', 'inp:1', 'main.orphan', 'function', 'go', ?1, ?2, 'complete', 1, ?3)",
+        params![&addr_to_blob(0x401000)[..], &addr_to_blob(0x401010)[..], &flow_sha[..]],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO code_units(node_id, target_id, unit_id, input_id, name, kind, dialect, start_addr_be, end_addr_be, status, cfg_closed)
+         VALUES ('node:w1', 'tgt:10', 'u:leaf', 'inp:1', 'main.leaf', 'function', 'go', ?1, ?2, 'complete', 1)",
+        params![&addr_to_blob(0x401100)[..], &addr_to_blob(0x401110)[..]],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO code_edges(node_id, target_id, caller_unit_id, call_index, pc_be, callee_unit_id, callee_name, callee_addr_be, edge_kind, target_status)
+         VALUES ('node:w1', 'tgt:10', 'u:orphan', 0, ?1, 'u:leaf', 'main.leaf', ?2, 'direct', 'resolved')",
+        params![&addr_to_blob(0x401002)[..], &addr_to_blob(0x401100)[..]],
+    )
+    .unwrap();
+
+    // Secret with embedded terminal OSC escape sequence to test display sanitization vs JSON verbatim
+    let raw_secret = "tok_\x1b]0;title\x07_unmasked";
+    conn.execute(
+        "INSERT INTO secrets(secret_id, secret_kind, key_or_label, sha256_prefix, raw_value, origin_node_id, origin_pod_uid, origin_pod_name, sighting_count)
+         VALUES ('sec:1', 'bearer_token', 'Authorization', '12345678', ?1, 'node:w1', 'pod-1', 'web-0', 1)",
+        params![raw_secret],
+    )
+    .unwrap();
+
+    // One activity unrelated to u:orphan
+    conn.execute(
+        "INSERT INTO activities(node_id, subject_kind, subject_id, subject_label, subject_pod_uid, verb, object_kind, object_id, object_label, object_pod_uid, temporal_state, certainty, basis)
+         VALUES ('node:w1', 'process', '10:1', 'web (pid=10)', 'pod-1', 'clone', 'process', '11:2', 'helper (pid=11)', 'pod-1', 'residual', 'observed', 'exited_slab_ppid')",
+        [],
+    )
+    .unwrap();
+
+    (payload_sha_hex, raw_secret.to_string())
+}
+
+#[test]
+fn help_exposes_no_compression_or_legacy_commands() {
+    let top = Command::new(bin()).arg("--help").output().unwrap();
+    assert!(top.status.success());
+    let top_txt = String::from_utf8_lossy(&top.stdout);
+    for example in [
+        "kkrow init case.json",
+        "kkrow analyze --case case.json -o result",
+        "kkrow use result && kkrow show summary",
+        "kkrow mcp",
+    ] {
+        assert!(top_txt.contains(example), "Missing help example: {example}");
+    }
+    assert!(!top_txt.to_ascii_lowercase().contains("replay"));
+    assert!(!top_txt.to_ascii_lowercase().contains("mitre"));
+
+    let ana = Command::new(bin())
+        .args(["analyze", "--help"])
+        .output()
+        .unwrap();
+    assert!(ana.status.success());
+    let ana_txt = String::from_utf8_lossy(&ana.stdout);
+    assert!(!ana_txt.to_ascii_lowercase().contains("compress"));
+    assert!(!ana_txt.to_ascii_lowercase().contains("lz4"));
+
+    let show = Command::new(bin())
+        .args(["show", "--help"])
+        .output()
+        .unwrap();
+    assert!(show.status.success());
+    let show_txt = String::from_utf8_lossy(&show.stdout);
+    assert!(!show_txt.contains("control-sockets"));
+    assert!(!show_txt.contains("share-host"));
+    assert!(show_txt.contains("capabilities"));
+    assert!(show_txt.contains("activities"));
+    assert!(show_txt.contains("code"));
+}
+
+#[test]
+fn capabilities_works_without_output_dir_and_covers_all_51_tables() {
+    let out = Command::new(bin())
+        .args(["--json", "show", "capabilities"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["schema"], "capabilities/v1");
+    assert_eq!(v["item"]["schema_version"], 13);
+    assert_eq!(v["item"]["total_tables"], 51);
+    let verbs =
+        json!(["start", "close", "clone", "open", "exec", "read", "write", "send", "receive"]);
+    assert_eq!(v["item"]["fundamental_verbs"], verbs);
+    let compact = Command::new(bin())
+        .env("KKROW_JSON_PROFILE", "kk-agent")
+        .args(["show", "capabilities", "--json"])
+        .output()
+        .unwrap();
+    assert!(compact.status.success());
+    let catalog: Value = serde_json::from_slice(&compact.stdout).unwrap();
+    assert_eq!(catalog["fundamental_verbs"], verbs);
+    let indicators = catalog["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cmd| cmd["command"] == "indicators")
+        .unwrap();
+    assert!(indicators["command_filters"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--with-reputation")));
+    assert_eq!(v["item"]["table_coverage"].as_object().unwrap().len(), 51);
+    assert_eq!(v["item"]["optional_tables"]["ioc_reputation"], "indicators");
+    assert_eq!(
+        v["item"]["schema_variants"]["flow"]["<FUNCTION>"],
+        "call_flow/v1"
+    );
+}
+
+#[test]
+fn pod_dossier_uses_node_evidence_and_preserves_observation_counts() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let conn = Connection::open(dir.path().join("analysis.db")).unwrap();
+    for i in 0..6 {
+        let node = format!("metadata-{i}");
+        conn.execute("INSERT INTO capture_nodes(node_id,run_id,node_name,boot_id,capture_id,kernel_release,capture_policy,policy_status,overall_status,isf_path)
+            SELECT ?1,run_id,?1,?1,?1,kernel_release,capture_policy,policy_status,overall_status,isf_path FROM capture_nodes WHERE node_id='node:w1'", [&node]).unwrap();
+        conn.execute("INSERT INTO pods(node_id,pod_uid,pod_name,pod_namespace,state,confidence) VALUES(?1,'pod-1','web-0','prod','dead','low')", [&node]).unwrap();
+    }
+    conn.execute_batch("UPDATE processes SET pod_uid='only-in-process';
+        UPDATE pods SET pod_name=NULL WHERE node_id='node:w1';
+        INSERT INTO pods(node_id,pod_uid,pod_name,pod_namespace,state,confidence) VALUES
+          ('metadata-0','other-uid','web-0-long','prod','dead','low'), ('metadata-0','',NULL,NULL,'dead','low');
+        UPDATE analysis_runs SET total_pods=9;").unwrap();
+    let query = |args: &[&str], agent: bool, success: bool| -> Value {
+        let mut cmd = Command::new(bin());
+        cmd.env_remove("KKROW_JSON_PROFILE")
+            .env_remove("RRUDROK_JSON_PROFILE");
+        if agent {
+            cmd.env("KKROW_JSON_PROFILE", "kk-agent");
+        }
+        let out = cmd
+            .args(["--json", "show", "-o"])
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.success(), success, "{json}");
+        json
+    };
+    for selector in ["pod-1", "web-0", "prod/web-0"] {
+        assert_eq!(
+            query(&["pod", selector], false, true)["item"]["pod"]["node_id"],
+            "node:w1"
+        );
+    }
+    assert_eq!(
+        query(&["pod", "web-0-long"], false, true)["item"]["pod"]["pod_uid"],
+        "other-uid"
+    );
+    assert!(query(&["pod", "web"], false, false)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Multiple Pod UIDs"));
+    assert_eq!(
+        query(&["--node", "metadata-0", "pod", "pod-1"], false, true)["item"]["pod"]["node_id"],
+        "metadata-0"
+    );
+    conn.execute(
+        "UPDATE pods SET target_count=1 WHERE node_id='metadata-2' AND pod_uid='pod-1'",
+        [],
+    )
+    .unwrap();
+    assert!(query(&["pod", "pod-1"], false, false)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--node"));
+    conn.execute(
+        "UPDATE pods SET live_proc_count=0 WHERE node_id='node:w1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        query(&["pod", "pod-1"], false, true)["item"]["pod"]["node_id"],
+        "metadata-2"
+    );
+    conn.execute("UPDATE pods SET target_count=0", []).unwrap();
+    assert!(query(&["pod", "pod-1"], true, false)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--node"));
+    conn.execute(
+        "UPDATE pods SET pause_pid=42 WHERE node_id='metadata-3'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        query(&["pod", "pod-1"], true, true)["pod"]["node_id"],
+        "metadata-3"
+    );
+    let normal = query(&["summary"], false, true);
+    assert_eq!(normal["item"]["unique_pods"], 3);
+    assert_eq!(normal["item"]["pod_observations"], 9);
+    assert_eq!(normal["item"]["total_pods"], 9);
+    assert_eq!(normal["item"]["counts"]["pods"], 9);
+    let mut old_summary = normal["item"].clone();
+    let fields = old_summary.as_object_mut().unwrap();
+    fields.remove("unique_pods");
+    fields.remove("pod_observations");
+    let old: kkrow_storage::RunSummaryView = serde_json::from_value(old_summary).unwrap();
+    assert_eq!(old.unique_pods, None);
+    assert_eq!(old.pod_observations, None);
+    assert_eq!(old.counts.pods, 9);
+    let agent = query(&["summary"], true, true);
+    assert_eq!(agent["counts"]["pods"], 3);
+    assert_eq!(agent["counts"]["pod_observations"], 9);
+    assert_eq!(query(&["pods", "--all"], false, true)["total"], 9);
+}
+
+#[test]
+fn selecting_a_missing_result_names_the_requested_path() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("missing-analysis.db");
+    let output = Command::new(bin())
+        .args(["--json", "use"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(message.contains(&format!(
+        "Cannot locate analysis result {}",
+        missing.display()
+    )));
+}
+
+#[test]
+fn exports_use_the_selected_database_and_node_and_shared_blobs_reject_a_node() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = dir.path().join("renamed.db");
+    std::fs::rename(dir.path().join("analysis.db"), &db).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("INSERT INTO files(node_id,file_id,path,fs_type,size_bytes,status) VALUES ('node:w1','f:one','/qa.txt','tmpfs',0,'complete')", []).unwrap();
+    drop(conn);
+    let dest = dir.path().join("export");
+    let export = |node: &str| {
+        Command::new(bin())
+            .args(["--json", "show", "--out"])
+            .arg(&db)
+            .args(["--node", node, "files", "--file-id", "f:one", "--save-to"])
+            .arg(&dest)
+            .output()
+            .unwrap()
+    };
+    assert!(!export("missing").status.success());
+    assert!(!dest.exists());
+    let saved = export("worker-1");
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stdout)
+    );
+    assert!(dest.join("report.json").is_file());
+    for mode in [vec!["--list"], vec!["--sha256", "deadbeef"]] {
+        let scoped = Command::new(bin())
+            .args(["--json", "show", "--out"])
+            .arg(&db)
+            .args(["--node", "worker-1", "bytes"])
+            .args(mode)
+            .output()
+            .unwrap();
+        assert!(!scoped.status.success());
+        let error: Value = serde_json::from_slice(&scoped.stdout).unwrap();
+        assert_eq!(error["error"]["code"], "unsupported_filter");
+    }
+}
+
+#[test]
+fn directory_local_selection_overrides_a_nearby_database() {
+    let workspace = TempDir::new().unwrap();
+    let result = TempDir::new().unwrap();
+    seed_cli_v13_db(result.path());
+    std::fs::write(workspace.path().join("analysis.db"), b"unrelated database").unwrap();
+    let run = |args: &[&str], vars: &[(&str, &str)]| {
+        Command::new(bin())
+            .env_remove("KKROW_OUT")
+            .env_remove("RRUDROK_OUT")
+            .envs(vars.iter().copied())
+            .current_dir(workspace.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let good = result.path().to_str().unwrap();
+    let bad = workspace.path().to_str().unwrap();
+    assert!(run(&["--json", "use", good], &[]).status.success());
+    let current = workspace.path().join(".kkrow.json");
+    let legacy = workspace.path().join(".rrudrok.json");
+    assert!(current.is_file());
+    assert!(!legacy.exists());
+    let show = ["--json", "show", "nodes"];
+    fs::write(&legacy, b"invalid legacy selection").unwrap();
+    assert!(run(&show, &[]).status.success());
+    fs::copy(&current, &legacy).unwrap();
+    fs::write(&current, b"invalid current selection").unwrap();
+    assert!(!run(&show, &[]).status.success());
+    fs::remove_file(&current).unwrap();
+    assert!(run(&show, &[]).status.success());
+    assert!(run(&show, &[("KKROW_OUT", good), ("RRUDROK_OUT", bad)])
+        .status
+        .success());
+    assert!(!run(&show, &[("KKROW_OUT", bad), ("RRUDROK_OUT", good)])
+        .status
+        .success());
+    assert!(run(&show, &[("KKROW_OUT", ""), ("RRUDROK_OUT", good)])
+        .status
+        .success());
+}
+
+#[test]
+fn show_envelopes_pagination_strict_filters_standalone_code_and_terminal_safety() {
+    let dir = TempDir::new().unwrap();
+    let (payload_sha, raw_secret) = seed_cli_v13_db(dir.path());
+    let out_arg = dir.path().to_str().unwrap();
+
+    // 1. Uniform list JSON envelope + exact pagination (`has_more`)
+    let p0 = Command::new(bin())
+        .args([
+            "--json",
+            "show",
+            "-o",
+            out_arg,
+            "--limit",
+            "1",
+            "--offset",
+            "0",
+            "processes",
+        ])
+        .output()
+        .unwrap();
+    assert!(p0.status.success());
+    let v0: Value = serde_json::from_slice(&p0.stdout).unwrap();
+    assert_eq!(v0["schema"], "processes/v1");
+    assert_eq!(v0["total"], 2);
+    assert_eq!(v0["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v0["has_more"], true);
+
+    let p1 = Command::new(bin())
+        .args([
+            "--json",
+            "show",
+            "-o",
+            out_arg,
+            "--limit",
+            "1",
+            "--offset",
+            "1",
+            "processes",
+        ])
+        .output()
+        .unwrap();
+    assert!(p1.status.success());
+    let v1: Value = serde_json::from_slice(&p1.stdout).unwrap();
+    assert_eq!(v1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v1["has_more"], false);
+
+    let last = Command::new(bin())
+        .args(["--json", "show", "-o", out_arg, "nodes", "--offset"])
+        .arg(usize::MAX.to_string())
+        .output()
+        .unwrap();
+    assert!(last.status.success());
+    let beyond_end: Value = serde_json::from_slice(&last.stdout).unwrap();
+    assert!(beyond_end["items"].as_array().unwrap().is_empty());
+    assert_eq!(beyond_end["has_more"], false);
+
+    for (pod, has_window) in [("missing-pod", false), ("pod-1", true)] {
+        let output = Command::new(bin())
+            .args(["--json", "show", "-o", out_arg, "--pod", pod, "timeline"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = view["items"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().any(|row| row["entry_kind"] == "capture_window"),
+            has_window
+        );
+        if !has_window {
+            assert_eq!(view["total"], 0);
+        }
+    }
+
+    // 2. Strict filter validation: `--pid` on `show neighbors` MUST fail with structured JSON error
+    let bad = Command::new(bin())
+        .args(["--json", "show", "-o", out_arg, "--pid", "10", "neighbors"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad.status.success(),
+        "inapplicable --pid must return non-zero exit"
+    );
+    let verr: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(verr["error"]["code"], "unsupported_filter");
+    assert!(verr["error"]["message"].as_str().unwrap().contains("--pid"));
+
+    // 3. Standalone code reconstruction: list, full detail (disasm + pseudocode + calls/args), edges, flow!
+    let cdetail = Command::new(bin())
+        .args([
+            "--json", "show", "-o", out_arg, "code", "--unit", "u:orphan",
+        ])
+        .output()
+        .unwrap();
+    assert!(cdetail.status.success());
+    let vc: Value = serde_json::from_slice(&cdetail.stdout).unwrap();
+    assert_eq!(vc["schema"], "code_unit_detail/v1");
+    assert!(vc["item"]["flow"]["disassembly_text"]
+        .as_str()
+        .unwrap()
+        .contains("push rbp"));
+    assert!(vc["item"]["flow"]["pseudocode_text"]
+        .as_str()
+        .unwrap()
+        .contains("main.leaf"));
+    assert_eq!(vc["item"]["outgoing_edges"].as_array().unwrap().len(), 1);
+
+    let cedges = Command::new(bin())
+        .args([
+            "--json",
+            "show",
+            "-o",
+            out_arg,
+            "code",
+            "--edges",
+            "--callee",
+            "main.leaf",
+        ])
+        .output()
+        .unwrap();
+    assert!(cedges.status.success());
+    let ve: Value = serde_json::from_slice(&cedges.stdout).unwrap();
+    assert_eq!(ve["schema"], "code_edges/v1");
+    assert_eq!(ve["total"], 1);
+
+    let cflow = Command::new(bin())
+        .args([
+            "--json",
+            "show",
+            "-o",
+            out_arg,
+            "flow",
+            "main.orphan",
+            "--depth",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(cflow.status.success());
+    let vf: Value = serde_json::from_slice(&cflow.stdout).unwrap();
+    assert_eq!(vf["schema"], "call_flow/v1");
+    assert_eq!(vf["item"]["graph_edges"].as_array().unwrap().len(), 1);
+
+    // 4. Standalone `show bytes` (both by --sha256 prefix and by --input + --addr)
+    let bsha = Command::new(bin())
+        .args([
+            "--json",
+            "show",
+            "-o",
+            out_arg,
+            "bytes",
+            "--sha256",
+            &payload_sha[..16],
+            "--format",
+            "utf8",
+        ])
+        .output()
+        .unwrap();
+    assert!(bsha.status.success());
+    let vb: Value = serde_json::from_slice(&bsha.stdout).unwrap();
+    assert_eq!(vb["item"]["data"], "STANDALONE_BYTES_WITHOUT_DUMP_FILE");
+
+    let baddr = Command::new(bin())
+        .args([
+            "--json", "show", "-o", out_arg, "bytes", "--input", "inp:1", "--addr", "0x400000",
+            "--length", "16", "--format", "utf8",
+        ])
+        .output()
+        .unwrap();
+    assert!(baddr.status.success());
+    let vba: Value = serde_json::from_slice(&baddr.stdout).unwrap();
+    assert_eq!(vba["item"]["data"], "STANDALONE_BYTES");
+
+    // 5. `show find` & `show entity`
+    let fnd = Command::new(bin())
+        .args(["--json", "show", "-o", out_arg, "find", "orphan"])
+        .output()
+        .unwrap();
+    assert!(fnd.status.success());
+    let vfind: Value = serde_json::from_slice(&fnd.stdout).unwrap();
+    assert!(vfind["total"].as_i64().unwrap() >= 1);
+
+    let ent = Command::new(bin())
+        .args(["--json", "show", "-o", out_arg, "entity", "process", "10:1"])
+        .output()
+        .unwrap();
+    assert!(ent.status.success());
+    let vent: Value = serde_json::from_slice(&ent.stdout).unwrap();
+    assert_eq!(vent["schema"], "entity_detail/v1");
+    assert_eq!(vent["item"]["activities"].as_array().unwrap().len(), 1);
+    assert_eq!(vent["item"]["related_code"].as_array().unwrap().len(), 2);
+
+    // 6. Terminal safety vs JSON raw unmasked values
+    let sec_json = Command::new(bin())
+        .args(["--json", "show", "-o", out_arg, "secrets"])
+        .output()
+        .unwrap();
+    assert!(sec_json.status.success());
+    let vs: Value = serde_json::from_slice(&sec_json.stdout).unwrap();
+    assert_eq!(vs["items"][0]["raw_value"], raw_secret);
+
+    let sec_txt = Command::new(bin())
+        .args(["--color", "never", "show", "-o", out_arg, "secrets"])
+        .output()
+        .unwrap();
+    assert!(sec_txt.status.success());
+    let txt = String::from_utf8_lossy(&sec_txt.stdout);
+    assert!(!txt.contains('\x1b'), "raw ESC must never reach terminal");
+    assert!(!txt.contains('\x07'), "raw BEL must never reach terminal");
+    assert!(
+        txt.contains("\\u001b"),
+        "ESC should be visibly escaped: {txt}"
+    );
+}
+
+#[test]
+fn show_layer_never_imports_raw_dump_or_isf_parsers() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let show_rs = fs::read_to_string(manifest_dir.join("src/show.rs")).unwrap();
+    for forbidden in [
+        "DumpCase",
+        "ElfCore",
+        "kkrow_core::isf",
+        "kkrow_kernel",
+        "kkrow_runtime",
+    ] {
+        assert!(
+            !show_rs.contains(forbidden),
+            "show.rs must stay strictly read-only over analysis.db; found '{forbidden}'"
+        );
+    }
+
+    let reader_dir = manifest_dir.join("../kkrow-storage/src/reader");
+    for entry in fs::read_dir(&reader_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            let text = fs::read_to_string(&path).unwrap();
+            for forbidden in [
+                "DumpCase",
+                "ElfCore",
+                "Isf",
+                "kkrow_kernel",
+                "kkrow_runtime",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "{} must stay strictly read-only over analysis.db; found '{forbidden}'",
+                    path.display()
+                );
+            }
+        }
+    }
+}

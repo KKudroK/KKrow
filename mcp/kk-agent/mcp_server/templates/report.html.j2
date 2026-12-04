@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><title>kk-agent 조사 보고서</title>
+<style>
+@page { size: A4; margin: 22mm 18mm; }
+body { color:#111; background:white; font-family:"Noto Serif KR","Nanum Myeongjo",serif; font-size:11pt; line-height:1.65; max-width:900px; margin:2rem auto; }
+h1 { font-size:24pt; margin-bottom:.4rem; } h2 { font-size:15pt; border-bottom:1px solid #333; margin-top:2rem; }
+.meta { color:#444; font-size:10pt; } article { break-inside:avoid; padding:.6rem 0; border-bottom:1px solid #ddd; }
+pre { font-family:monospace; font-size:8.5pt; white-space:pre-wrap; overflow-wrap:anywhere; }
+.notice { padding:.7rem; border:1px solid #999; } @media print { body { margin:0; } }
+</style></head><body>
+<h1>kk-agent 조사 보고서</h1>
+<p class="meta">분석 결과 {{ run_id }} · 보고서 {{ report_id }}<br>생성 {{ created_at }}</p>
+{% if summary_text %}<h2>요약</h2><p>{{ summary_text }}</p>{% endif %}
+{% if summary_omitted %}<p class="notice">근거 참조 검사를 통과하지 못한 요약은 제외했습니다.</p>{% endif %}
+<h2>kkrow 근거</h2>
+{% for row in evidence %}<article><strong>[{{ row.id }}] {{ row.view }}</strong><p class="meta">결과 해시 {{ row.sha256 }}</p><pre>{{ row.text }}</pre></article>{% endfor %}
+{% if iocs %}<h2>{{ ioc_heading }}</h2><pre>{{ iocs }}</pre>{% endif %}
+{% if audit %}<h2>감사 기록</h2><pre>{{ audit }}</pre>{% endif %}
+<p class="meta">판정과 근거는 kkrow 결과에서 직접 가져왔습니다. 요약 문단의 근거 참조는 앱이 검사합니다.</p>
+</body></html>

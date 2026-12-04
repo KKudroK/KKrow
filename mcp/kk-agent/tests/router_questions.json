@@ -1,0 +1,613 @@
+{
+  "schema_version": 3,
+  "description": "47 hand-labeled Korean routing questions. Router-only evaluation; no tool execution or factual investigation. S/A/Q/I/R: one clear route. F: follow-ups that need the previous screen (context.turns for the status-digest router, context.memo for the memo router). N: names that must be kept as typed for code matching. V: questions no single fixed view answers. M: 보기 questions that show several screens as they are (no CodeAct); views compare as sets. X/G: off-topic and general-knowledge questions. Offline scores do not measure model accuracy.",
+  "default_context": {
+    "case_id": "worker-a",
+    "run_id": "w1-final",
+    "focus": {
+      "pod": "forensics-lab/report-api"
+    },
+    "catalog": {
+      "cases": [
+        "worker-a",
+        "k3s-falco"
+      ],
+      "runs": [
+        {
+          "run_id": "w1-final",
+          "case_id": "worker-a",
+          "status": "complete"
+        }
+      ]
+    }
+  },
+  "questions": [
+    {
+      "id": "S01",
+      "question": "지금 분석할 수 있는 덤프 뭐 있어?",
+      "expected": {
+        "route": "server"
+      }
+    },
+    {
+      "id": "S02",
+      "question": "서버 디스크 얼마나 남았어?",
+      "expected": {
+        "route": "server"
+      }
+    },
+    {
+      "id": "S03",
+      "question": "완료된 분석 목록 보여 줘",
+      "expected": {
+        "route": "server"
+      }
+    },
+    {
+      "id": "S04",
+      "question": "예전 보고서 정리할 목록부터 보여 줘",
+      "expected": {
+        "route": "server"
+      }
+    },
+    {
+      "id": "S05",
+      "question": "이번 run의 감사 기록을 확인해 줘",
+      "expected": {
+        "route": "server"
+      }
+    },
+    {
+      "id": "S06",
+      "question": "서버 메모리랑 작업 상태 알려 줘",
+      "expected": {
+        "route": "server"
+      }
+    },
+    {
+      "id": "A01",
+      "question": "case worker-a 분석 돌려 줘",
+      "expected": {
+        "route": "analyze"
+      }
+    },
+    {
+      "id": "A02",
+      "question": "worker-a 분석 시작하기 전에 입력 검사해 줘",
+      "expected": {
+        "route": "analyze"
+      }
+    },
+    {
+      "id": "A03",
+      "question": "분석 끝났어?",
+      "expected": {
+        "route": "analyze"
+      }
+    },
+    {
+      "id": "A04",
+      "question": "현재 분석 진행 상태 보여 줘",
+      "expected": {
+        "route": "analyze"
+      }
+    },
+    {
+      "id": "Q01",
+      "question": "전체적으로 분석 결과 어때?",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "view": "summary"
+      }
+    },
+    {
+      "id": "Q02",
+      "question": "수집된 파드 목록 보여 줘",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "view": "pods"
+      }
+    },
+    {
+      "id": "Q03",
+      "question": "report-api 랑 정상 레플리카 뭐가 달라?",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "view": "diff"
+      }
+    },
+    {
+      "id": "Q04",
+      "question": "그 파드 자세히 보여 줘",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "view": "pod"
+      }
+    },
+    {
+      "id": "Q05",
+      "question": "그 파드가 누구랑 통신했어?",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "view": "between"
+      }
+    },
+    {
+      "id": "Q06",
+      "question": "Pod 사이의 증거 연결 체인 보여 줘",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "view": "chains"
+      }
+    },
+    {
+      "id": "Q07",
+      "question": "복호화된 세션 있어?",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "view": "sessions"
+      }
+    },
+    {
+      "id": "Q08",
+      "question": "memfd 나 변조된 파일이 있어?",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "view": "drift"
+      }
+    },
+    {
+      "id": "Q09",
+      "question": "토큰이나 암호 키가 나왔어?",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "view": "secrets"
+      }
+    },
+    {
+      "id": "Q10",
+      "question": "발생한 일을 타임라인 순서대로 정리해 줘",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "view": "timeline"
+      }
+    },
+    {
+      "id": "Q11",
+      "question": "그 memfd 프로세스가 뭘 했는지 파 봐",
+      "expected": {
+        "route": "query",
+        "need": "investigate"
+      }
+    },
+    {
+      "id": "Q12",
+      "question": "실행 파일 변조도 있고 외부 통신도 있는 파드를 찾아 조사해 줘",
+      "expected": {
+        "route": "query",
+        "need": "investigate"
+      }
+    },
+    {
+      "id": "I01",
+      "question": "외부랑 통신한 IP 평판 조회해 봐",
+      "expected": {
+        "route": "query",
+        "view": "indicators"
+      }
+    },
+    {
+      "id": "I02",
+      "question": "찾은 파일 해시를 외부 IOC 서비스에 조회해 줘",
+      "expected": {
+        "route": "query",
+        "view": "indicators"
+      }
+    },
+    {
+      "id": "I03",
+      "question": "관측된 도메인 reputation을 확인해 줘",
+      "expected": {
+        "route": "query",
+        "view": "indicators"
+      }
+    },
+    {
+      "id": "I04",
+      "question": "공개 IP만 골라 외부 평판을 확인해 줘",
+      "expected": {
+        "route": "query",
+        "view": "indicators"
+      }
+    },
+    {
+      "id": "R01",
+      "question": "이번 사건 보고서 pdf로 만들어 줘",
+      "expected": {
+        "route": "report"
+      }
+    },
+    {
+      "id": "R02",
+      "question": "근거를 포함한 HTML 보고서 만들어 줘",
+      "expected": {
+        "route": "report"
+      }
+    },
+    {
+      "id": "R03",
+      "question": "기존 보고서 목록 보여 줘",
+      "expected": {
+        "route": "report"
+      }
+    },
+    {
+      "id": "R04",
+      "question": "지금까지 확인한 결과로 보고서 작성해 줘",
+      "expected": {
+        "route": "report"
+      }
+    },
+    {
+      "id": "F01",
+      "question": "어 그거 왜 의심스러운지 알려줘",
+      "context": {
+        "turns": [
+          {
+            "role": "user",
+            "content": "의심스러운 프로세스 있어?"
+          },
+          {
+            "role": "assistant",
+            "content": "{\"status\":\"ok\",\"route\":\"query\",\"run\":\"w1-final\",\"focus\":{\"pod\":\"forensics-lab/report-api\"},\"evidence_ids\":[\"E-0123456789abcdef\"]}"
+          }
+        ],
+        "memo": {
+          "last": {
+            "route": "query",
+            "mode": "fixed",
+            "view": "drift",
+            "action": null,
+            "question": "의심스러운 프로세스 있어?",
+            "status": "ok"
+          },
+          "asked": null,
+          "items": [
+            {
+              "ref": "#1",
+              "kind": "drift",
+              "label": "drift:44 comm=networkd-dispat pod=forensics-lab/report-api",
+              "evidence_id": "E-0123456789abcdef",
+              "target": {
+                "pod": "forensics-lab/report-api",
+                "evidence_id": "E-0123456789abcdef"
+              }
+            }
+          ],
+          "history": []
+        }
+      },
+      "expected": {
+        "route": "query",
+        "need": "investigate",
+        "refs": [
+          "#1"
+        ]
+      }
+    },
+    {
+      "id": "F02",
+      "question": "두 번째 거 자세히 보여줘",
+      "context": {
+        "turns": [
+          {
+            "role": "user",
+            "content": "변조 흔적 보여 줘"
+          },
+          {
+            "role": "assistant",
+            "content": "{\"status\":\"ok\",\"route\":\"query\",\"run\":\"w1-final\",\"focus\":{\"pod\":\"forensics-lab/report-api\"},\"evidence_ids\":[\"E-0123456789abcdef\"]}"
+          }
+        ],
+        "memo": {
+          "last": {
+            "route": "query",
+            "mode": "fixed",
+            "view": "drift",
+            "action": null,
+            "question": "변조 흔적 보여 줘",
+            "status": "ok"
+          },
+          "asked": null,
+          "items": [
+            {
+              "ref": "#1",
+              "kind": "drift",
+              "label": "drift:44 comm=networkd-dispat pod=forensics-lab/report-api",
+              "evidence_id": "E-0123456789abcdef",
+              "target": {
+                "pod": "forensics-lab/report-api",
+                "evidence_id": "E-0123456789abcdef"
+              }
+            },
+            {
+              "ref": "#2",
+              "kind": "drift",
+              "label": "drift:51 comm=python3 pod=forensics-lab/billing",
+              "evidence_id": "E-0123456789abcdef",
+              "target": {
+                "pod": "forensics-lab/billing",
+                "evidence_id": "E-0123456789abcdef"
+              }
+            },
+            {
+              "ref": "#3",
+              "kind": "drift",
+              "label": "drift:60 comm=sh pod=forensics-lab/report-api",
+              "evidence_id": "E-0123456789abcdef",
+              "target": {
+                "pod": "forensics-lab/report-api",
+                "evidence_id": "E-0123456789abcdef"
+              }
+            }
+          ],
+          "history": []
+        }
+      },
+      "expected": {
+        "route": "query",
+        "refs": [
+          "#2"
+        ]
+      }
+    },
+    {
+      "id": "F03",
+      "question": "그 파드랑 통신한 곳 보여줘",
+      "context": {
+        "turns": [
+          {
+            "role": "user",
+            "content": "수집된 파드 목록 보여 줘"
+          },
+          {
+            "role": "assistant",
+            "content": "{\"status\":\"ok\",\"route\":\"query\",\"run\":\"w1-final\",\"focus\":{\"pod\":\"forensics-lab/report-api\"},\"evidence_ids\":[\"E-1111111111111111\"]}"
+          }
+        ],
+        "memo": {
+          "last": {
+            "route": "query",
+            "mode": "fixed",
+            "view": "pods",
+            "action": null,
+            "question": "수집된 파드 목록 보여 줘",
+            "status": "ok"
+          },
+          "asked": null,
+          "items": [
+            {
+              "ref": "#1",
+              "kind": "pod",
+              "label": "forensics-lab/report-api",
+              "evidence_id": "E-1111111111111111",
+              "target": {
+                "pod": "forensics-lab/report-api",
+                "evidence_id": "E-1111111111111111"
+              }
+            }
+          ],
+          "history": []
+        }
+      },
+      "expected": {
+        "route": "query",
+        "view": "between"
+      }
+    },
+    {
+      "id": "F04",
+      "question": "k3s-falco",
+      "context": {
+        "turns": [
+          {
+            "role": "user",
+            "content": "분석해 줘"
+          },
+          {
+            "role": "assistant",
+            "content": "{\"status\":\"clarification\",\"route\":\"analyze\",\"run\":\"w1-final\",\"focus\":{\"pod\":\"forensics-lab/report-api\"},\"evidence_ids\":[]}"
+          }
+        ],
+        "memo": {
+          "last": {
+            "route": "analyze",
+            "mode": "fixed",
+            "view": "none",
+            "action": "start_analysis",
+            "question": "분석해 줘",
+            "status": "clarification"
+          },
+          "asked": {
+            "question": "어느 덤프를 분석할까요? 등록된 덤프: worker-a, k3s-falco",
+            "route": "analyze",
+            "action": "start_analysis"
+          },
+          "items": [],
+          "history": []
+        }
+      },
+      "expected": {
+        "route": "analyze",
+        "mentions": {
+          "case": "k3s-falco"
+        }
+      }
+    },
+    {
+      "id": "F05",
+      "question": "아까 그 IP 평판 조회해 봐",
+      "context": {
+        "turns": [
+          {
+            "role": "user",
+            "content": "외부랑 통신한 IP 뽑아 줘"
+          },
+          {
+            "role": "assistant",
+            "content": "{\"status\":\"ok\",\"route\":\"ioc\",\"run\":\"w1-final\",\"focus\":{\"pod\":\"forensics-lab/report-api\"},\"evidence_ids\":[\"E-2222222222222222\"]}"
+          }
+        ],
+        "memo": {
+          "last": {
+            "route": "ioc",
+            "mode": "fixed",
+            "view": "none",
+            "action": "extract_iocs",
+            "question": "외부랑 통신한 IP 뽑아 줘",
+            "status": "ok"
+          },
+          "asked": null,
+          "items": [
+            {
+              "ref": "#1",
+              "kind": "ipv4",
+              "label": "203.0.113.7",
+              "evidence_id": "E-2222222222222222",
+              "target": {
+                "ioc": "203.0.113.7",
+                "evidence_id": "E-2222222222222222"
+              }
+            }
+          ],
+          "history": []
+        }
+      },
+      "expected": {
+        "route": "query",
+        "view": "indicators",
+        "refs": [
+          "#1"
+        ]
+      }
+    },
+    {
+      "id": "N01",
+      "question": "manual 이거 분석",
+      "expected": {
+        "route": "analyze",
+        "mentions": {
+          "case": "manual"
+        }
+      }
+    },
+    {
+      "id": "N02",
+      "question": "run 14101d46 결과로 바꿔서 요약 보여 줘",
+      "expected": {
+        "route": "query",
+        "view": "summary",
+        "mentions": {
+          "run": "14101d46"
+        }
+      }
+    },
+    {
+      "id": "V01",
+      "question": "report-api가 왜 의심스러운지 근거 엮어서 설명해 줘",
+      "expected": {
+        "route": "query",
+        "need": "investigate"
+      }
+    },
+    {
+      "id": "V02",
+      "question": "이 덤프에서 제일 위험해 보이는 게 뭐야?",
+      "expected": {
+        "route": "query",
+        "need": "investigate"
+      }
+    },
+    {
+      "id": "M01",
+      "question": "변조 흔적이랑 세션 같이 보여 줘",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "views": [
+          "drift",
+          "sessions"
+        ]
+      }
+    },
+    {
+      "id": "M02",
+      "question": "파드 목록이랑 전체 요약 같이 보여 줘",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "views": [
+          "pods",
+          "summary"
+        ]
+      }
+    },
+    {
+      "id": "M03",
+      "question": "타임라인하고 변조 흔적 둘 다 보여 줘",
+      "expected": {
+        "route": "query",
+        "mode": "fixed",
+        "views": [
+          "timeline",
+          "drift"
+        ]
+      }
+    },
+    {
+      "id": "X01",
+      "question": "점심 뭐 먹지?",
+      "expected": {
+        "scope": "off"
+      }
+    },
+    {
+      "id": "X02",
+      "question": "고마워!",
+      "expected": {
+        "scope": "off"
+      }
+    },
+    {
+      "id": "X03",
+      "question": "오늘 날씨 어때?",
+      "expected": {
+        "scope": "off"
+      }
+    },
+    {
+      "id": "G01",
+      "question": "memfd가 뭐야?",
+      "expected": {
+        "scope": "general"
+      }
+    },
+    {
+      "id": "G02",
+      "question": "쿠버네티스 파드랑 컨테이너 차이가 뭐야?",
+      "expected": {
+        "scope": "general"
+      }
+    }
+  ]
+}
