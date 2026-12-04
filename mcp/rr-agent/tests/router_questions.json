@@ -187,7 +187,7 @@
       "question": "그 memfd 프로세스가 뭘 했는지 파 봐",
       "expected": {
         "route": "query",
-        "mode": "codeact"
+        "need": "investigate"
       }
     },
     {
@@ -195,7 +195,7 @@
       "question": "실행 파일 변조도 있고 외부 통신도 있는 파드를 찾아 조사해 줘",
       "expected": {
         "route": "query",
-        "mode": "codeact"
+        "need": "investigate"
       }
     },
     {
@@ -295,7 +295,7 @@
       },
       "expected": {
         "route": "query",
-        "mode": "codeact",
+        "need": "investigate",
         "refs": [
           "#1"
         ]
@@ -522,7 +522,7 @@
       "question": "report-api가 왜 의심스러운지 근거 엮어서 설명해 줘",
       "expected": {
         "route": "query",
-        "mode": "codeact"
+        "need": "investigate"
       }
     },
     {
@@ -530,7 +530,7 @@
       "question": "이 덤프에서 제일 위험해 보이는 게 뭐야?",
       "expected": {
         "route": "query",
-        "mode": "codeact"
+        "need": "investigate"
       }
     },
     {

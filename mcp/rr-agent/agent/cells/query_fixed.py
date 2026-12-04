@@ -1,24 +1,100 @@
 """Fixed screens: one rrudrok view per call, selectors checked by the cell."""
+from copy import deepcopy
 import re
 
 from mcp_server.rrudrok_cli import GLOBAL_FILTERS
 
+from ..evidence import semantic_selector
 from ..manual import SELECTORS
 from ..resolve import pod_scope
 from ..router import VIEWS, RouteDecision, safe_text
 
 FIXED_SELECTORS = (*SELECTORS, "process_comm", "pid", "where", "group_by")
+_COUNTABLE_VIEWS = frozenset({"activities", "between", "conntrack", "drift", "files", "open-files",
+                             "processes", "sessions", "sockets", "timeline"})
 _PID_END = r"(?=$|[\s`?!,)]|\.(?![0-9])|(?:에서|으로|에게|부터|까지|번|의|와|과|을|를|이|가|은|는|도|만)(?=$|[\s?!.,)]))"
 _PID_LABELS = (
     re.compile(rf"(?<![\w-])(?:host\s+)?pid\b\s*[:=]?\s*`?([1-9][0-9]{{0,9}}){_PID_END}", re.I),
     re.compile(r"(?<![\w.:/])([1-9][0-9]{0,9})\s*(?:번\s*)?pid\b", re.I),
 )
-_OWNER = re.compile(
-    r"(?<![\w./-])([A-Za-z_][A-Za-z0-9_.-]{1,63})"
-    r"(?:에\s*붙은|가\s*(?:열고\s*있는|연\s*파일)|의\s+(?:c?bpf|필터|(?:go\s+)?객체)|"
-    r"\s+(?:go\s+객체|(?:프로세스\s+)?c?bpf))",
-    re.I,
-)
+def expected_check(role, args):
+    """Keep the requested scope independently of the returned evidence."""
+    return {"role": role, "run_id": args["run_id"], "view": args["view"],
+            "selector": deepcopy(semantic_selector(args)), "status": "not_run",
+            "evidence_id": None, "complete": None, "count": None}
+
+
+def checked_rows(check, result):
+    """A row count is exact only for the completed, requested scope."""
+    status = result.get("status")
+    if not isinstance(status, str) or not status:
+        status = "error"
+    check = {**check, "status": status}
+    if status not in {"ok", "limited"}:
+        return check
+    env = result.get("evidence")
+    if not isinstance(env, dict):
+        return check
+    evidence_id = env.get("id")
+    if not isinstance(evidence_id, str) or not re.fullmatch(r"E-[a-f0-9]{16}", evidence_id):
+        evidence_id = None
+    selector = env.get("selector")
+    scope = env.get("scope")
+    run_id, view = env.get("run_id"), env.get("view")
+    if (isinstance(run_id, str) and run_id != check["run_id"]
+            or isinstance(view, str) and view != check["view"]
+            or isinstance(selector, dict) and semantic_selector(selector) != check["selector"]
+            or scope is not None and (not isinstance(scope, dict) or scope.get("unscoped_pod")
+                                      or scope.get("whole_run") and check["selector"].get("pod"))):
+        # The answer layer uses the rejected ID only to exclude the mismatched
+        # envelope from display and memo. The service has already audited it.
+        return {**check, "status": "scope_mismatch", "evidence_id": evidence_id}
+    if not isinstance(run_id, str) or not isinstance(view, str) or not isinstance(selector, dict):
+        return {**check, "status": "scope_unverified"}
+    if evidence_id is None:
+        return check
+    digest = env.get("digest")
+    if not isinstance(digest, dict):
+        return {**check, "evidence_id": evidence_id}
+    # A full find_rows scan is required even when its display page was truncated.
+    # get_result can instead carry an exact native total before all rows are read.
+    scan_complete = (result.get("complete") is True if "where" in check["selector"]
+                     else result.get("complete") is not False)
+    complete = (status == "ok" and scan_complete
+                and (digest.get("partial") is not True or digest.get("known_total") is True))
+    total = digest.get("total")
+    matched = result.get("matched")
+    rows = env.get("data")
+    if (type(total) is not int or total < 0
+            or "matched" in result and (type(matched) is not int or matched != total)
+            or isinstance(rows, list) and len(rows) > total):
+        return {**check, "evidence_id": evidence_id, "complete": False}
+    if not complete:
+        # The service reports this many matches in the range it read. An
+        # incomplete scan with zero matches cannot establish absence.
+        observed = matched if type(matched) is int and matched > 0 else None
+        return {**check, "evidence_id": evidence_id, "complete": False, "count": observed}
+    return {**check, "evidence_id": evidence_id, "complete": True, "count": total}
+
+
+def _screen_roles(screens):
+    """Give paired file observations their own labels, and keep other row counts generic."""
+    roles = ["view" if screen["view"] in _COUNTABLE_VIEWS
+             and not (screen["view"] == "sockets" and "filters" in (screen.get("option") or ()))
+             else None for screen in screens]
+    for index, screen in enumerate(screens):
+        verb = screen.get("kind")
+        if screen["view"] != "activities" or verb not in {"read", "write"}:
+            continue
+        where = screen.get("where") or {}
+        target = where.get("object_label")
+        if (not isinstance(target, dict) or target.get("op") not in {"eq", "basename"}
+                or where.get("verb") != {"op": "eq", "value": verb}):
+            continue
+        for other, file_screen in enumerate(screens):
+            if file_screen["view"] == "files" and (file_screen.get("where") or {}).get("path") == target:
+                roles[index], roles[other] = f"file_{verb}", "file_trace"
+    return roles
 
 
 def _which_pod(agent):
@@ -63,12 +139,11 @@ def _process_scope(agent, args, process_comm=None, *, infer_pid=True):
     if pids:
         args["pid"] = pids.pop()
         return None
-    if view not in {"bindings", "open-files"} and not (view == "sockets" and "filters" in args.get("option", ())):
+    # The process the model named for this screen (plan "process"); a code
+    # screen keeps its own candidate handling (service._code).
+    if not process_comm or view == "code":
         return None
-    names = [process_comm] if process_comm else list(dict.fromkeys(_OWNER.findall(question)))
-    if len(names) != 1:
-        return None
-    process_name = names[0]
+    process_name = process_comm
     from .lookup import comm_prefix
     comm = comm_prefix(process_name)
     match = agent.call("find_rows", {"run_id": args["run_id"], "view": "processes", "query": comm,
@@ -108,7 +183,7 @@ def _process_scope(agent, args, process_comm=None, *, infer_pid=True):
     return None
 
 
-def run(agent, decision, *, run_id=None, whole_run=False, infer_pid=True):
+def run(agent, decision, *, run_id=None, whole_run=False, infer_pid=True, answer_role=None):
     run_id = run_id or agent.state["run_id"]
     if not run_id:
         return agent.need_run()
@@ -131,6 +206,9 @@ def run(agent, decision, *, run_id=None, whole_run=False, infer_pid=True):
     process_comm = decision.filters.get("process_comm")
     early = _process_scope(agent, args, process_comm, infer_pid=infer_pid)
     if early is not None:
+        if answer_role:
+            check = expected_check(answer_role, args)
+            return {**early, "answer_checks": [checked_rows(check, early)]}
         return early
     unit = (getattr(agent, "targets", None) or {}).get("code_unit")
     if decision.view == "code" and isinstance(unit, dict) and unit.get("unit"):
@@ -155,9 +233,8 @@ def run(agent, decision, *, run_id=None, whole_run=False, infer_pid=True):
                 where = {**where, "process_key": {"op": "eq", "value": identity[2]}}
         args.pop("offset")
         args["where"] = where
-        result = agent.call("find_rows", args)
-    else:
-        result = agent.call("get_result", args)
+    check = expected_check(answer_role, args) if answer_role else None
+    result = agent.call("find_rows" if where else "get_result", args)
     if decision.view == "code" and "unit" not in args and "pid" not in args and not process_comm:
         result = _code_by_process(agent, args, result)
     env = result.get("evidence")
@@ -175,6 +252,12 @@ def run(agent, decision, *, run_id=None, whole_run=False, infer_pid=True):
         if where or "pid" in decision.filters or (decision.view == "processes" and args.get("kind") and args.get("query")):
             expected = {key: args[key] for key in ("kind", "query", "where", "pid", "pod", "node") if key in args}
             result = {**result, "query_requirements": [{"view": decision.view, "selector": expected}]}
+    if check is not None:
+        check = checked_rows(check, result)
+        # Older callers can supply a screen without its run or selector. Keep
+        # the existing screen for generic reads without claiming a verified count.
+        if answer_role != "view" or check["status"] != "scope_unverified":
+            result = {**result, "answer_checks": [check]}
     return result
 
 
@@ -209,17 +292,18 @@ def run_screens(agent, screens, *, whole_run=False):
     One result with every envelope in screen order; the memo numbers their
     rows the same way. A screen that failed is listed, never dropped quietly."""
     results = []
-    for screen in screens:
+    for screen, role in zip(screens, _screen_roles(screens)):
         decision = RouteDecision("query", view=screen["view"],
                                  filters={key: screen[key] for key in FIXED_SELECTORS if screen.get(key)})
-        result = run(agent, decision, whole_run=whole_run, infer_pid=False)
+        result = run(agent, decision, whole_run=whole_run, infer_pid=False, answer_role=role)
         if result.get("status") == "clarification":
             return result  # e.g. which pod: one question, before any partial answer
         results.append((screen, result))
     shown = [(screen, result) for screen, result in results
              if result.get("status") in ("ok", "limited") and isinstance(result.get("evidence"), dict)]
+    checks = [check for _, result in results for check in result.get("answer_checks", [])]
     if not shown:
-        return results[0][1]
+        return {**results[0][1], **({"answer_checks": checks} if checks else {})}
     combined = {"status": "ok", "evidence": [result["evidence"] for _, result in shown],
                 "views": [screen["view"] for screen, _ in shown]}
     requirements = [item for _, result in results for item in result.get("query_requirements", [])]
@@ -232,4 +316,6 @@ def run_screens(agent, screens, *, whole_run=False):
               for screen, result in results if (screen, result) not in shown]
     if failed:
         combined["failed"] = failed
+    if checks:
+        combined["answer_checks"] = checks
     return combined

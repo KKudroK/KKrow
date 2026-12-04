@@ -34,14 +34,18 @@ class GroundingTests(unittest.TestCase):
         self.assertEqual(ground(plan({"view": "timeline", "kind": "sandbox"}), "타임라인 보여 줘")["screens"],
                          [{"view": "timeline"}])
 
-    def test_screen_title_wins_over_a_similar_screen(self):
+    def test_screen_title_is_added_next_to_a_similar_screen(self):
+        # 12-03: the model's screen is kept; the titled screen is added (an overview is replaced).
         grounded = ground(plan({"view": "between"}), "세션 보여 줘")
-        self.assertEqual(grounded["screens"], [{"view": "sessions"}])
+        self.assertEqual(grounded["screens"], [{"view": "between"}, {"view": "sessions"}])
+        self.assertEqual(ground(plan({"view": "summary"}), "세션 보여 줘")["screens"], [{"view": "sessions"}])
 
     def test_masquerade_words_pick_identity_mismatch(self):
         grounded = ground(plan({"view": "drift", "kind": "unlinked_artifact", "query": "httpd"}),
                           "httpd로 이름을 바꾼 프로세스 보여 줘")
-        self.assertEqual(grounded["screens"], [{"view": "drift", "query": "httpd", "kind": "identity_mismatch"}])
+        # The model's kind stays; the kind the question words is shown next to it.
+        self.assertEqual(grounded["screens"], [{"view": "drift", "kind": "unlinked_artifact", "query": "httpd"},
+                                               {"view": "drift", "kind": "identity_mismatch", "query": "httpd"}])
 
     def test_named_kind_replaces_a_screen_that_cannot_show_it(self):
         # 12-01 EC2 (v10 run): the model chose the pod list for this question.
@@ -74,7 +78,7 @@ class ScreenTests(unittest.TestCase):
                     "data": {"processes": tree_order(rows)}}
         text, count = render_screen(envelope)
         self.assertEqual(count, 4)
-        self.assertIn("1. pid 10 tini · /bin/tini · 부모 pid 1 · live", text)
+        self.assertIn("1. pid 10 tini · /bin/tini · 부모 pid 1 · 실행 중", text)
         self.assertIn("2. └ pid 20 python3", text)
         self.assertIn("3.   └ pid 30 sh", text)
         self.assertIn("4. └ pid 40 httpd", text)

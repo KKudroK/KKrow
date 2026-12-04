@@ -54,10 +54,18 @@ SUMMARY_LINES = (  # (Korean label, digest count key) per line of the summary sc
     (("행위", "activities"), ("코드(함수)", "code_units"), ("고루틴", "goroutines"), ("런타임 객체", "runtime_objects"),
      ("카빙 조각", "carved_artifacts"), ("데이터 버퍼", "data_buffers")),
 )
-VERBS = {"spawn": "프로세스 생성", "execute": "실행", "load": "로드", "open": "열기", "read": "읽기", "write": "쓰기",
-         "listen": "대기", "connect": "접속", "accept": "접속 받음", "send": "보냄", "receive": "받음", "attach": "붙음",
-         "trace": "추적", "change_identity": "신원 변경", "enter": "네임스페이스 진입", "modify": "수정", "delete": "삭제"}
+# KAIROS verbs of rrudrok 62873ad first; the 27204e2 names stay for runs analyzed before 12-04.
+VERBS = {"start": "컨테이너 안 시작", "close": "종료", "clone": "프로세스 생성", "open": "열기", "exec": "실행",
+         "read": "읽기", "write": "쓰기", "send": "보냄", "receive": "받음",
+         "spawn": "프로세스 생성", "execute": "실행", "load": "로드", "listen": "대기", "connect": "접속",
+         "accept": "접속 받음", "attach": "붙음", "trace": "추적", "change_identity": "신원 변경",
+         "enter": "네임스페이스 진입", "modify": "수정", "delete": "삭제"}
 STATES = {"in_progress": "수집 순간 진행 중", "retained": "남아 있음", "residual": "잔존"}
+# rrudrok's process lifecycle values, as the analyst reads them (12-03: "exited_slab" was shown as is).
+LIFECYCLES = {"live": "실행 중", "exited_slab": "종료됨(커널에 남은 흔적)", "core_only": "코어 덤프에만",
+              "census_only": "목록에만"}
+# Values of a grouped field, in Korean where rrudrok writes a code.
+VALUE_NAMES = {"lifecycle": LIFECYCLES, "verb": VERBS, "temporal_state": STATES}
 NOTE = "※ 관측값입니다. 실행·성공·인과관계를 따로 입증하지 않습니다."
 
 _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -90,7 +98,9 @@ def _groups(groups: dict) -> list[str]:
     lines = []
     for key, counts in (groups or {}).items():
         if isinstance(counts, dict) and counts:
-            lines.append(f"{GROUP_NAMES.get(key, key)}: " + " · ".join(f"{v(k, 40)} {n}" for k, n in counts.items()))
+            names = VALUE_NAMES.get(key, {})
+            lines.append(f"{GROUP_NAMES.get(key, key)}: " + " · ".join(f"{names.get(str(k)) or v(k, 40)} {n}"
+                                                                    for k, n in counts.items()))
     return lines
 
 
@@ -265,7 +275,8 @@ def line(view: str, row, kind: str | None = None) -> str:
         parent = _join(_pid(proc.get("ppid")), v(proc.get("parent_comm"), 24), sep=" ")
         return _join(_join(_pid(proc.get("host_pid")), v(proc.get("comm"), 24), sep=" "), v(proc.get("exe_path"), 70),
                      f"부모 {parent}" if parent else None,
-                     ", ".join(process_flags(proc)) or None, v(proc.get("lifecycle"), 16))
+                     ", ".join(process_flags(proc)) or None,
+                     LIFECYCLES.get(str(proc.get("lifecycle"))) or v(proc.get("lifecycle"), 16))
     if key in ("host-accesses", "host_accesses"):
         return _join(v(row.get("access_kind"), 24), v(row.get("severity"), 10),
                      v(row.get("host_path"), 60) or v(row.get("resource_path"), 60) or v(row.get("devname"), 30),

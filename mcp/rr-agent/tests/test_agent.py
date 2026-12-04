@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from agent import InvestigationAgent
 from agent.router import ModelError, OllamaClient, RouteDecision, Router, safe_model_data
+from tests.test_answer import pick
 
 
 class FakeService:
@@ -150,10 +151,12 @@ class AgentTests(unittest.TestCase):
                 RouteDecision.parse(json.dumps(data))
 
     def test_unknown_evidence_summary_is_replaced(self):
-        model = FakeModel([json.dumps({"route": "query", "view": "drift"}), "확정 HIGH [D-999]"])
+        claim = "확정 HIGH [D-999]"
+        model = FakeModel([json.dumps({"route": "query"}), pick("drift")])
         agent = InvestigationAgent(self.service, model_client=model)
         agent.handle("/use run-one")
         result = agent.handle("memfd 있어?")
+        self.assertFalse(agent.validate_explanation(claim))
         self.assertNotIn("D-999", result["message"])
         self.assertIn("MEDIUM", result["message"])
 
@@ -210,10 +213,16 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.service.calls, [])
 
     def test_codeact_keeps_system_question_and_bounded_recent_feedback(self):
+        from tests.test_memory_lookup import observed
+
         code = "#" + "x" * 3990
-        responses = [json.dumps({"route": "query", "mode": "codeact"})]
+        responses = [json.dumps({"route": "query", "plan": {"screens": [{"view": "processes"}, {"view": "drift"}],
+                                                                   "need": "investigate"}}),
+                     json.dumps({"kind": "codeact", "text": "", "facts": [], "counts": [], "lookup": None})]
         responses.extend(json.dumps({"kind": "code", "code": code, "answer": ""}) for _ in range(8))
         model = FakeModel(responses)
+        call = self.service.call
+        self.service.call = lambda name, args: observed(args, [{"host_pid": 41}]) if name == "get_result" else call(name, args)
         self.service.audit = SimpleNamespace(record=lambda *args, **kwargs: None)
         agent = InvestigationAgent(self.service, model_client=model)
         agent.handle("/use run-one")
@@ -221,39 +230,42 @@ class AgentTests(unittest.TestCase):
             sandbox.return_value.execute.return_value = {"status": "error", "output": "가" * 12000, "output_truncated": True}
             result = agent.handle("그 프로세스가 뭘 했는지 파 봐")
         self.assertEqual(result["status"], "limited")
+        self.assertEqual(result["investigation_status"], "limited")
+        self.assertEqual(len(result["evidence"]), 2)
         self.assertEqual(sandbox.return_value.execute.call_count, 2)
-        for messages in model.messages[1:]:
+        self.assertEqual(len(model.messages), 4)
+        for messages in model.messages[2:]:
             self.assertEqual(messages[0]["role"], "system")
             self.assertIn("그 프로세스", messages[1]["content"])
             self.assertLessEqual(len(messages), 6)
             self.assertLess(len(json.dumps(messages, ensure_ascii=False).encode("utf-8")), 18000)
 
     def test_valid_reference_cannot_upgrade_verdict(self):
-        model = FakeModel([json.dumps({"route": "query", "view": "drift"}), "Confirmed HIGH [D-1]"])
+        claim = "Confirmed HIGH [D-1]"
+        model = FakeModel([json.dumps({"route": "query"}), pick("drift")])
         agent = InvestigationAgent(self.service, model_client=model)
         agent.handle("/use run-one")
         result = agent.handle("memfd 있어?")
+        self.assertFalse(agent.validate_explanation(claim))
         self.assertNotIn("Confirmed HIGH", result["message"])
         self.assertIn("MEDIUM", result["message"])
 
-    def test_shown_screen_is_written_by_code_not_the_model(self):
-        # 11-30: a result question answered by a screen ends without an answer
-        # model call; the text is the screen (rrudrok's own values).
-        answer = "변조 조회에서 confidence는 MEDIUM, wire는 unobserved로 기록돼 있습니다 [D-1]"
-        model = FakeModel([json.dumps({"route": "query", "view": "drift"}), answer])
+    def test_screen_picker_overrides_legacy_view(self):
+        model = FakeModel([json.dumps({"route": "query", "view": "summary"}), pick("drift")])
         agent = InvestigationAgent(self.service, model_client=model)
         agent.handle("/use run-one")
         result = agent.handle("변조 결과를 보여줘")
-        self.assertEqual(len(model.messages), 1)
+        self.assertEqual(len(model.messages), 2)
+        self.assertEqual([args["view"] for name, args in self.service.calls if name == "get_result"], ["drift"])
         self.assertEqual(result["answer_node"], "fixed")
-        self.assertNotIn(answer, result["message"])
         self.assertIn("MEDIUM", result["message"])
 
-    def test_fixed_view_falls_back_to_fields_when_model_answer_fails(self):
-        model = FakeModel([json.dumps({"route": "query", "view": "drift"}), "변조가 3건 확인됐습니다 [D-1]"])
+    def test_shown_screen_is_written_by_code_not_the_model(self):
+        model = FakeModel([json.dumps({"route": "query"}), pick("drift"), "변조가 3건 확인됐습니다 [D-1]"])
         agent = InvestigationAgent(self.service, model_client=model)
         agent.handle("/use run-one")
         result = agent.handle("변조 결과를 보여줘")
+        self.assertEqual(len(model.messages), 2)
         self.assertEqual(result["answer_node"], "fixed")
         self.assertIn("MEDIUM", result["message"])
         self.assertNotIn("3건", result["message"])

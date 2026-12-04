@@ -1,4 +1,4 @@
-"""Explicit read-only requests that can be resolved without a model."""
+"""Scope exact read-only requests after a compatible screen is chosen."""
 import ipaddress
 import re
 import time
@@ -8,9 +8,7 @@ from ..router import RouteDecision, safe_text
 
 _NAME = r"[\w][\w.\-]{0,79}"
 _ADDRESS = r"(?:\[[0-9a-f:.]+\]|[0-9a-f:.]+)"
-_PATH = r"/[^\s`\"'<>]+"
 _SHOW = r"(?:\s*(?:보여\s*(?:줘|주세요)|알려\s*(?:줘|주세요)|조회(?:해\s*(?:줘|주세요))?))?"
-_PATH_QUESTION = re.compile(rf"(?P<path>{_PATH})\s+(?:경로\s+)?변조\s*흔적{_SHOW}", re.I)
 _PROCESS_STATE = r"종료된|끝난|실행\s*중인|살아\s*있는"
 _PROCESS_END = r"(?:\s*(?:있어|있니|있나요|목록|보여\s*(?:줘|주세요)|알려\s*(?:줘|주세요)))?"
 _PROCESS = re.compile(
@@ -21,24 +19,15 @@ _PROCESS_MEMBER = re.compile(
 )
 # These are qualifiers or grammatical words, not an explicitly named comm.
 _PROCESS_NO_NAME = {"종료된", "끝난", "실행중인", "살아있는", "아닌", "않은", "없는", "다른", "모든", "전체", "그", "이", "저"}
-_ENDPOINT = re.compile(
-    rf"(?P<ip>{_ADDRESS})(?:으로|로|에)\s+"
-    r"(?P<request>연결된\s+소켓(?:\s+있(?:어|니|나요))?|접속한\s+프로세스(?:\s+(?:전부|누구야|있(?:어|니|나요)))?|"
-    r"연결\s*흔적(?:\s+아직)?\s+남아\s*있어|(?:간|보낸)\s+http\s+요청(?:\s+내용)?|(?:유출|전송)한\s+기록)"
-    rf"{_SHOW}", re.I,
-)
-_HTTP_PATH = re.compile(rf"(?P<path>{_PATH})(?:으로|로)\s+보낸\s+http\s+요청(?:\s+내용)?{_SHOW}", re.I)
-_FILE_ACTION = re.compile(
-    rf"(?P<target>{_PATH}|{_NAME})(?:에서|에)?\s+(?P<verb>읽은|쓴)\s+(?:파일\s+)?기록{_SHOW}", re.I,
-)
-_CODE = re.compile(rf"(?P<comm>{_NAME})의\s+(?P<name>[A-Za-z_][\w./*()\-]+)\s+(?:의사코드|코드){_SHOW}")
-_BINDINGS = re.compile(rf"(?P<comm>{_NAME})(?:의)?\s+Go\s+객체가\s+잡고\s+있는\s+소켓{_SHOW}", re.I)
-_COMPARE = re.compile(rf"노드(?:끼리|\s*간)\s+통신\s*관계{_SHOW}\s*\(?(?P<run>[\w.+-]{{1,96}})(?:과|와)\s+비교\)?")
 _STAGE = re.compile(r"s\d+|t(?:plus|\+)\d+", re.I)
-_DESTINATION = re.compile(rf"(?<![\w.:\[])({_ADDRESS})\s*(?:으로|로|에)\s*", re.I)
-_POD_SOURCE = re.compile(r"(?<![\w/.-])([a-z0-9][a-z0-9/.-]*)"
-                         r"(?:의?\s+(?:파드|pod)\s*(?:ip|주소)?)?(?:에서|로부터)\s*$", re.I)
-_PREVIOUS_PROCESS = re.compile(r"(?:방금|아까|직전(?:에)?)\s*(?:본|확인한|보여\s*준)?\s*프로세스")
+_IP_TOKEN = re.compile(rf"(?<![\w.:%/])({_ADDRESS})(?![A-Za-z0-9.:%/])", re.I)
+_ENDPOINT_EXCLUSION = re.compile(r"말고|대신|아닌|제외|비교|보고서|삭제|재분석|들어온|받은\s*연결|수신\s*연결", re.I)
+_NETWORK_VIEWS = frozenset({"sockets", "conntrack", "sessions", "activities"})
+_POD_SOURCE_WORDS = (r"(?<![\w/.-])([a-z0-9][a-z0-9/.-]*)"
+                     r"(?:의?\s+(?:파드|pod)\s*(?:ip|주소)?)?(?:에서|로부터)")
+_POD_SOURCE = re.compile(_POD_SOURCE_WORDS + r"\s*$", re.I)
+_EMBEDDED_POD_SOURCE = re.compile(_POD_SOURCE_WORDS + r"(?=[\s,]|$)", re.I)
+_ENGLISH_POD_SOURCE = re.compile(r"\bfrom\s+(?:the\s+)?pod\s+([a-z0-9][a-z0-9/.-]*)\s+to\s*$", re.I)
 _OUTBOUND = ["outbound", "request", "client", "send", "write"]
 
 
@@ -67,53 +56,19 @@ def process_selectors(question):
 
 
 def plan(question):
-    """A full match is required. Compound requests stay with the regular router."""
+    """Offline (no model) fast path: a plain process list or a function's code.
+
+    Sentence-shaped plans for one wording were removed on 12-03; with a
+    model, the router plans every question (cells/query.py)."""
     text = question.strip().rstrip("?!").strip()
-    if match := _PATH_QUESTION.fullmatch(text):
-        return {"screens": [_one("drift", query=match["path"])]}
-    if match := _HTTP_PATH.fullmatch(text):
-        return {"endpoint": {"uri": match["path"], "view": "sessions"}}
     if (selectors := process_selectors(text)) is not None:
         return {"screens": [_one("processes", **selectors)]}
-    if match := _ENDPOINT.fullmatch(text):
-        try:
-            ip = str(ipaddress.ip_address(match["ip"].strip("[]")))
-        except ValueError:
-            return None
-        request = match["request"].lower()
-        view = "sessions" if "http" in request or "기록" in request else (
-            "conntrack" if "흔적" in request else "sockets")
-        return {"endpoint": {"ip": ip, "view": view}}
-    if match := _FILE_ACTION.fullmatch(text):
-        target = match["target"]
-        if target.endswith("에서"):
-            target = target[:-2]
-        elif target.endswith("에"):
-            target = target[:-1]
-        verb = "read" if match["verb"] == "읽은" else "write"
-        return {"screens": [_one("activities", kind=verb, query=target), _one("files", query=target)]}
-    if match := _CODE.fullmatch(text):
-        return {"screens": [_one("code", query=match["name"], process_comm=comm_prefix(match["comm"]))]}
     if match := re.fullmatch(rf"(?P<name>[A-Za-z_]\w*(?:\.\w+)+)\s+(?:의사코드|코드){_SHOW}", text):
         from .query import function_name
         if function_name(match["name"]) is not None:
             return {"screens": [_one("code", query=match["name"])]}
-    if match := _BINDINGS.fullmatch(text):
-        return {"screens": [_one("bindings", option=["socket"], process_comm=comm_prefix(match["comm"], trim_particle=True))]}
-    if match := _COMPARE.fullmatch(text):
-        return {"compare": match["run"]}
-    if re.fullmatch(rf"노드(?:끼리|\s*간)\s+통신\s*관계{_SHOW}", text):
-        return {"screens": [_one("between", option=["cross_node"])]}
     if match := re.fullmatch(rf"(?:#(?P<ref>[1-9][0-9]?)|(?P<num>[1-9][0-9]?)번)\s+(?:의사코드|코드){_SHOW}", text):
         return {"ref": "#" + (match["ref"] or match["num"])}
-    if re.fullmatch(rf"삭제한\s+파일{_SHOW}", text):
-        return {"screens": [_one("activities", kind="delete"), _one("files", option=["unlinked"])]}
-    if re.fullmatch(rf"외부\s+ip\s*목록{_SHOW}", text, re.I):
-        return {"external": True}
-    if re.fullmatch(rf"클라우드\s+자격\s*증명{_SHOW}", text, re.I):
-        return {"screens": [_one("secrets", kind="cloud_credential")], "whole_run": True}
-    if re.fullmatch(r"분석\s*(?:다\s*)?끝났(?:어|나요)\?\s*(?:빠진\s*(?:데|곳)\s*(?:있어|있나요))", text):
-        return {"status": True}
     return None
 
 
@@ -137,47 +92,6 @@ def _combine(results, **extra):
     status = "limited" if any(result.get("status") == "limited" for result in results) else "ok"
     return {"status": status, "evidence": [item for item in evidence if item is not None],
             "failed": failure, **extra}
-
-
-def _endpoint(agent, request):
-    from ..resolve import pod_scope
-
-    run_id = agent.state["run_id"]
-    ip = request.get("ip")
-    view = request["view"]
-
-    def find(name, query, where, **filters):
-        args = {"run_id": run_id, "view": name, "where": where, "limit": 10, **filters}
-        if ip is None or ":" not in ip:
-            args["query"] = query
-        pod, scope = pod_scope(agent, name)
-        if pod:
-            args["pod"] = pod
-        result = agent.call("find_rows", args)
-        item = _evidence(result)
-        if item is not None and scope:
-            item["scope"] = scope
-        return {**result, "lookup_view": name}
-
-    if view == "conntrack":
-        return find(view, ip, {"orig_dst_ip": ip})
-    if view == "sockets":
-        primary = find(view, ip, {"dst_ip": ip})
-        item = _evidence(primary)
-        if item is None or any(row.get("owners") for row in item.get("data", []) if isinstance(row, dict)):
-            return primary
-    else:
-        uri = request.get("uri")
-        where = {"path_or_uri": uri} if uri else {"remote_ip": ip}
-        where["direction"] = ["outbound", "request", "client", "send", "write"]
-        primary = find(view, uri or ip, where, kind="http")
-        if ip is None or _evidence(primary) is None or primary.get("matched", 0):
-            return primary
-    # Conntrack has node scope only. Keep its source distinct from a Pod-scoped search.
-    secondary = find("conntrack", ip, {"orig_dst_ip": ip})
-    notes = (["연결 기록만으로 프로세스 소유자를 지정할 수 없습니다."] if view == "sockets" else
-             ["TCP 연결 흔적으로 HTTP 요청이나 전송을 확인할 수 없습니다."])
-    return _combine([primary, secondary], notes=notes)
 
 
 def _previous_process(agent, run_id):
@@ -257,51 +171,99 @@ def _endpoint_pod(agent, origin, selected):
     return uid, (node, str(address))
 
 
-def contextual_endpoint(agent, question, *, screens=()):
-    """Use a chosen network view to satisfy explicit follow-ups after routing."""
-    from mcp_server.service import MAX_SCAN_SECONDS
-    from ..resolve import pod_scope
-
-    if not any(s.get("view") in {"sockets", "conntrack", "sessions", "activities"} for s in screens):
+def _ip_value(value):
+    if not isinstance(value, str) or "%" in value:
         return None
-    if re.search(r"말고|대신|아닌|제외|비교|보고서|삭제|재분석|들어온|받은\s*연결|수신\s*연결", question):
-        return None
-    destinations = list(_DESTINATION.finditer(question))
-    if len(destinations) != 1:
-        return None
-    dest = destinations[0]
     try:
-        ip = str(ipaddress.ip_address(dest[1].strip("[]")))
+        return str(ipaddress.ip_address(value.rstrip(".").strip("[]")))
     except ValueError:
         return None
-    text = question[dest.end():]
-    previous = bool(_PREVIOUS_PROCESS.search(text))
-    owner = "소유" in text and "프로세스" in text
-    http = bool(re.search(r"\bhttp\s*(?:요청|세션)", text, re.I))
-    send = bool(re.search(r"(?:데이터\s*)?전송|유출", text))
-    connection = bool(re.search(r"\bTCP\b|연결|소켓", text, re.I))
-    origin_text = question[:dest.start()].rstrip()
-    origin = _POD_SOURCE.search(origin_text)
-    names_pod_source = bool(origin or re.search(r"(?:파드|pod)\s*(?:ip|주소)?\s*(?:에서|로부터)$", origin_text, re.I))
-    if not (connection and (owner and (previous or names_pod_source) or http and send)):
-        return None
+
+
+def _source_pod(text):
+    origin = _POD_SOURCE.search(text) or _ENGLISH_POD_SOURCE.search(text)
+    explicit = bool(origin or re.search(r"(?:파드|pod)\s*(?:ip|주소)?\s*(?:에서|로부터)$", text, re.I))
+    return origin[1] if origin else None, explicit
+
+
+def network_delivery(agent, question, *, screens=()):
+    """Resolve a scoped destination and inspect separate connection and delivery evidence."""
+    from .query import _ports
+    from .query_fixed import explicit_pids
+
+    run_id = agent.state["run_id"]
+    if not run_id:
+        return agent.need_run()
+    clarification = {"status": "clarification", "message": "조회할 전송 대상 IP를 하나 지정해 주세요."}
+    if _ENDPOINT_EXCLUSION.search(question) or (screens and not any(s.get("view") in _NETWORK_VIEWS for s in screens)):
+        return clarification
+    if _ports(question) or explicit_pids(question):
+        return {"status": "clarification",
+                "message": "전송 근거는 목적지 IP와 출발 파드 범위로 확인할 수 있습니다. 이 범위로 조회할까요?"}
+
+    mentions = [(ip, match) for match in _IP_TOKEN.finditer(question) if (ip := _ip_value(match[1]))]
+    # Bind numbered references to the current screen. An older screen can still be
+    # present in resolver targets when this turn also switches runs.
+    current_items = (agent.state.get("memo") or {}).get("items", [])
+    targets = getattr(agent, "targets", None) or {}
+    references = {_ip_value((item.get("target") or {}).get("ioc")) for item in targets.get("items", [])
+                  if item in current_items and item.get("run_id", run_id) == run_id}
+    addresses = {ip for ip, _ in mentions} | (references - {None})
+    if len(addresses) != 1:
+        return clarification
+
+    before, after = question, ""
+    if mentions:
+        _, destination = mentions[0]
+        before, after = question[:destination.start()], question[destination.end():]
+        if re.search(r"\bsource(?:\s+ip)?\s*[:=]?\s*$", before, re.I) or re.match(r"\s*(?:에서|으?로부터)", after):
+            return clarification
+    origin, explicit_source = _source_pod(before.rstrip())
+    named_sources = set(_EMBEDDED_POD_SOURCE.findall(before + " " + after))
+    if origin:
+        named_sources.add(origin)
+    if len(named_sources) > 1 or re.search(r"\bfrom\b", after, re.I) or (
+            not explicit_source and not named_sources and re.search(r"\bfrom\b", before, re.I)):
+        return {"status": "clarification", "message": "연결의 출발 파드를 하나 지정해 주세요."}
+    if named_sources:
+        origin, explicit_source = named_sources.pop(), True
+    return _read_network_endpoint(agent, addresses.pop(), origin=origin, pod_source=explicit_source,
+                                  owner=False, previous=False, http=True, send=True, tcp=True)
+
+
+def _read_network_endpoint(agent, ip, *, origin, pod_source, owner, previous, http, send, tcp):
+    from mcp_server.service import MAX_SCAN_SECONDS
+    from ..resolve import pod_scope
+    from .query_fixed import checked_rows, expected_check
 
     run_id = agent.state["run_id"]
     selected, scope = pod_scope(agent)
-    if names_pod_source and scope.get("pinned"):
+    if pod_source and scope.get("pinned"):
         selected = None
-    pod_uid, source = _endpoint_pod(agent, origin[1] if origin else None, selected) if names_pod_source or selected else (None, None)
-    if (names_pod_source or selected) and pod_uid is None:
+    pod_uid, source = _endpoint_pod(agent, origin, selected) if pod_source or selected else (None, None)
+    if (pod_source or selected) and pod_uid is None:
         return {"status": "clarification", "message": "연결의 출발 파드를 하나 지정해 주세요."}
 
     deadline = time.monotonic() + MAX_SCAN_SECONDS
     results = []
+    checks = []
+    compound = http and send
+    tcp_scope = {"kind": "tcp"} if tcp else {}
+    roles = {"sockets": "tcp_socket" if tcp_scope else "view",
+             "conntrack": "tcp_conntrack" if tcp_scope else "view",
+             "sessions": "http_request", "activities": "send_activity"}
 
     def find(view, where, **filters):
+        args = {"run_id": run_id, "view": view, "where": where, "limit": 10, **filters}
+        check = expected_check(roles[view], args) if compound else None
         if time.monotonic() >= deadline:
             result = {"status": "limited"}
         else:
-            result = agent.call("find_rows", {"run_id": run_id, "view": view, "where": where, "limit": 10, **filters})
+            result = agent.call("find_rows", args)
+            if check is not None:
+                check = checked_rows(check, result)
+        if check is not None:
+            checks.append(check)
         result = {**result, "lookup_view": view}
         results.append(result)
         return result
@@ -310,10 +272,9 @@ def contextual_endpoint(agent, question, *, screens=()):
     unresolved_reference = False
     node_scope = {"node": source[0]} if source else {}
     uid_scope = {"pod": pod_uid} if pod_uid else {}
-    tcp_scope = {"kind": "tcp"} if re.search(r"\bTCP\b", text, re.I) else {}
+    sock_where = {"dst_ip": ip, "state": {"op": "ne", "value": "LISTEN"}}
+    ct_where = {"orig_dst_ip": ip}
     if pod_uid is None or source:
-        sock_where = {"dst_ip": ip, "state": {"op": "ne", "value": "LISTEN"}}
-        ct_where = {"orig_dst_ip": ip}
         if source:
             sock_where["src_ip"] = source[1]
             ct_where["orig_src_ip"] = source[1]
@@ -352,7 +313,11 @@ def contextual_endpoint(agent, question, *, screens=()):
             find("conntrack", ct_where, **tcp_scope, **node_scope)
     else:
         notes.append("파드의 출발 IP와 노드를 유일하게 확인할 수 없어 소켓과 연결 추적의 파드 범위를 확인하지 못했습니다.")
-        results.extend({"status": "limited", "lookup_view": view} for view in ("sockets", "conntrack"))
+        for view, where in (("sockets", sock_where), ("conntrack", ct_where)):
+            results.append({"status": "limited", "lookup_view": view})
+            if compound:
+                args = {"run_id": run_id, "view": view, "where": where, **tcp_scope, **uid_scope}
+                checks.append({**expected_check(roles[view], args), "status": "scope_unresolved"})
     if http:
         find("sessions", {"remote_ip": ip, "direction": _OUTBOUND}, kind="http", **uid_scope, **node_scope)
     if send:
@@ -363,16 +328,24 @@ def contextual_endpoint(agent, question, *, screens=()):
         notes.append("HTTP 요청과 전송 행위는 각 근거로 표시합니다. TCP 연결만으로 전송 성공을 판정할 수 없습니다.")
 
     result = _combine(results, notes=notes)
+    if checks:
+        result = {**result, "answer_checks": checks}
     if any(entry.get("status") != "ok" for entry in results):
         if not any(_evidence(entry) for entry in results):
             if pod_uid and not source:
-                return {"status": "limited", "answer_state": "partial", "message": notes[0]}
+                return {"status": "limited", "answer_state": "partial", "message": notes[0],
+                        **({"answer_checks": checks} if checks else {})}
             return result
         return {**result, "status": "limited", "answer_state": "partial"}
     return {**result, "answer_state": "partial"} if unresolved_reference else result
 
 
-def _compare(agent, alias):
+def compare_runs(agent, alias, screen):
+    """The same screen in another run and in the current one, side by side.
+
+    The model names the other run as the analyst wrote it (a run ID, or a
+    stage such as S0 within the same family of runs). Only completed runs
+    count; the current run never changes."""
     from . import query_fixed
 
     current = agent.state["run_id"]
@@ -383,102 +356,88 @@ def _compare(agent, alias):
     elif _STAGE.fullmatch(alias):
         def stage(name):
             parts = re.split(r"[-_.]+", name.casefold())
-            return next(((tuple(parts[:index]), part.replace("+", "plus"))
-                         for index, part in enumerate(parts) if index and _STAGE.fullmatch(part)), (None, None))
+            return next(((tuple(parts[:index]), part.replace("+", "plus"), tuple(parts[index + 1:]))
+                         for index, part in enumerate(parts) if index and _STAGE.fullmatch(part)), (None, None, ()))
 
-        family, _ = stage(current)
-        candidates = [name for name in names if family and stage(name) == (family, alias.casefold().replace("+", "plus"))]
+        family, _, tail = stage(current)
+        wanted = alias.casefold().replace("+", "plus")
+        candidates = [name for name in names if family and stage(name)[:2] == (family, wanted)]
+        # The same stage analyzed twice (12-04: rrudrok 27204e2 and 62873ad runs side by side):
+        # the run from the same batch as the current one (same name after the stage).
+        same_batch = [name for name in candidates if stage(name)[2] == tail]
+        if len(candidates) > 1 and len(same_batch) == 1:
+            candidates = same_batch
     else:
         candidates = []
     if len(candidates) != 1:
         suffix = " 후보: " + ", ".join(safe_text(name) for name in candidates[:5]) if candidates else ""
-        return {"status": "clarification", "message": f"비교할 등록 run ID를 하나 지정해 주세요.{suffix}"}
+        listed = "" if candidates else " 완료된 run: " + (", ".join(safe_text(n) for n in names[:5]) or "없음")
+        return {"status": "clarification", "message": f"비교할 run을 하나 지정해 주세요.{suffix}{listed}"}
     prior = candidates[0]
-    screen = RouteDecision("query", view="between", filters={"option": ["cross_node"]})
-    a = query_fixed.run(agent, screen, run_id=prior, whole_run=True)
-    b = query_fixed.run(agent, screen, run_id=current, whole_run=True)
-    nums = [(_evidence(result) or {}).get("digest", {}) for result in (a, b)]
+    filters = {key: value for key, value in screen.items() if key != "view"}
+    decision = RouteDecision("query", view=screen["view"], filters=filters)
+    a = query_fixed.run(agent, decision, run_id=prior, whole_run=True, answer_role="view")
+    b = query_fixed.run(agent, decision, run_id=current, whole_run=True, answer_role="view")
     notes = [f"비교 기준 {safe_text(prior)} → 현재 {safe_text(current)}"]
-    if all(type(d.get("total")) is int and not d.get("partial") for d in nums):
-        left, right = (d["total"] for d in nums)
+    checks = [check for result in (a, b) for check in result.get("answer_checks", [])]
+    if (len(checks) == 2 and checks[0]["selector"] == checks[1]["selector"]
+            and checks[0]["evidence_id"] != checks[1]["evidence_id"]
+            and all(check["view"] == screen["view"] and check["complete"] is True for check in checks)):
+        left, right = (check["count"] for check in checks)
         notes.append(f"관측 행 {left} → {right}건 (차이 {right - left:+d}건).")
-    return _combine([a, b], notes=notes)
+    return {**_combine([a, b], notes=notes), "answer_checks": checks}
+
+
+def clarify_code_candidates(result, question):
+    """For an ambiguous, process-specific pseudocode lookup, keep real numbered references."""
+    if not re.search(r"의사코드|\bpseudocode\b", question, re.I):
+        return result
+    env = _evidence(result)
+    if not env or env.get("view") != "code" or not isinstance(env.get("data"), list):
+        return result
+    digest = env.get("digest") or {}
+    count = digest.get("same_name")
+    selector = env.get("selector") or {}
+    comms = {row["comm"].lower() for row in env["data"]
+             if isinstance(row, dict) and isinstance(row.get("comm"), str) and len(row["comm"]) >= 3}
+    names_process = selector.get("process_comm") or any(comm in question.lower() for comm in comms)
+    if not names_process or type(count) is not int or count < 2:
+        return result
+    from ..screens import display_rows, render_screen
+
+    # Use the same row order as the ordinary display so selecting a numbered
+    # candidate will point to the actual recovered unit in the next turn.
+    candidate_table = {key: value for key, value in digest.items() if key != "same_name"}
+    rendered, displayed = render_screen({**env, "digest": candidate_table})
+    if displayed == 0:
+        return result
+    rows = [row for _, row in display_rows(env)]
+    pids = [row["host_pid"] for row in rows if type(row.get("host_pid")) is int]
+    choice = "PID를 지정하거나 화면의 번호로 골라 주세요."
+    if len(set(pids)) < len(pids):
+        nodes = [f"{index}번 {safe_text(row['node_id'])[:64]}" for index, row in enumerate(rows, 1)
+                 if isinstance(row.get("node_id"), str) and row["node_id"]]
+        choice = "같은 PID를 가진 후보가 있어 화면의 번호로 골라 주세요."
+        if nodes:
+            choice += " 후보 노드: " + " · ".join(nodes) + "."
+    message = (f"같은 함수 후보가 {count}개입니다. 어느 PID에서 복원한 함수를 볼까요? "
+               + choice + " 예: 1번 의사코드 보여 줘.")
+    return {**result, "status": "clarification", "clarification_kind": "code_unit",
+            "message": message + "\n\n" + rendered}
 
 
 def run(agent, lookup):
-    from . import analyze, query_fixed
+    from . import query_fixed
 
     if not agent.state["run_id"]:
         return agent.need_run()
-    if lookup.get("status"):
-        return analyze.run(agent, RouteDecision("analyze", action="get_status"))
-    if lookup.get("external"):
-        return _external_ips(agent)
-    if lookup.get("compare"):
-        return _compare(agent, lookup["compare"])
-    if lookup.get("endpoint"):
-        return _endpoint(agent, lookup["endpoint"])
-    screens = lookup["screens"]
+    screens = lookup.get("screens", [])
     whole_run = lookup.get("whole_run", False)
     if len(screens) == 1:
-        view = screens[0]["view"]
-        filters = {key: value for key, value in screens[0].items() if key != "view"}
+        screen = screens[0]
+        view = screen["view"]
+        filters = {key: value for key, value in screen.items() if key != "view"}
         return query_fixed.run(agent, RouteDecision("query", view=view, filters=filters), whole_run=whole_run)
     return query_fixed.run_screens(agent, screens, whole_run=whole_run)
 
 
-def _external_ips(agent):
-    """Classify addresses using recovered topology; an unknown private address may be local."""
-    results = []
-    incomplete = False
-    limit = min(getattr(getattr(agent.service.config, "limits", None), "max_rows", 100), 30)
-
-    def rows(view, **filters):
-        nonlocal incomplete
-        for offset in range(0, 20 * limit, limit):
-            result = agent.call("get_result", {"run_id": agent.state["run_id"], "view": view,
-                                                 "limit": limit, "offset": offset, **filters})
-            results.append(result)
-            evidence = _evidence(result)
-            if evidence is None or not isinstance(evidence.get("data"), list):
-                incomplete = True
-                return
-            data = evidence["data"]
-            yield from (row for row in data if isinstance(row, dict))
-            digest = evidence.get("digest") or {}
-            if evidence.get("truncated") or (digest.get("partial") and not digest.get("known_total")):
-                incomplete = True
-                return
-            total = digest.get("total")
-            if type(total) is int and offset + limit >= total or len(data) < limit:
-                return
-        incomplete = True
-
-    def address(value):
-        try:
-            return ipaddress.ip_address(value) if isinstance(value, str) else None
-        except ValueError:
-            return None
-
-    internal = {address(row.get("pod_ip")) for row in rows("pods")}
-    internal.update(address(row.get("service_vip")) for row in rows("between"))
-    observed = {address(row.get("value") or row.get("indicator_value")) for row in rows("indicators", kind="ip")}
-    observed.discard(None)
-    candidates = [ip for ip in observed - internal if not (ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified)]
-    public = sorted(str(ip) for ip in candidates if ip.is_global)
-    unknown = sorted(str(ip) for ip in candidates if not ip.is_global)
-    if not any(_evidence(result) for result in results):
-        return results[0]
-    lines = ["캡처의 IP 지표와 복구된 파드·서비스 주소를 대조했습니다.",
-             f"복구된 파드·서비스 주소와 일치한 지표 {len(observed & internal)}개",
-             f"공개 라우팅 주소 후보 {len(public)}개",
-             f"토폴로지에서 확인되지 않은 비공인 주소 {len(unknown)}개"]
-    for label, values in (("공개 주소 후보", public), ("범위 미분류", unknown)):
-        if values:
-            lines.append(f"{label}: " + ", ".join(values[:25]) + (f" 외 {len(values)-25}개" if len(values) > 25 else ""))
-    if incomplete:
-        lines.append("일부 조회가 제한되어 표시된 수는 확인한 범위 기준입니다.")
-    ids = [evidence["id"] for result in results if (evidence := _evidence(result)) and evidence.get("id")]
-    if ids:
-        lines.append("근거: " + ", ".join(ids))
-    return {"status": "ok", "message": "\n".join(lines), "evidence_ids": ids}

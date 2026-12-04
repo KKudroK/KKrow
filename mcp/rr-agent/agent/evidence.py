@@ -24,10 +24,17 @@ _LABELS = {"session_id": "세션 ID", "drift_id": "변조 항목 ID", "node_name
 _PREFERRED = ("session_id", "drift_id", "comm", "host_pid", "process_key", "drift_kind",
               "byte_length", "node_name", "confidence", "wire", "protocol", "pod_name")
 _CONSTRAINT = re.compile(r"(?i)(?:confidence|tier|wire|coverage|partial|reconstruction_status|capture_scope)")
+_PRESENTATION_KEYS = frozenset({"run_id", "view", "limit", "offset", "fields"})
 
 
 class EvidenceValidationError(ValueError):
     pass
+
+
+def semantic_selector(selector):
+    """Compare scope without pagination or MCP's inactive detail default."""
+    return {key: value for key, value in selector.items()
+            if key not in _PRESENTATION_KEYS and not (key == "detail" and value is False)}
 
 
 def _sources(observations, run_id):

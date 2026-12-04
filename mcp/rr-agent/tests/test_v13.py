@@ -201,11 +201,16 @@ class GroundCodeTests(unittest.TestCase):
 
     def test_code_words_pick_the_code_screen(self):
         plan = {"need": "show", "mode": "fixed", "screens": [{"view": "processes"}]}
-        self.assertEqual(ground(plan, "main.main 의사코드 보여 줘")["screens"], [{"view": "code", "query": "main.main"}])
+        # 12-03: the model's screen stays; the screen the question names is added next to it.
+        self.assertEqual(ground(plan, "main.main 의사코드 보여 줘")["screens"],
+                         [{"view": "processes"}, {"view": "code", "query": "main.main"}])
+        overview = {"need": "show", "mode": "fixed", "screens": [{"view": "summary"}]}
+        self.assertEqual(ground(overview, "main.main 의사코드 보여 줘")["screens"], [{"view": "code", "query": "main.main"}])
 
     def test_http_is_not_in_httpd(self):
         plan = {"need": "show", "mode": "fixed", "screens": [{"view": "processes"}]}
-        self.assertEqual(ground(plan, "httpd 프로세스 보여 줘")["screens"], [{"view": "processes"}])
+        # No kind=http; the process the question names fills the empty search word.
+        self.assertEqual(ground(plan, "httpd 프로세스 보여 줘")["screens"], [{"view": "processes", "query": "httpd"}])
 
 
 @unittest.skipUnless(os.environ.get("RRUDROK_BIN") and os.environ.get("RRUDROK_SEED_OUT"), "real rrudrok not configured")
