@@ -1215,6 +1215,15 @@ pub struct ReplicaDifferenceView {
 // =============================================================================
 
 #[derive(Debug, Default)]
+pub struct BindingFilter<'a> {
+    pub runtime_family: Option<&'a str>,
+    pub resource_kind: Option<&'a str>,
+    pub object_id: Option<&'a str>,
+    pub object_backed_only: bool,
+    pub comm: Option<&'a str>,
+}
+
+#[derive(Debug, Default)]
 pub struct IndicatorFilter<'a> {
     pub kind: Option<&'a str>,
     pub value: Option<&'a str>,

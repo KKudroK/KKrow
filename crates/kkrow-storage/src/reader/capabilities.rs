@@ -412,7 +412,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             schema: "resource_bindings/v1",
             tables: vec!["resource_bindings", "runtime_objects"],
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
-            command_filters: vec!["--runtime", "--resource-kind", "--object", "--object-backed"],
+            command_filters: vec!["--runtime", "--resource-kind", "--object", "--object-backed", "--comm"],
             examples: vec!["kkrow show bindings --json", "kkrow show bindings --object-backed --runtime go --resource-kind socket"],
         },
         ShowCommandCapability {

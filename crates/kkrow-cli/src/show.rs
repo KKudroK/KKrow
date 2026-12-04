@@ -7,7 +7,9 @@ use crate::render::{self, Colorizer};
 use crate::workspace;
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use kkrow_storage::{build_capabilities_catalog, AnalysisReader, IndicatorFilter, QueryFilter};
+use kkrow_storage::{
+    build_capabilities_catalog, AnalysisReader, BindingFilter, IndicatorFilter, QueryFilter,
+};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::PathBuf;
@@ -490,6 +492,11 @@ pub enum ShowView {
 
     /// Kernel-resource bindings for runtime objects and process file descriptors
     Bindings {
+        #[arg(
+            long,
+            help = "Match process name, executable basename or argv[0] basename"
+        )]
+        comm: Option<String>,
         #[arg(long, help = "Filter by runtime_family")]
         runtime: Option<String>,
         #[arg(long = "resource-kind", help = "Filter by resource_kind")]
@@ -1595,6 +1602,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
             }
         }
         ShowView::Bindings {
+            comm,
             runtime,
             resource_kind,
             object_backed,
@@ -1605,12 +1613,15 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                 "bindings",
                 &["--node", "--pod", "--pid", "--target-id"],
             )?;
-            let page = reader.resource_bindings_with_object_filter(
+            let page = reader.bindings(
                 &filter,
-                runtime.as_deref(),
-                resource_kind.as_deref(),
-                object.as_deref(),
-                *object_backed,
+                BindingFilter {
+                    runtime_family: runtime.as_deref(),
+                    resource_kind: resource_kind.as_deref(),
+                    object_id: object.as_deref(),
+                    object_backed_only: *object_backed,
+                    comm: comm.as_deref(),
+                },
             )?;
             if json_out {
                 render::emit_list_json(
@@ -1618,7 +1629,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                     &page,
                     active_filters_json(
                         cmd,
-                        json!({"runtime": runtime, "resource_kind": resource_kind, "object": object, "object_backed": object_backed.then_some(true)}),
+                        json!({"runtime": runtime, "resource_kind": resource_kind, "object": object, "comm": comm, "object_backed": object_backed.then_some(true)}),
                     ),
                 )?;
             } else {

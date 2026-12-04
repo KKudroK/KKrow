@@ -1535,7 +1535,7 @@ pub(crate) fn populate_container_drift_v13(
     Ok(())
 }
 
-fn path_basename(s: &str) -> String {
+pub(crate) fn path_basename(s: &str) -> String {
     let trimmed = s.trim();
     let no_del = trimmed.strip_suffix(" (deleted)").unwrap_or(trimmed);
     no_del

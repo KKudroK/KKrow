@@ -49,6 +49,36 @@ fn show_json(dir: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn bindings_comm_matches_only_process_names_and_basenames() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    db.execute_batch(r#"UPDATE processes SET exe_path='/ignored-directory/Worker-Bin (deleted)',
+        argv_json='["/usr/local/Worker-Arg","ignore-this-argument"]' WHERE host_pid=10;
+        INSERT INTO resource_bindings(node_id,target_id,process_key,runtime_family,object_id,handle_type,binding_kind,resource_kind,resource_key,basis) VALUES
+        ('node:w1','tgt:10','10:1','go','1','fd','file','file','a','fixture'),
+        ('node:w1','tgt:10',NULL,'go','2','fd','file','file','b','fixture'),
+        ('node:w1','tgt:99',NULL,'go','3','fd','file','file','c','fixture');"#).unwrap();
+    for name in ["WeB", "ker-bi", "WORKER-ARG"] {
+        let page = show_json(
+            dir.path(),
+            &[
+                "bindings", "--comm", name, "--pid", "10", "--limit", "1", "--offset", "1",
+            ],
+        );
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["items"][0]["host_pid"], 10);
+        assert_eq!(page["filters"]["comm"], name);
+    }
+    for name in ["directory", "ignore-this-argument"] {
+        assert_eq!(
+            show_json(dir.path(), &["bindings", "--comm", name])["total"],
+            0
+        );
+    }
+}
+
+#[test]
 fn timewait_pod_filters_use_unique_node_evidence_and_never_create_owners() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());

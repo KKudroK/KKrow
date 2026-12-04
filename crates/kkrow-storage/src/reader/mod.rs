@@ -100,6 +100,20 @@ impl AnalysisReader {
         validate_completed_catalog(&conn, &db_path)?;
         crate::ioc::register_lookup_function(&conn)?;
         crate::timewait::register_pod_ip(&conn)?;
+        conn.create_scalar_function(
+            "kkrow_basename",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
+                | rusqlite::functions::FunctionFlags::SQLITE_DIRECTONLY,
+            |ctx| {
+                Ok(ctx
+                    .get_raw(0)
+                    .as_str()
+                    .ok()
+                    .map(crate::drift::path_basename))
+            },
+        )?;
 
         Ok(Self {
             conn,
