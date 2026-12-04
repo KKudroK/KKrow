@@ -63,6 +63,16 @@ class MCPServerTests(unittest.TestCase):
             self.assertEqual(self.service.calls[-1][1]["pid"], 4042)
             self.assertEqual(self.service.calls[-1][1]["node"], "edge")
 
+    def test_show_filters_reach_both_public_mcp_tools(self):
+        for tool in ("get_result", "find_rows"):
+            for view, filters in (("indicators", {"scope": "private", "distinct": True}),
+                                  ("activities", {"target_only": True, "exclude_namespace": ["infra", "ops"]}),
+                                  ("bindings", {"query": "obj:1", "comm": "worker"})):
+                with self.subTest(tool=tool, view=view):
+                    self.server.tools[tool]("run-1", view, **filters)
+                    args = self.service.calls[-1][1]
+                    self.assertEqual({k: args[k] for k in filters}, filters)
+
     def test_approval_requires_unpublished_capability(self):
         approve = self.server.tools["_app_approve"]
         for capability in ("", "wrong", "d" * 48):

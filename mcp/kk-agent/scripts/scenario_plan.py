@@ -59,15 +59,24 @@ def _signature(args):
     return view, tuple(operands), tuple(sorted(options))
 
 
+def integrated_capabilities():
+    """The recorded v13 catalogue plus the kkrow command contracts used in offline tests."""
+    catalog = json.loads(CAPABILITIES.read_text(encoding="utf-8"))
+    commands = {row["command"]: row for row in catalog["commands"]}
+    for name in ("rrudrok_bindings_integrated.json", "kkrow_indicators_integrated.json"):
+        command = json.loads(CAPABILITIES.with_name(name).read_text(encoding="utf-8"))
+        commands[command["command"]] = command
+    additions = json.loads(CAPABILITIES.with_name("kkrow_wave7_command_filters.json").read_text(encoding="utf-8"))
+    for view, flags in additions.items():
+        commands[view]["command_filters"].extend(flags)
+    return {**catalog, "commands": list(commands.values())}
+
+
 class _RecordedCLI(RrudrokCLI):
     def __init__(self, item, capabilities):
         super().__init__()
         self.item = item
-        # Both scenario evaluators use KKrow's bindings flags with the upstream catalogue.
-        bindings_path = CAPABILITIES.with_name("rrudrok_bindings_integrated.json")
-        bindings = json.loads(bindings_path.read_text(encoding="utf-8"))
-        commands = [bindings if row["command"] == "bindings" else row for row in capabilities["commands"]]
-        self.fixture_capabilities = {**capabilities, "commands": commands}
+        self.fixture_capabilities = capabilities
         self.commands = []
 
     def run_json(self, argv, **_):
@@ -136,7 +145,7 @@ def _check(item, capabilities, contains=False):
 def evaluate(selected="all", only=None, *, rephrased=False):
     """Use a fixed model plan, a real service/wrapper, and a fake read-only CLI response."""
     suites = json.loads((REPHRASED if rephrased else FIXTURE).read_text(encoding="utf-8"))
-    capabilities = json.loads(CAPABILITIES.read_text(encoding="utf-8"))
+    capabilities = integrated_capabilities()
     rows = []
     for name, suite in suites.items():
         if selected not in ("all", name):

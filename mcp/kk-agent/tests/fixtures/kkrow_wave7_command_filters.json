@@ -1,0 +1,8 @@
+{
+  "indicators": ["--scope", "--distinct"],
+  "timeline": ["--target-only", "--exclude-namespace"],
+  "activities": ["--target-only", "--exclude-namespace"],
+  "processes": ["--target-only", "--exclude-namespace"],
+  "files": ["--target-only", "--exclude-namespace"],
+  "bindings": ["--comm"]
+}

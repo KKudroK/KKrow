@@ -5,6 +5,8 @@ import json
 import math
 import re
 
+from mcp_server.rrudrok_cli import SHOW_FILTERS
+
 from .approve import approval_prompt
 from .evidence import semantic_selector
 from .presentation import render_result
@@ -159,8 +161,8 @@ _MAX_PAGES = 5           # a guard against a loop; the context window usually en
 _ANSWER_TOKENS = 1500    # room left in the context window for the answer itself
 _CHARS_PER_TOKEN = 2.5   # a safe estimate for Korean text mixed with addresses and paths
 _PAGE_CHARS = 2000       # about one more block of ten rows
-_GET_KEYS = ("pod", "kind", "query", "section", "option", "pid", "node", "detail", "unit", "process_comm")
-_FIND_KEYS = ("where", "fields", "pod", "kind", "query", "section", "option", "pid", "node")
+_GET_KEYS = ("pod", "kind", "query", "section", "option", "pid", "node", "detail", "unit", "process_comm", *SHOW_FILTERS)
+_FIND_KEYS = ("where", "fields", "pod", "kind", "query", "section", "option", "pid", "node", *SHOW_FILTERS)
 _COUNT = re.compile(r"(?<![0-9.:])(\d{1,7})\s*(?:건|개|곳|명|종)")
 _SENTENCE = re.compile(r"(?<=[.!?。])[ \t]+")
 _STRONG = re.compile(r"유출(?:했|됐|되었|에 성공)|탈취(?:했|됐|되었)|(?:전송|송신|실행|호출)(?:에)?\s*(?:성공|완료)|"

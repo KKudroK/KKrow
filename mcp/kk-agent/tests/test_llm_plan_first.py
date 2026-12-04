@@ -13,6 +13,16 @@ def plan(*screens, **extra):
 
 
 class KeepTheModelPlanTests(unittest.TestCase):
+    def test_widening_the_request_drops_unasked_show_filters(self):
+        old = {"view": "indicators", "option": ["public", "distinct", "with_reputation"]}
+        self.assertEqual(ground(plan(old), "전체 지표 목록을 보여 줘", previous=[old])["screens"], [{"view": "indicators"}])
+        screen = {"view": "files", "exclude_namespace": ["kube", "kube-system", "invented"], "option": ["target_only"]}
+        self.assertEqual(ground(plan(screen), "kube-system을 제외한 파일 목록")["screens"],
+                         [{"view": "files", "exclude_namespace": ["kube-system"]}])
+        self.assertEqual(ground(plan(screen), "kube-system의 파일 목록")["screens"], [{"view": "files"}])
+        self.assertEqual(ground(plan({"view": "bindings", "comm": "api"}), "api-server 바인딩")["screens"],
+                         [{"view": "bindings"}])
+
     def test_stored_reputation_option_is_grounded_only_for_the_indicator_question(self):
         screen = {"view": "indicators", "option": ["with_reputation"]}
         for question in ("저장된 IoC 평판을 보여 줘", "악성 지표가 있어?"):

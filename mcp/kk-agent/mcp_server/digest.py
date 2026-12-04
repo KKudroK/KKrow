@@ -25,7 +25,7 @@ GROUPS = {
     "sockets": ("protocol", "state"),
     "timeline": ("temporal_state", "entry_kind"),
     "activities": ("verb", "temporal_state"),
-    "indicators": ("indicator_kind", "source_table"),
+    "indicators": ("indicator_kind", "source_table", "ip_scope"),
     "host-accesses": ("access_kind", "severity"),
     "diff": ("diff_category", "severity"),
     "code": ("dialect", "status"),

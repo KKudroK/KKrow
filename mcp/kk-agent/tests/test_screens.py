@@ -167,6 +167,27 @@ class ScreenTests(unittest.TestCase):
                 self.assertIn("1. ip · 45.9.148.108 · conntrack", text.splitlines())
                 self.assertNotIn("저장된 평판", text)
 
+    def test_grouped_indicator_shows_scope_count_sources_and_stored_reputation(self):
+        self.cli.indicators = [{"indicator_kind": "ip", "indicator_value": "8.8.8.8", "ip_scope": "public",
+                                "occurrence_count": 3, "source_tables": ["sockets", "sessions"],
+                                "reputation": {"last_analysis_stats": {"malicious": 0}}}]
+        text = render_result(self.get("indicators", option=["distinct", "public"]))
+        self.assertIn("IP 범위: public 1", text)
+        self.assertIn("1. ip · 8.8.8.8 · public · count=3 · sockets, sessions · VirusTotal malicious=0개", text)
+
+    def test_ownerless_timewait_socket_shows_the_attributed_pod_and_basis(self):
+        row = {"src_ip": "10.244.3.4", "src_port": 42714, "dst_ip": "169.254.169.254", "dst_port": 80,
+               "state": "TIME_WAIT", "owners": []}
+        address = "10.244.3.4:42714 → 169.254.169.254:80 · TIME_WAIT"
+        self.assertEqual(screens.line("sockets", row), address)
+        row["attributed_pod_uid"] = "pod-a"
+        self.assertEqual(screens.line("sockets", row), address + " · pod=pod-a")
+        row["attribution_basis"] = "timewait_netns"
+        self.assertEqual(screens.line("sockets", row), address + " · pod=pod-a (timewait_netns)")
+        self.assertNotIn("process", screens.row_target("sockets", "sockets", row))
+        row["owners"] = [{"comm": "worker", "host_pid": 42}]
+        self.assertEqual(screens.line("sockets", row), address + " · worker pid 42")
+
     def test_grouped_pods_count_the_whole_result_and_keep_screen_refs(self):
         legacy_dump = pod("left", "target", "left")
         legacy_dump.pop("target_dump_count")

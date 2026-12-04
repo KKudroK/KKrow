@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent.router import ModelError, OllamaClient, Router  # noqa: E402
 from agent.state import initial_state  # noqa: E402
-from scripts.scenario_plan import CAPABILITIES, FIXTURE, REPHRASED, _check  # noqa: E402
+from scripts.scenario_plan import FIXTURE, REPHRASED, _check, integrated_capabilities  # noqa: E402
 
 
 class ThinkingClient(OllamaClient):
@@ -81,7 +81,7 @@ def main(argv=None):
                              timeout_s=args.timeout, keep_alive=-1)
     client = OllamaClient(config) if args.think == "off" else ThinkingClient(config, args.think)
     router = Router(client)
-    capabilities = json.loads(Path(CAPABILITIES).read_text(encoding="utf-8"))
+    capabilities = integrated_capabilities()
     loaded = time.monotonic()
     client.warm(prefix=Router.prefix()) if args.think == "off" else None
     warm_s = round(time.monotonic() - loaded, 1)

@@ -145,13 +145,15 @@ class ModelAnswerTests(unittest.TestCase):
         calls = []
         first = [activity(i) for i in range(1, 11)]
         env = envelope("activities", 24, data=first, run_id="rs01-s3",
-                       selector={"pod": "pod:payment", "limit": 10, "offset": 0})
+                        selector={"pod": "pod:payment", "limit": 10, "offset": 0, "target_only": True,
+                                  "exclude_namespace": ["monitoring", "infra"]})
         model = Model({"answer": "", "more": [1]}, {"answer": "proc12가 45.9.150.12:80으로 보냈습니다.", "more": []})
         answer, extra = self.answer(make_agent(model, calls=calls), {"status": "ok", "evidence": [env]},
                                     question="payment 파드 행위 전부 보여 줘")
         self.assertEqual(answer, "proc12가 45.9.150.12:80으로 보냈습니다.")
         self.assertEqual(calls, [("get_result", {"run_id": "rs01-s3", "view": "activities", "pod": "pod:payment",
-                                                 "limit": 10, "offset": 10})])
+                                                  "limit": 10, "offset": 10, "target_only": True,
+                                                  "exclude_namespace": ["monitoring", "infra"]})])
         self.assertIn("추가 행 11~20번째 (전체 24건 중 20건 봄, 화면 1)", extra)
         self.assertIn("proc12", extra)
         second, schema = model.seen[1]
@@ -163,12 +165,13 @@ class ModelAnswerTests(unittest.TestCase):
     def test_a_search_result_pages_by_asking_for_more_rows(self):
         calls = []
         env = envelope("activities", 24, data=[activity(i) for i in range(1, 11)], run_id="rs01-s3",
-                       selector={"where": {"object": "45.9.150"}, "fields": [], "limit": 10})
+                       selector={"where": {"object": "45.9.150"}, "fields": [], "limit": 10, "exclude_namespace": "infra"})
         model = Model({"answer": "", "more": [1]}, {"answer": "proc11도 있습니다.", "more": []})
         answer, extra = self.answer(make_agent(model, calls=calls), {"status": "ok", "evidence": [env]},
                                     question="45.9.150으로 보낸 행위 모두 찾아 줘")
         self.assertEqual(calls[0][0], "find_rows")
         self.assertEqual(calls[0][1]["limit"], 20)
+        self.assertEqual(calls[0][1]["exclude_namespace"], "infra")
         self.assertNotIn("fields", calls[0][1])
         self.assertIn("· proc11 pid 8411 → ", extra)
         self.assertNotIn("45.9.150.10:80", extra)  # rows 1-10 are not repeated

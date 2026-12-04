@@ -21,7 +21,7 @@ from .audit import AuditStore
 from .code_flow import project_code_flow
 from .config import Config, confined, identifier
 from .digest import ALL_POD_LISTS, POD_LISTS, order, page, pod_label, pod_part, shown_lists, summarize
-from .rrudrok_cli import CLIError, CLITimeout, GLOBAL_FILTERS, RrudrokCLI, error_text, option_arguments, selector
+from .rrudrok_cli import CLIError, CLITimeout, GLOBAL_FILTERS, SHOW_FILTERS, RrudrokCLI, error_text, option_arguments, selector
 from .shaping import bounded, canonical, digest, redact, shape, view_metadata
 
 
@@ -29,8 +29,8 @@ TOOL_ARGUMENTS = {
     "list_dumps": set(), "list_runs": set(), "server_status": set(),
     "check_case": {"case_id"}, "start_analysis": {"case_id","verify_hashes","fresh"},
     "get_status": {"run_id"}, "list_pods": {"run_id"},
-    "get_result": {"run_id","view","pod","kind","query","section","option","limit","offset","pid","node","detail","unit","process_comm"},
-    "find_rows": {"run_id","view","where","fields","limit","pod","kind","query","section","option","pid","node"},
+    "get_result": {"run_id","view","pod","kind","query","section","option","limit","offset","pid","node","detail","unit","process_comm",*SHOW_FILTERS},
+    "find_rows": {"run_id","view","where","fields","limit","pod","kind","query","section","option","pid","node",*SHOW_FILTERS},
     "get_audit": {"run_id","limit"}, "cleanup": {"target","dry_run"},
     "extract_iocs": {"run_id"}, "lookup_iocs": {"run_id","items"},
     "get_evidence": {"run_id","evidence_id"},
@@ -65,7 +65,7 @@ ROW_FIELDS = {view: frozenset(names.split()) for view, names in {
     "open-files": "file_id fd file_kind kind path unlinked sock_addr inode inode_number mode flags",
     "files": "file_id path fs_type inode inode_number size_bytes cached_pages cached_page_count cached_bytes unlinked status",
     "pipes": "pipe_id pipe_addr inode inode_number fd size_bytes kind",
-    "sockets": "sock_addr src_ip dst_ip src_port dst_port protocol family state fd file_addr inode_number netns_inum unix_path peer_sk_addr is_timewait bytes_sent bytes_received has_ktls owners owners.host_pid owners.comm owners.pod_uid owners.pod_name owners.process_key owners.fd filter_index filter_kind insn_count content_sha256",
+    "sockets": "sock_addr src_ip dst_ip src_port dst_port protocol family state fd file_addr inode_number netns_inum unix_path peer_sk_addr is_timewait attributed_pod_uid attribution_basis bytes_sent bytes_received has_ktls owners owners.host_pid owners.comm owners.pod_uid owners.pod_name owners.process_key owners.fd filter_index filter_kind insn_count content_sha256",
     "conntrack": "ct_addr netns_inum zone_id protocol orig_src_ip orig_src_port orig_dst_ip orig_dst_port reply_src_ip reply_src_port reply_dst_ip reply_dst_port status_bits translated",
     "neighbors": "neigh_addr netns_inum family ip ip_addr lladdr mac mac_addr state device dev_name iface interface",
     "buffers": "buffer_id buffer_kind direction temporal_state byte_length content_preview",
@@ -81,7 +81,7 @@ ROW_FIELDS = {view: frozenset(names.split()) for view, names in {
     "between": "relation_id relation_kind tier flow_category src_node_id dst_node_id src_pod_uid dst_pod_uid src_pod_name dst_pod_name src_process_key dst_process_key src_pid dst_pid src_endpoint dst_endpoint service_vip protocol state confidence",
     "drift": "drift_id drift_kind backing_source file_id path fs_type size_bytes recovered_bytes unlinked sha256 content_sha256 decrypted_sha256 decrypted_status lifecycle",
     "diff": "diff_id diff_category category severity workload_stem baseline_pod_uid candidate_pod_uid",
-    "indicators": "indicator_id indicator_kind indicator_value kind value source_kind source_view source_id session_id content_sha256",
+    "indicators": "indicator_id indicator_kind indicator_value ip_scope occurrence_count source_tables kind value source_kind source_view source_id session_id content_sha256",
     "activities": "activity_id subject_kind subject_id subject_label subject_pod_uid verb object_kind object_id object_label object_pod_uid dst_node_id temporal_state certainty order_ns time_basis session_id content_sha256 data_bytes data_buffer_id",
     "timeline": "entry_kind temporal_state order_ns time_basis timestamp_utc entity_kind entity_id verb subject_label object_label content_sha256",
     "find": "entity_kind entity_id rank source_kind",
@@ -511,7 +511,7 @@ class Service:
         if type(limit) is not int or not 1<=limit<=self.config.limits.max_rows:raise ValueError("Invalid row limit")
         if type(offset) is not int or not 0<=offset<=1000000:raise ValueError("Invalid offset")
         options = kwargs.get("option")
-        option_arguments(view, options)
+        option_arguments(view, options, **{key: kwargs[key] for key in SHOW_FILTERS if key in kwargs})
         socket_filters = view == "sockets" and "filters" in (options or ())
         status=self.get_status(run_id)
         if status["status"]!="complete":return {"status":"not_ready","run_id":run_id,"job_status":status["status"]}
@@ -1015,7 +1015,7 @@ class Service:
         if type(limit) is not int or not 1<=limit<=50:raise ValueError("Invalid row limit")
         if view != "pod" and view not in ROW_FIELDS:
             raise ValueError("Search requires a row view")
-        option_arguments(view, selectors.get("option"))
+        option_arguments(view, selectors.get("option"), **{key: selectors[key] for key in SHOW_FILTERS if key in selectors})
         section=selectors.get("section")
         keys = ([k for s in str(section).split(",") for k in POD_LISTS.get(s,())]
                 if view=="pod" and section else list(ALL_POD_LISTS) if view=="pod" else list(self._DICT_LISTS.get(view,())))

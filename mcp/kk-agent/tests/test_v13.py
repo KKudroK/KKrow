@@ -19,6 +19,7 @@ from mcp_server import rrudrok_cli
 from mcp_server.config import Config
 from mcp_server.rrudrok_cli import CLIError, KkrowCLI, RrudrokCLI
 from mcp_server.service import Service
+from scripts.scenario_plan import integrated_capabilities
 
 CAPS = json.loads((Path(__file__).parent / "fixtures" / "rrudrok_capabilities_27204e2.json").read_text(encoding="utf-8"))
 COMMANDS = {c["command"]: c for c in CAPS["commands"]}
@@ -30,10 +31,11 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(set(rrudrok_cli.COMMANDS) <= set(COMMANDS))
 
     def test_every_flag_rr_agent_passes_exists(self):
+        commands = {row["command"]: row for row in integrated_capabilities()["commands"]}
         for view, flags in rrudrok_cli.COMMANDS.items():
             for selector, flag in flags.items():
                 if flag and flag != rrudrok_cli.POSITIONAL:
-                    self.assertIn(flag, COMMANDS[view]["command_filters"], f"{view} {selector}")
+                    self.assertIn(flag, commands[view]["command_filters"], f"{view} {selector}")
         self.assertIn("--view", COMMANDS["code"]["command_filters"])
 
     def test_global_filters_match_capabilities(self):
