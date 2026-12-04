@@ -23,7 +23,7 @@
 **위치** — `crates/rrudrok-cli/src/main.rs`, `src/workspace.rs`, 새 `src/ioc.rs`, `src/ioc/key.rs`, CLI의 `Cargo.toml`, `Cargo.lock`.
 
 - [x] `ioc --key`를 값 없는 플래그로 추가하고 터미널에서만 숨김 입력을 받는다. 빈 입력과 취소는 기존 키를 보존한다. 실행 결과와 인자 오류에서 입력한 값이 출력되지 않는지 검사한다.
-- [x] `ioc search [-o PATH]`는 기존 `workspace::resolve_output`의 우선순위(명시한 `-o`, `RRUDROK_OUT`, `rrudrok use`의 선택, 현재 디렉터리의 `analysis.db`)를 따른다. 4단계의 Worker 연결 전에는 DB와 후보를 준비한 뒤 `ioc_search_unavailable`을 반환한다. `ioc --key`는 DB 없이 동작하고, `ioc --key <값>`과 `ioc --key search`는 거부한다.
+- [x] `ioc search [-o PATH]`는 기존 `workspace::resolve_output`의 우선순위(명시한 `-o`, `RRUDROK_OUT`, `rrudrok use`의 선택, 현재 디렉터리의 `analysis.db`)를 따른다. `ioc --key`는 DB 없이 동작하고, `ioc --key <값>`과 `ioc --key search`는 거부한다.
 - [x] `crossterm`과 `keyring`으로 숨김 입력과 저장을 구현한다. 입력을 숨긴 뒤 프롬프트를 표시하고 Enter로 제출된 값만 저장한다. macOS Keychain, Windows Credential Manager, Linux Secret Service는 Cargo의 대상별 기능으로 선택한다. 등록 서비스와 계정은 각각 `rrudrok`와 `virustotal-api-key`다. 저장소에 접근할 수 없는 세션에는 등록 실패를 표시한다.
 - [x] 격리된 테스트 저장소로 등록·읽기·교체, 취소 후 기존 값 유지, 비밀값 출력 부재를 검증한다. Rust 1.85로 macOS 테스트를 실행하고 Linux·Windows 대상의 의존성을 포함해 컴파일을 확인한다. 각 OS의 실제 저장소 등록과 조회는 6단계에서 검증한다.
 
@@ -50,12 +50,12 @@
 
 **위치** — `crates/rrudrok-storage/src/ioc/worker.rs`, `src/ioc/virustotal.rs`, 해당 크레이트의 `Cargo.toml`, 호출부인 `crates/rrudrok-cli/src/ioc.rs`.
 
-- [ ] Worker는 `IocKey`를 받아 성공·404·인증/권한 오류·한도 초과·일시 오류를 구분하는 조회 함수를 사용한다. 테스트는 이 경계에 모의 응답을 주입한다. 실제 클라이언트는 고정된 HTTPS 호스트에 `GET /api/v3/ip_addresses/{ip}` 또는 `GET /api/v3/domains/{domain}`만 보내고 `x-apikey` 헤더로 인증한다. 타 호스트 리다이렉트를 따르지 않는다. [IP API](https://docs.virustotal.com/reference/ip-info) · [도메인 API](https://docs.virustotal.com/reference/domain-info)
-- [ ] 비어 있는 후보 목록은 키 조회나 HTTP 호출 없이 완료한다. 후보가 있으면 순차 처리하며 응답의 종류·ID가 요청과 일치하는지, 판정 집계가 유효한지 확인하고 성공 건만 저장한다. 유효한 악성 0건과 누락된 집계를 구분한다. 원본 응답 전체, 키, Pod 이름, PID는 평판 테이블에 쓰지 않는다.
-- [ ] 후보가 있으면 1단계에 등록한 OS 자격 증명 저장소 항목을 사용한다. 키 미등록과 저장소 접근 실패를 구분한다. Linux에서 자격 증명 저장소를 사용할 수 없는 대화형 검색은 이번 실행에 한해 숨김 입력을 허용한다. 비대화형 실행은 입력을 기다리지 않고 종료한다.
-- [ ] 404는 기록 없이 다음 후보로 진행한다. 401/403과 429에서는 다음 요청을 중단한다. HTTP 408·타임아웃·일시적 5xx에는 같은 후보를 제한적으로 재시도하고, 재시도가 소진되면 중단한다. **구현 기본안**은 요청 제한 시간 15초, 1초와 2초 대기 후 최대 두 번 재시도다. 실패해도 앞선 성공은 남는다. 종료 요약에는 성공·기존 성공·404·실패·남은 건수 및 중단 사유를 구분한다. [VirusTotal 오류 명세](https://docs.virustotal.com/reference/errors)
-- [ ] 1단계의 검색 명령에 Worker를 연결한다. 3단계의 저장 계층이 쓰기 가능한 DB와 미조회 후보를 확인하고, 후보가 있으면 CLI가 키를 읽어 Worker에 전달한다. 전체 후보 처리 완료(404 포함)는 종료 코드 0, 인증·한도·저장 오류나 재시도 소진은 1을 반환한다. 텍스트와 JSON 요약에 중단 사유와 이미 저장한 건수를 함께 표시한다.
-- [ ] 모의 VT로 성공→404→429→재실행을 검증한다. 이전 성공은 재요청 0회, 404는 다시 후보가 되고, 429 뒤의 후보는 첫 실행에서 요청 0회여야 한다. 401/403, 잘못된 200 응답, 일시 실패 후 성공, DB 쓰기 실패 후 중단도 확인한다. 검증 명령은 `cargo test -p rrudrok-storage ioc_worker`다.
+- [x] `ureq`와 Rustls를 사용해 고정된 HTTPS 주소의 `GET /api/v3/ip_addresses/{ip}` 또는 `GET /api/v3/domains/{domain}`에 `x-apikey`로 인증한다. 리다이렉트와 환경 프록시를 끄고 응답 본문을 2 MiB로 제한한다. [IP API](https://docs.virustotal.com/reference/ip-info) · [도메인 API](https://docs.virustotal.com/reference/domain-info)
+- [x] 미조회 후보가 없으면 키 조회와 HTTP 요청 없이 완료한다. 후보를 순차 조회해 종류·ID가 일치하고 정수 판정 집계에 `malicious`가 포함된 성공 응답을 한 건씩 저장한다. 판정 집계는 `malicious`, `suspicious`, `harmless`, `undetected`, `timeout`을 보존하며, 악성 0건도 성공으로 기록한다.
+- [x] 후보가 있으면 1단계에 등록한 OS 자격 증명 저장소 항목을 사용한다. 키 미등록과 저장소 접근 실패를 구분한다. Linux에서는 잠긴 항목을 열기 위한 시스템 대화 상자를 요청하지 않으며, 저장소 접근이 실패하고 입력과 오류 출력이 모두 터미널이면 이번 검색에 한해 숨김 입력을 받는다. macOS의 비대화형 검색에서도 키체인 대화 상자를 띄우지 않는다.
+- [x] 404는 저장 없이 진행한다. 401/403 및 429는 검색을 중단한다. HTTP 408, 500, 502, 503, 504와 타임아웃·일부 연결 오류는 같은 후보에서 1초와 2초 대기 후 최대 두 번 재시도한다. 요청 한 번의 제한 시간은 15초다. [VirusTotal 오류 명세](https://docs.virustotal.com/reference/errors)
+- [x] CLI 텍스트와 JSON에 신규 저장·기존 저장·보고서 없음·실패·미시도 건수와 중단 사유를 표시한다. 키를 읽지 못해 요청을 시작할 수 없으면 후보를 미시도 건수로 표시한다. 404를 포함해 처리를 마치면 0, 인증·한도·저장 오류나 재시도 소진으로 중단되면 1을 반환한다.
+- [x] 모의 조회로 성공→404→429→재실행 시 이전 성공을 건너뛰고 404를 다시 후보에 넣는지 검증한다. 로컬 HTTP fixture로 요청 헤더·리다이렉트·상태 코드를 확인하고, 잘못된 응답과 DB 쓰기 실패도 검증한다. 검증 명령은 `cargo test -p rrudrok-storage ioc_worker`와 `cargo test -p rrudrok-cli ioc_`다.
 
 ## 5. 조회기 — show indicators에 저장된 평판 표시
 

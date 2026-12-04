@@ -109,47 +109,46 @@ fn ioc_search_initializes_selected_result_and_skips_saved_reputation() {
     )
     .unwrap();
     drop(conn);
-    let check_search =
-        |env_path: Option<&Path>, opt_path: Option<&Path>, db: &Path, count, saved| {
-            let mut command = Command::new(bin());
-            command
-                .current_dir(dir.path())
-                .env_remove("RRUDROK_OUT")
-                .args(["ioc", "--json", "--quiet", "--width", "100", "search"]);
-            if let Some(path) = env_path {
-                command.env("RRUDROK_OUT", path);
-            }
-            if let Some(path) = opt_path {
-                command.arg("-o").arg(path);
-            }
-            let out = command.output().unwrap();
-            assert_eq!(out.status.code(), Some(1));
-            let output = String::from_utf8(out.stdout).unwrap();
-            let json: Value = serde_json::from_str(&output).unwrap();
-            assert_eq!(json["error"]["code"], "ioc_search_unavailable");
-            let hint = json["error"]["hint"].as_str().unwrap();
-            assert!(hint.contains(&db.display().to_string()));
-            assert!(
-                hint.contains(&format!(
-                    "{count} network IoC candidates pending, {saved} already saved"
-                )),
-                "{hint}"
-            );
-            assert!(!output.contains("private-query"));
-            assert!(!output.contains("docs.rust-lang.org"));
-            let reader = rrudrok_storage::AnalysisReader::open(db).unwrap();
-            assert_eq!(
-                reader
-                    .connection()
-                    .query_row("SELECT count(*) FROM ioc_reputation", [], |r| r
-                        .get::<_, i64>(0))
-                    .unwrap(),
-                saved
-            );
-        };
+    let check_search = |env_path: Option<&Path>, opt_path: Option<&Path>, db: &Path, saved| {
+        let mut command = Command::new(bin());
+        command
+            .current_dir(dir.path())
+            .env_remove("RRUDROK_OUT")
+            .args(["ioc", "--json", "--quiet", "--width", "100", "search"]);
+        if let Some(path) = env_path {
+            command.env("RRUDROK_OUT", path);
+        }
+        if let Some(path) = opt_path {
+            command.arg("-o").arg(path);
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let output = String::from_utf8(out.stdout).unwrap();
+        let json: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(json["status"], "complete");
+        assert_eq!(json["database"], db.display().to_string());
+        assert_eq!(json["already_saved"], saved);
+        assert_eq!(json["saved"], 0);
+        assert_eq!(json["remaining"], 0);
+        assert!(!output.contains("private-query"));
+        assert!(!output.contains("docs.rust-lang.org"));
+        let reader = rrudrok_storage::AnalysisReader::open(db).unwrap();
+        assert_eq!(
+            reader
+                .connection()
+                .query_row("SELECT count(*) FROM ioc_reputation", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            saved
+        );
+    };
     let work_dir = dir.path().canonicalize().unwrap();
     let explicit_before = fs::read(&explicit_db).unwrap();
-    check_search(None, None, &work_dir.join("analysis.db"), 0, 0);
+    check_search(None, None, &work_dir.join("analysis.db"), 0);
     assert!(Command::new(bin())
         .current_dir(&work_dir)
         .arg("use")
@@ -158,19 +157,23 @@ fn ioc_search_initializes_selected_result_and_skips_saved_reputation() {
         .unwrap()
         .status
         .success());
-    check_search(None, None, &work_dir.join("stored/analysis.db"), 0, 0);
-    check_search(Some(&from_env), None, &from_env.join("analysis.db"), 0, 0);
+    check_search(None, None, &work_dir.join("stored/analysis.db"), 0);
+    check_search(Some(&from_env), None, &from_env.join("analysis.db"), 0);
     assert_eq!(fs::read(&explicit_db).unwrap(), explicit_before);
-    check_search(Some(&from_env), Some(&explicit_db), &explicit_db, 3, 0);
+    // Seed every eligible candidate before invoking the actual executable so
+    // this test exercises cache reuse without keyring access or real HTTP.
+    drop(rrudrok_storage::ioc::IocStore::open_for_search(&explicit_db).unwrap());
     let conn = Connection::open(&explicit_db).unwrap();
-    conn.execute(
-        "INSERT INTO ioc_reputation VALUES ('domain', 'docs.rust-lang.org', '{\"malicious\":0}', NULL, 42)",
-        [],
+    conn.execute_batch(
+        "INSERT INTO ioc_reputation VALUES
+            ('domain', 'docs.rust-lang.org', '{\"malicious\":0}', NULL, 42),
+            ('ip', '8.8.4.4', '{\"malicious\":0}', NULL, 42),
+            ('ip', '2606:4700::1111', '{\"malicious\":0}', NULL, 42);",
     )
     .unwrap();
     drop(conn);
     let saved_bytes = fs::read(&explicit_db).unwrap();
-    check_search(Some(&from_env), Some(&explicit_db), &explicit_db, 2, 1);
+    check_search(Some(&from_env), Some(&explicit_db), &explicit_db, 3);
     assert_eq!(fs::read(&explicit_db).unwrap(), saved_bytes);
 }
 

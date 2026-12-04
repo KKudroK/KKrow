@@ -1,12 +1,16 @@
 //! Read observed network indicators and prepare distinct reputation lookup targets.
 
 mod store;
+mod virustotal;
+mod worker;
 
 pub use store::{IocReputation, IocStore, PendingCandidates};
+pub use worker::{run_search, SearchStopReason, SearchSummary};
 
 use anyhow::Result;
 use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
 use rusqlite::Connection;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use url::{Host, Url};
@@ -16,6 +20,15 @@ use url::{Host, Url};
 pub enum IocKey {
     Ip(IpAddr),
     Domain(String),
+}
+
+impl IocKey {
+    fn parts(&self) -> (&'static str, Cow<'_, str>) {
+        match self {
+            Self::Ip(ip) => ("ip", Cow::Owned(ip.to_string())),
+            Self::Domain(domain) => ("domain", Cow::Borrowed(domain)),
+        }
+    }
 }
 
 /// Read lookup targets from an already opened v13 catalog, in stable key order.

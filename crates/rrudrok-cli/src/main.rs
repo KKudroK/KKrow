@@ -22,6 +22,7 @@ use rrudrok_storage::{
 use serde_json::json;
 use show::{handle_show, ShowCmd, StructuredCliError};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -405,7 +406,7 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: Colorizer)
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli) -> Result<ExitCode> {
     terminal::configure(cli.width);
     let col = Colorizer::from_mode(cli.color.as_deref().unwrap_or("auto"));
 
@@ -446,11 +447,12 @@ fn run(cli: Cli) -> Result<()> {
         }
         Commands::Analyze(cmd) => handle_analyze(&cmd, cli.json, cli.quiet, col),
         Commands::Show(cmd) => handle_show(&cmd, cli.json, col),
-        Commands::Ioc(args) => ioc::run(args, cli.json, cli.quiet),
-    }
+        Commands::Ioc(args) => return ioc::run(args, cli.json, cli.quiet),
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
-fn entry() {
+fn entry() -> ExitCode {
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         if error.use_stderr() {
             // Clap may quote a key pasted into an IoC command. The usage also
@@ -474,28 +476,29 @@ fn entry() {
         error.exit();
     });
     let json_out = cli.json;
-    if let Err(err) = run(cli) {
-        if let Some(se) = err.downcast_ref::<StructuredCliError>() {
-            render::emit_error(json_out, se.code, &se.message, se.hint.as_deref());
-        } else {
-            render::emit_error(json_out, "query_error", &format!("{err:#}"), None);
+    match run(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            if let Some(se) = err.downcast_ref::<StructuredCliError>() {
+                render::emit_error(json_out, se.code, &se.message, se.hint.as_deref());
+            } else {
+                render::emit_error(json_out, "query_error", &format!("{err:#}"), None);
+            }
+            ExitCode::FAILURE
         }
-        std::process::exit(1);
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     // Match Linux's 8 MiB stack size on platforms (like Windows) with a 1 MiB default main stack.
     let handle = std::thread::Builder::new()
         .name("rrudrok-main".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(entry);
     match handle {
-        Ok(h) => {
-            if let Err(payload) = h.join() {
-                std::panic::resume_unwind(payload);
-            }
-        }
+        Ok(h) => h
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
         Err(_) => entry(),
     }
 }

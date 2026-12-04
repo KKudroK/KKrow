@@ -3,7 +3,6 @@ use crate::blob_store::SCHEMA_VERSION;
 use crate::reader::{catalog_paths, validate_completed_catalog};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, DatabaseName, OpenFlags, TransactionBehavior};
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -90,7 +89,7 @@ impl IocStore {
         let mut candidates = Vec::new();
         let mut already_saved = 0;
         for key in observed {
-            let (kind, value) = key_parts(&key);
+            let (kind, value) = key.parts();
             if lookup.exists(params![kind, value.as_ref()])? {
                 already_saved += 1;
             } else {
@@ -105,7 +104,7 @@ impl IocStore {
 
     /// Store one report atomically. A false return means a success already exists.
     pub fn save_success(&self, key: &IocKey, report: &IocReputation) -> Result<bool> {
-        let (kind, value) = key_parts(key);
+        let (kind, value) = key.parts();
         ensure!(
             normalize_candidate(kind, value.as_ref()).as_ref() == Some(key),
             "IoC reputation requires a normalized public IP or domain"
@@ -122,12 +121,5 @@ impl IocStore {
             ],
         )?;
         Ok(changes == 1)
-    }
-}
-
-fn key_parts(key: &IocKey) -> (&'static str, Cow<'_, str>) {
-    match key {
-        IocKey::Ip(ip) => ("ip", Cow::Owned(ip.to_string())),
-        IocKey::Domain(domain) => ("domain", Cow::Borrowed(domain)),
     }
 }
