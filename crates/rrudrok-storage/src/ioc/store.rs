@@ -1,8 +1,9 @@
-use super::{normalize_candidate, read_candidates, IocKey};
+use super::{normalize_candidate, read_candidates, reputation_table_exists, IocKey};
 use crate::blob_store::SCHEMA_VERSION;
 use crate::reader::{catalog_paths, validate_completed_catalog};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, DatabaseName, OpenFlags, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,7 @@ const INSERT_REPUTATION: &str = "INSERT INTO ioc_reputation (
 ) VALUES (?1, ?2, ?3, ?4, ?5)
 ON CONFLICT (indicator_kind, normalized_value) DO NOTHING";
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IocReputation {
     pub last_analysis_stats: BTreeMap<String, u64>,
     /// VirusTotal's last analysis time in Unix seconds, when reported.
@@ -49,14 +51,7 @@ impl IocStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .with_context(|| format!("Failed to reserve writes in {}", db_path.display()))?;
         validate_completed_catalog(&tx, &db_path)?;
-        let exists = tx.query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'ioc_reputation'
-            )",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?;
-        if exists {
+        if reputation_table_exists(&tx)? {
             tx.prepare(INSERT_REPUTATION)
                 .context("Incompatible IoC reputation table")?;
             // An immediate lock alone does not exercise the pager. Writing the

@@ -9,7 +9,7 @@ pub use worker::{run_search, SearchStopReason, SearchSummary};
 
 use anyhow::Result;
 use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
-use rusqlite::Connection;
+use rusqlite::{functions::FunctionFlags, Connection};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -23,12 +23,50 @@ pub enum IocKey {
 }
 
 impl IocKey {
-    fn parts(&self) -> (&'static str, Cow<'_, str>) {
+    pub(crate) fn parts(&self) -> (&'static str, Cow<'_, str>) {
         match self {
             Self::Ip(ip) => ("ip", Cow::Owned(ip.to_string())),
             Self::Domain(domain) => ("domain", Cow::Borrowed(domain)),
         }
     }
+}
+
+pub(crate) fn reputation_table_exists(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'ioc_reputation'
+        )",
+        [],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn register_lookup_function(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "rrudrok_ioc_part",
+        3,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY,
+        |ctx| {
+            let want_value = ctx.get::<bool>(2)?;
+            let observation = ctx
+                .get_raw(0)
+                .as_str()
+                .ok()
+                .zip(ctx.get_raw(1).as_str().ok());
+            Ok(observation
+                .and_then(|(kind, value)| normalize_candidate(kind, value))
+                .map(|key| {
+                    let (kind, value) = key.parts();
+                    if want_value {
+                        value.into_owned()
+                    } else {
+                        kind.to_owned()
+                    }
+                }))
+        },
+    )
 }
 
 /// Read lookup targets from an already opened v13 catalog, in stable key order.

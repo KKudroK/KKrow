@@ -1,9 +1,10 @@
 //! Read-only Schema v13 view structs returned by [`crate::reader::AnalysisReader`].
 //!
-//! Every struct maps 1:1 to precomputed Schema v13 rows and blobs without read-time
-//! re-decoding, re-classification, or value masking.
+//! Views retain precomputed Schema v13 data. Indicator observations can include
+//! the canonical lookup target and its stored reputation.
 
 use crate::code_store::StoredFunctionFlow;
+use crate::ioc::IocReputation;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1224,6 +1225,16 @@ pub struct IndicatorView {
     pub recovered_bytes: Option<i64>,
     pub size_bytes: Option<i64>,
     pub hash_coverage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_target: Option<IndicatorLookupTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reputation: Option<IocReputation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndicatorLookupTarget {
+    pub kind: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

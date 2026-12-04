@@ -178,6 +178,166 @@ fn ioc_search_initializes_selected_result_and_skips_saved_reputation() {
 }
 
 #[test]
+fn show_indicators_reads_saved_reputation_with_original_observations_and_paging() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = dir.path().join("analysis.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO pods(node_id,pod_uid,pod_name,pod_namespace,state,confidence)
+         VALUES ('node:w1','pod-2','web-1','prod','running','high');
+         INSERT INTO indicators(indicator_kind,indicator_value,node_id,pod_uid,host_pid,source_table,source_key)
+         VALUES
+            ('domain','Docs.Rust-Lang.org.','node:w1','pod-1',10,'sessions','sni'),
+            ('url','https://docs.rust-lang.org/forensics?q=fixture','node:w1','pod-2',20,'sessions','url'),
+            ('url','https://[2606:4700::1111]/test','node:w1','pod-2',21,'sessions','ip-url'),
+            ('ip','10.244.1.2','node:w1','pod-1',10,'sockets','internal'),
+            ('url','http://10.244.1.2/test','node:w1','pod-1',10,'sessions','private-url'),
+            ('url','https://downloads.rust-lang.org/tool','node:w1','pod-2',20,'sessions','unlooked');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let show = |db: &Path, args: &[&str], json: bool| {
+        let mut command = Command::new(bin());
+        command.args(["--color", "never", "--width", "260"]);
+        if json {
+            command.arg("--json");
+        }
+        let out = command
+            .arg("show")
+            .arg("-o")
+            .arg(db)
+            .arg("indicators")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let page = |db: &Path, args: &[&str]| -> Value {
+        serde_json::from_str(&show(db, args, true)).unwrap()
+    };
+    let old_bytes = fs::read(&db).unwrap();
+    let old_page = page(&db, &["--kind", "domain", "--all"]);
+    assert_eq!(old_page["schema"], "indicators/v1");
+    assert!(old_page["items"][0].get("reputation").is_none());
+    assert_eq!(fs::read(&db).unwrap(), old_bytes);
+
+    drop(rrudrok_storage::ioc::IocStore::open_for_search(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO ioc_reputation VALUES
+            ('domain','docs.rust-lang.org','{\"malicious\":0,\"undetected\":8}',1735689600,1735776000),
+            ('ip','2606:4700::1111','{\"malicious\":2}',NULL,1735776000);",
+    )
+    .unwrap();
+    drop(conn);
+    let moved_dir = dir.path().join("moved");
+    fs::create_dir(&moved_dir).unwrap();
+    let moved = moved_dir.join("analysis.db");
+    fs::copy(&db, &moved).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    let moved_bytes = fs::read(&moved).unwrap();
+
+    let all = page(&moved, &["--kind", "domain", "--all"]);
+    assert_eq!(all["total"], 3);
+    assert_eq!(all["offset"], 0);
+    assert_eq!(all["limit"], 0);
+    assert_eq!(all["has_more"], false);
+    let items = all["items"].as_array().unwrap();
+    let direct = &items[0];
+    let url = &items[1];
+    assert_eq!(direct["indicator_value"], "Docs.Rust-Lang.org.");
+    assert_eq!(direct["pod_uid"], "pod-1");
+    assert_eq!(direct["source_key"], "sni");
+    assert_eq!(url["indicator_kind"], "url");
+    assert_eq!(
+        url["indicator_value"],
+        "https://docs.rust-lang.org/forensics?q=fixture"
+    );
+    assert_eq!(url["pod_uid"], "pod-2");
+    assert_eq!(url["host_pid"], 20);
+    assert_eq!(url["source_table"], "sessions");
+    assert_eq!(url["source_key"], "url");
+    assert_ne!(url["indicator_id"], direct["indicator_id"]);
+    assert_eq!(
+        url["lookup_target"],
+        json!({"kind":"domain","value":"docs.rust-lang.org"})
+    );
+    assert_eq!(url["reputation"], direct["reputation"]);
+    assert_eq!(
+        url["reputation"],
+        json!({
+            "last_analysis_stats":{"malicious":0,"undetected":8},
+            "last_analysis_date":1735689600,"fetched_at":1735776000
+        })
+    );
+    assert_eq!(
+        items[2]["lookup_target"]["value"],
+        "downloads.rust-lang.org"
+    );
+    assert!(items[2].get("reputation").is_none());
+
+    let paged = page(
+        &moved,
+        &["--kind", "DOMAIN", "--limit", "1", "--offset", "1"],
+    );
+    assert_eq!(paged["total"], 3);
+    assert_eq!(paged["has_more"], true);
+    assert_eq!(paged["items"], json!([url]));
+    let beyond_end = page(&moved, &["--kind", "domain", "--offset", "5"]);
+    assert_eq!(beyond_end["total"], 3);
+    assert_eq!(beyond_end["items"], json!([]));
+    let scoped_args = [
+        "--kind",
+        "domain",
+        "--node",
+        "worker-1",
+        "--pod",
+        "prod/web-1",
+        "--pid",
+        "20",
+        "--value",
+        "forensics",
+    ];
+    let scoped = page(&moved, &scoped_args);
+    assert_eq!(scoped["total"], 1);
+    assert_eq!(scoped["items"], json!([url]));
+
+    let ips = page(&moved, &["--kind", "ip"]);
+    assert_eq!(ips["total"], 2);
+    assert!(ips["items"][0].get("reputation").is_none());
+    assert_eq!(ips["items"][1]["lookup_target"]["value"], "2606:4700::1111");
+    assert_eq!(
+        ips["items"][1]["reputation"]["last_analysis_stats"]["malicious"],
+        2
+    );
+    assert_eq!(page(&moved, &["--kind", "url"])["total"], 4);
+
+    let text = show(&moved, &scoped_args, false);
+    for value in [
+        "pod=pod-2",
+        "pid=20",
+        "sessions:url",
+        "malicious=0",
+        "docs.rust-lang.org",
+    ] {
+        assert!(text.contains(value), "{text}");
+    }
+    assert!(show(&moved, &["--kind", "ip", "--pid", "10"], false).contains("VirusTotal: —"));
+    assert_eq!(fs::read(&moved).unwrap(), moved_bytes);
+}
+
+#[test]
 fn external_rr_agent_reads_summary_and_pod_rows() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());
@@ -458,6 +618,7 @@ fn capabilities_works_without_output_dir_and_covers_all_51_tables() {
     assert_eq!(v["item"]["total_tables"], 51);
     assert_eq!(v["item"]["fundamental_verbs"].as_array().unwrap().len(), 9);
     assert_eq!(v["item"]["table_coverage"].as_object().unwrap().len(), 51);
+    assert_eq!(v["item"]["optional_tables"]["ioc_reputation"], "indicators");
     assert_eq!(
         v["item"]["schema_variants"]["flow"]["<FUNCTION>"],
         "call_flow/v1"

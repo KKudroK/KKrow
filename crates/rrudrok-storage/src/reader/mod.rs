@@ -3,8 +3,8 @@
 //! Guarantees:
 //! - Rejects any catalog with `PRAGMA user_version != 13` or `analysis_runs.view_state != 'complete'`.
 //! - Opens SQLite with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`.
-//! - Zero read-time decoding, classification, merging, ranking, or inference; reads only
-//!   pre-populated Schema v13 tables and content-addressed `content_blobs` (transparent LZ4 unpack).
+//! - Reads pre-populated Schema v13 rows and content-addressed `content_blobs` (transparent
+//!   LZ4 unpack). An optional local IoC lookup joins stored reputation by normalized target.
 //! - Covers 100% of all 51 physical tables in `schema_v13.sql` with zero blind spots.
 
 pub mod capabilities;
@@ -98,6 +98,7 @@ impl AnalysisReader {
         .with_context(|| format!("Failed to open {} read-only", db_path.display()))?;
         conn.execute_batch("PRAGMA query_only = ON;")?;
         validate_completed_catalog(&conn, &db_path)?;
+        crate::ioc::register_lookup_function(&conn)?;
 
         Ok(Self {
             conn,

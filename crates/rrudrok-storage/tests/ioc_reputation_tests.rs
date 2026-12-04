@@ -126,15 +126,26 @@ fn reputation_is_lazy_per_catalog_and_preserves_first_success_and_observations()
         0
     );
     assert_eq!((row.3, row.4), (None, 100));
-    assert_eq!(
-        serde_json::to_value(
-            reader
-                .indicators(&QueryFilter::default(), None, None)
-                .unwrap()
-        )
-        .unwrap(),
-        observations
-    );
+    let mut enriched = serde_json::to_value(
+        reader
+            .indicators(&QueryFilter::default(), None, None)
+            .unwrap(),
+    )
+    .unwrap();
+    let items = enriched["items"].as_array_mut().unwrap();
+    for item in items {
+        let saved = item.as_object_mut().unwrap().remove("reputation");
+        match item["source_key"].as_str() {
+            Some("first" | "second") => {
+                let saved = saved.expect("Both Pod observations share the saved report");
+                assert_eq!(saved["last_analysis_stats"]["malicious"], 0);
+                assert_eq!(saved["fetched_at"], 100);
+            }
+            Some("third") => assert!(saved.is_none()),
+            unexpected => panic!("Unexpected observation {unexpected:?}"),
+        }
+    }
+    assert_eq!(enriched, observations);
     drop(reader);
 
     let before_retry = fs::read(&db).unwrap();

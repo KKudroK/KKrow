@@ -61,10 +61,10 @@
 
 **위치** — CLI의 `src/show.rs`, `src/render.rs`. storage의 `src/reader/{mod.rs,models.rs,queries_k8s.rs,capabilities.rs}`.
 
-- [ ] `IndicatorView`에 선택적 `reputation`을 추가한다. 테이블이 없는 v13 DB도 그대로 읽으며, 테이블이 있으면 지표 종류와 정규화 값으로 성공 결과를 결합한다. 기본 화면에서는 원래 관측 ID·값·출처를 보존한다. 키가 같아도 다른 Pod의 관측 행을 합치지 않는다.
-- [ ] `--kind domain`과 `--kind ip`에서는 URL에서만 관측한 호스트도 저장된 평판과 함께 찾을 수 있게 한다. 이때 원본 URL 행의 종류·근거와 외부 조회 대상을 구분해 출력한다. `--kind url`도 그대로 동작해야 한다. 결합과 필터를 **건수 계산과 페이지 분할 전**에 적용해 `--node/--pod/--pid`, `--limit/--offset`, `--all`, JSON의 결과 집합이 일치하도록 한다.
-- [ ] 평판 없음은 텍스트에서 `—`, JSON에서는 `reputation` 필드를 생략하고 악성 0건은 숫자 0으로 표시한다. `indicators/v1`의 기존 필드를 보존한다. `show capabilities`에는 선택 확장을 별도로 설명해 기본 51개 테이블의 카탈로그와 실제 DB의 테이블 수를 혼동하지 않도록 한다.
-- [ ] `crates/rrudrok-cli/tests/cli_v13_tests.rs`와 storage 조회 테스트에서 복수 Pod 관측, URL 전용 후보, 기존 DB 읽기 전후 바이트 동일, 읽기 전용 이동본, 텍스트/JSON과 페이지 수를 검증한다. 검증 명령은 `cargo test -p rrudrok-cli --test cli_v13_tests`와 `cargo test -p rrudrok-storage`다.
+- [x] `IndicatorView`에 선택적 `lookup_target`과 `reputation`을 추가한다. 확장 테이블이 없는 DB를 포함해 읽기 전용으로 열며, 테이블이 있으면 지표 종류와 정규화 값으로 성공 결과를 결합한다. 원래 관측 ID·값·Pod·PID·출처를 보존한다.
+- [x] `--kind domain`과 `--kind ip`는 직접 관측 행과 해당 종류로 정규화되는 공개 URL 호스트 행을 함께 표시한다. `--kind url`은 원본 URL 관측을 선택하고 `--value`는 원본 값을 검색한다. 노드·Pod·PID와 지표 필터를 건수 계산과 페이지 분할에 동일하게 적용한다.
+- [x] 평판 없음은 텍스트에서 `—`로 표시하고 JSON의 `reputation`은 생략한다. 악성 0건은 `0`으로 표시한다. `indicators/v1`의 기존 필드를 보존하며, `show capabilities`에서 `ioc_reputation`을 기본 51개 테이블과 별도로 안내한다.
+- [x] CLI와 저장소 테스트에서 복수 Pod 관측, URL 전용 후보, 기존 DB 읽기 전후 바이트 동일, 읽기 전용 이동본, 텍스트·JSON과 페이지 수를 검증했다. 검증 명령은 `cargo +1.85.0 test --workspace --locked`다.
 
 ## 6. 통합 검증 — 키 등록부터 오프라인 결과 조회까지
 
