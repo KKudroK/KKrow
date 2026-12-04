@@ -56,6 +56,7 @@ OPTIONS = {
     "drift": {"unlinked": ("--unlinked-only",)},
     "files": {"unlinked": ("--unlinked-only",), "cached": ("--cached-only",)},
     "namespaces": {"host": ("--host-only",)},
+    "indicators": {"with_reputation": ("--with-reputation",)},
     "bindings": {"socket": ("--resource-kind", "socket"), "object_backed": ("--object-backed",)},
 }
 PORT_VIEWS = frozenset({"sockets", "conntrack"})

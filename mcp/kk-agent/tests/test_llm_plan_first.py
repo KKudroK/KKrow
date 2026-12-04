@@ -13,6 +13,15 @@ def plan(*screens, **extra):
 
 
 class KeepTheModelPlanTests(unittest.TestCase):
+    def test_stored_reputation_option_is_grounded_only_for_the_indicator_question(self):
+        screen = {"view": "indicators", "option": ["with_reputation"]}
+        for question in ("저장된 IoC 평판을 보여 줘", "악성 지표가 있어?"):
+            with self.subTest(question=question):
+                self.assertEqual(ground(plan(screen), question)["screens"], [screen])
+        self.assertEqual(ground(plan(screen), "전체 지표 목록을 보여 줘", previous=[screen])["screens"],
+                         [{"view": "indicators"}])
+        self.assertEqual(plan({**screen, "view": "sockets"})["screens"], [{"view": "sockets"}])
+
     def test_a_kind_said_in_other_words_stays(self):
         grounded = ground(plan({"view": "processes", "kind": "exited_slab"}), "이미 죽은 프로세스들 보여줘")
         self.assertEqual(grounded["screens"], [{"view": "processes", "kind": "exited_slab"}])

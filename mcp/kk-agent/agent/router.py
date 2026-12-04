@@ -472,7 +472,7 @@ _SYSTEM = (
     "인사·잡담·다른 주제면 off. general/off이면 route=none, action=null.\n"
     "- '분석'이라는 단어만으로 새 분석을 시작하지 않는다. run 여러 건의 목록은 끝난 것이어도 server의 list_runs, "
     "run 한 건의 진행 상태만 물으면 analyze의 get_status, 빠진 수집 범위·진단 오류 등 끝난 결과 안의 내용은 query다.\n"
-    "- IOC·지표(공개 IP, 도메인, URL, 해시)를 물으면 query의 indicators 화면을 고른다. 외부 평판 조회는 하지 않는다.\n"
+    "- IoC·지표(IP, 도메인, URL, 해시)는 query의 indicators 화면을 고른다. 저장된 평판이나 악성 지표를 물으면 option=[\"with_reputation\"]을 쓴다.\n"
     "- action은 칸 설명서에 적힌 도구 이름만 쓴다. query는 보통 null. [직전 의사코드]에 나온 함수의 동작이나 코드 줄 설명만 물으면 "
     "explain_code와 refs=[]를 쓴다. 직전 함수가 무슨 함수인지, 특정 줄·참/거짓 분기를 묻는 질문도 포함한다. 새 코드 조회나 추가 조사도 요구하면 null.\n"
     "- refs: 질문이 [직전 화면]의 항목을 가리킬 때만 그 #번호. 아니면 [].\n"

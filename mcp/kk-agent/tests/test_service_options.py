@@ -10,7 +10,10 @@ from mcp_server.rrudrok_cli import RrudrokCLI
 
 CAPS = json.loads((Path(__file__).parent / "fixtures" / "rrudrok_capabilities_27204e2.json").read_text(encoding="utf-8"))
 COMMANDS = {row["command"]: row for row in CAPS["commands"]}
-INTEGRATED_BINDINGS = json.loads((Path(__file__).parent / "fixtures" / "rrudrok_bindings_integrated.json").read_text(encoding="utf-8"))
+INTEGRATED_COMMANDS = dict(COMMANDS)
+for name in ("rrudrok_bindings_integrated.json", "kkrow_indicators_integrated.json"):
+    command = json.loads((Path(__file__).parent / "fixtures" / name).read_text(encoding="utf-8"))
+    INTEGRATED_COMMANDS[command["command"]] = command
 
 
 class ScenarioCLIOptions(unittest.TestCase):
@@ -24,7 +27,7 @@ class ScenarioCLIOptions(unittest.TestCase):
         for view, options in rrudrok_cli.OPTIONS.items():
             for option, (flag, *_) in options.items():
                 with self.subTest(view=view, option=option):
-                    capability = INTEGRATED_BINDINGS if view == "bindings" else COMMANDS[view]
+                    capability = INTEGRATED_COMMANDS[view]
                     self.assertIn(flag, capability["command_filters"])
                     self.assertIn(flag, self.args(view, option=[option]))
         for view in rrudrok_cli.PORT_VIEWS:
@@ -64,6 +67,21 @@ class ScenarioCLIOptions(unittest.TestCase):
                 cli.show(Path("out"), "sockets", option=["filters"])
             with self.assertRaisesRegex(ValueError, "--port"):
                 cli.show(Path("out"), "sockets", query="3306")
+            run.assert_not_called()
+
+    def test_indicators_with_reputation_uses_only_the_advertised_flag(self):
+        cli = RrudrokCLI()
+        caps = {"commands": [INTEGRATED_COMMANDS["indicators"]]}
+        with patch.object(cli, "run_json", return_value=caps):
+            cli.use_capabilities(cli.capabilities())
+        with patch.object(cli, "run_json") as run:
+            cli.show_page(Path("out"), "indicators", kind="ip", option=["with_reputation"])
+            self.assertEqual(run.call_args.args[0][-4:], ["indicators", "--kind", "ip", "--with-reputation"])
+            self.assertEqual(run.call_args.kwargs, {"profile": False})
+            run.reset_mock()
+            cli.use_capabilities({"commands": {"indicators": {"filters": COMMANDS["indicators"]["command_filters"]}}})
+            with self.assertRaisesRegex(ValueError, "--with-reputation"):
+                cli.show(Path("out"), "indicators", option=["with_reputation"])
             run.assert_not_called()
 
     def test_socket_detail_is_internal_and_exactly_scoped(self):
