@@ -728,11 +728,13 @@ class ChatScreen:
         previous_progress = self.agent.progress
         self.agent.progress = progress
         model = self.agent.model
-        if model is not None:
-            previous_notice, previous_gate = model.memory_notice, model.memory_gate
+        missing = object()  # None is a valid value for an installed memory hook.
+        previous_notice = getattr(model, "memory_notice", missing)
+        previous_gate = getattr(model, "memory_gate", missing)
+        if previous_notice is not missing:
             model.memory_notice = progress
-            if self.gate is not None:
-                model.memory_gate = _ModelAdmission(self.gate, self.cancelled)
+        if previous_gate is not missing and self.gate is not None:
+            model.memory_gate = _ModelAdmission(self.gate, self.cancelled)
         jobs = []
         if not self.debug:
             jobs.append(asyncio.create_task(self._monitor()))
@@ -754,8 +756,10 @@ class ChatScreen:
                     await asyncio.to_thread(self.agent.resume_approval, False)
             finally:
                 self.agent.progress = previous_progress
-                if model is not None:
-                    model.memory_notice, model.memory_gate = previous_notice, previous_gate
+                if previous_notice is not missing:
+                    model.memory_notice = previous_notice
+                if previous_gate is not missing and self.gate is not None:
+                    model.memory_gate = previous_gate
         return 0
 
 

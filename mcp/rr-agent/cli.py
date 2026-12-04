@@ -356,7 +356,7 @@ def _run(args, resources):
         return 2
     from mcp_server.memory import MemoryGate
     gate = MemoryGate(service.config)
-    if agent.model is not None:
+    if hasattr(agent.model, "memory_gate"):
         agent.model.memory_gate = gate
     if interactive:
         from agent.tui import run_tui
@@ -367,7 +367,7 @@ def _run(args, resources):
                        warm_up=_warm_up, commands=COMMANDS)
     progress = Progress(stream=sys.stderr if args.json else None).start()
     agent.progress = progress
-    if agent.model is not None:
+    if hasattr(agent.model, "memory_notice"):
         agent.model.memory_notice = progress
     if args.once is not None:
         try:

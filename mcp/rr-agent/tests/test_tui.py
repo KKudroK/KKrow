@@ -494,6 +494,17 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("NOTICE", self.screen())
         gate.release_idle.assert_called_once()
 
+    async def test_investigation_agent_without_memory_hooks(self):
+        agent = cli.InvestigationAgent(SimpleNamespace(), offline=True, model_client=object())
+        await self.start(agent, debug=False, offline=True, gate=Mock())
+        await self.send_turn("/status")
+        self.assertEqual(self.ui.transcript.messages[-1].text, "No analysis selected.")
+        self.pipe.send_text("/clear\r")
+        await self.until(lambda: not self.ui.transcript.messages and not self.ui.busy)
+        self.pipe.send_text("/quit\r")
+        self.assertEqual(await asyncio.wait_for(self.task, 3), 0)
+        self.assertIsNone(agent.progress)
+
     async def test_cancelling_a_memory_wait_prevents_model_dispatch(self):
         agent = DebugMockAgent()
         entered = threading.Event()
