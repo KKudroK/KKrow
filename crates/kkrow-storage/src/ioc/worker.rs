@@ -1,9 +1,11 @@
 use super::{virustotal::VirusTotal, IocKey, IocReputation, IocStore, PendingCandidates};
 use anyhow::Result;
 use serde::Serialize;
-use std::time::Duration;
+use std::borrow::Cow;
+use std::time::{Duration, Instant};
 
 const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+const FREE_TIER_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,7 +17,8 @@ pub enum SearchStopReason {
     KeyEmpty,
     InvalidKey,
     AuthRejected,
-    RateLimited,
+    /// Optional Retry-After in seconds. The machine-readable stop code stays "rate_limited".
+    RateLimited(#[serde(skip)] Option<u64>),
     TemporaryFailure,
     InvalidCandidate,
     InvalidReport,
@@ -24,7 +27,7 @@ pub enum SearchStopReason {
 }
 
 impl SearchStopReason {
-    pub fn message(self) -> &'static str {
+    pub fn message(self) -> Cow<'static, str> {
         match self {
             Self::KeyMissing => {
                 "No VirusTotal API key is registered. Run `kkrow ioc --key` to register one."
@@ -39,13 +42,16 @@ impl SearchStopReason {
                 "Use a nonempty VirusTotal API key containing only printable ASCII characters and no spaces."
             }
             Self::AuthRejected => "VirusTotal rejected the key or account permissions.",
-            Self::RateLimited => "VirusTotal request limit reached.",
+            Self::RateLimited(None) => "VirusTotal request limit reached.",
+            Self::RateLimited(Some(seconds)) => {
+                return format!("VirusTotal request limit reached. Retry-After: {seconds} seconds.").into()
+            }
             Self::TemporaryFailure => "VirusTotal lookup still failed after retrying.",
             Self::InvalidCandidate => "A lookup target failed validation.",
             Self::InvalidReport => "VirusTotal returned an invalid or mismatched report.",
             Self::RequestFailed => "The request to VirusTotal failed.",
             Self::SaveFailed => "Could not save the report to the analysis database.",
-        }
+        }.into()
     }
 }
 
@@ -74,11 +80,16 @@ pub fn run_search<K: AsRef<str>>(
     store: &IocStore,
     load_key: impl FnOnce() -> Result<K, SearchStopReason>,
 ) -> Result<SearchSummary> {
-    run_search_with_client(store, || VirusTotal::new(load_key()?.as_ref()))
+    let interval = std::env::var("KKROW_IOC_REQUEST_INTERVAL_MS")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .map_or(FREE_TIER_INTERVAL, Duration::from_millis);
+    run_search_with_client(store, interval, || VirusTotal::new(load_key()?.as_ref()))
 }
 
 fn run_search_with_client(
     store: &IocStore,
+    interval: Duration,
     make_client: impl FnOnce() -> Result<VirusTotal, SearchStopReason>,
 ) -> Result<SearchSummary> {
     let pending = store.pending_candidates()?;
@@ -97,9 +108,33 @@ fn run_search_with_client(
     Ok(search_pending(
         store,
         pending,
-        |key| client.lookup(key),
+        paced_lookup(
+            |key| client.lookup(key),
+            interval,
+            Instant::now,
+            std::thread::sleep,
+        ),
         std::thread::sleep,
     ))
+}
+
+fn paced_lookup<T>(
+    mut lookup: impl FnMut(&IocKey) -> T,
+    interval: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> impl FnMut(&IocKey) -> T {
+    let mut last_start = None;
+    move |key| {
+        if let Some(start) = last_start {
+            let remaining = interval.saturating_sub(now().duration_since(start));
+            if !remaining.is_zero() {
+                sleep(remaining);
+            }
+        }
+        last_start = Some(now());
+        lookup(key)
+    }
 }
 
 fn search_pending(
@@ -187,6 +222,49 @@ mod tests {
     }
 
     #[test]
+    fn pacing_spaces_request_starts_including_retries_and_skips_cached_candidates() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let store = IocStore::open_for_search(&catalog(dir.path())).unwrap();
+        let saved = store.pending_candidates().unwrap().candidates.remove(0);
+        store.save_success(&saved, &report()).unwrap();
+        let start = Instant::now();
+        for (interval, expected_starts) in [
+            (FREE_TIER_INTERVAL, [0, 15, 30, 51]),
+            (Duration::ZERO, [0, 3, 5, 26]),
+        ] {
+            let clock = Cell::new(start);
+            let advance = |delay| clock.set(clock.get() + delay);
+            let mut starts = Vec::new();
+            let lookup = |_: &IocKey| {
+                starts.push(clock.get().duration_since(start).as_secs());
+                // One failed lookup needs a retry. One slow response uses the whole interval.
+                let latency = if starts.len() == 3 { 21 } else { 2 };
+                advance(Duration::from_secs(latency));
+                if starts.len() == 1 {
+                    Err(SearchStopReason::TemporaryFailure)
+                } else {
+                    Ok(None)
+                }
+            };
+            let summary = search_pending(
+                &store,
+                store.pending_candidates().unwrap(),
+                paced_lookup(lookup, interval, || clock.get(), advance),
+                advance,
+            );
+            assert_eq!(starts, expected_starts);
+            assert_eq!(
+                clock.get().duration_since(start).as_secs(),
+                expected_starts[3] + 2
+            );
+            assert_eq!(summary.already_saved, 1);
+            assert_eq!(summary.not_found, 3);
+            assert_eq!(summary.stop_reason, None);
+        }
+    }
+
+    #[test]
     fn ioc_worker_resumes_after_rate_limit_without_resending_success() {
         let dir = tempfile::tempdir().unwrap();
         let db = catalog(dir.path());
@@ -212,7 +290,7 @@ mod tests {
                         assert_eq!(first, "1.1.1.1");
                         Ok(None)
                     }
-                    3 => Err(SearchStopReason::RateLimited),
+                    3 => Err(SearchStopReason::RateLimited(None)),
                     _ => panic!("rate limit must stop the search"),
                 }
             },
@@ -226,7 +304,7 @@ mod tests {
                 not_found: 1,
                 failed: 1,
                 remaining: 1,
-                stop_reason: Some(SearchStopReason::RateLimited),
+                stop_reason: Some(SearchStopReason::RateLimited(None)),
                 ..SearchSummary::default()
             }
         );

@@ -167,7 +167,7 @@ fn save_key(entry: &Entry, input: io::Result<Zeroizing<Vec<u8>>>) -> Result<()> 
             SearchStopReason::InvalidKey => "ioc_key_invalid",
             _ => "ioc_key_input_failed",
         };
-        key_error(code, reason.message())
+        key_error(code, &reason.message())
     })?;
     entry.set_password(&key).map_err(|_| storage_error())
 }
