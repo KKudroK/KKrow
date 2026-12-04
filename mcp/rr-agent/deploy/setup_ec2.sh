@@ -9,12 +9,12 @@ RR_SETUP_APP_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 RR_SETUP_DATA_ROOT=/data/rr-agent
 RR_SETUP_PYTHON=
 RR_SETUP_RRUDROK=rrudrok
-RR_SETUP_MODEL=qwen3:0.6b
+RR_SETUP_MODEL=gpt-oss:20b  # the model config.toml uses (r7i.xlarge CPU)
 RR_SETUP_SKIP_DOCKER=0
 RR_SETUP_SKIP_OLLAMA=0
-RR_SETUP_MIN_FREE_GIB=6
-RR_SETUP_OLLAMA_MEMORY=3G
-RR_SETUP_OLLAMA_CPUS=1
+RR_SETUP_MIN_FREE_GIB=20  # gpt-oss:20b is about 13 GiB on disk
+RR_SETUP_OLLAMA_MEMORY=16G
+RR_SETUP_OLLAMA_CPUS=4
 
 die() { printf '%s\n' "ERROR: $*" >&2; exit 1; }
 usage() {

@@ -8,6 +8,10 @@ from tests.test_memo import Model, Service, decision
 from tests.test_query_codeact import code
 
 
+def show(*screens):
+    return json.dumps({"need": "show", "screens": list(screens)})
+
+
 class ScopeService(Service):
     def call(self, name, args):
         if name not in ("get_result", "find_rows"):
@@ -26,11 +30,16 @@ class PodScopeTests(unittest.TestCase):
         return agent, service
 
     def test_natural_pod_lookup_does_not_narrow_following_rs01_questions(self):
-        agent, service = self.make_agent(decision(view="pod", filters={"section": "activities"}))
+        agent, service = self.make_agent(
+            decision(), show({"view": "pod", "section": "activities"}),
+            decision(), show({"view": "sockets"}),
+            decision(), show({"view": "activities"}, {"view": "files"}),
+            decision(), show({"view": "drift"}),
+        )
         self.assertEqual(agent.handle("billing 파드 행위 기록 보여 줘")["status"], "ok")
         self.assertEqual(service.calls[-1][1]["pod"], "uid-billing")
         for question, views in (
-            ("169.254.169.254에 접속한 프로세스 있어?", ("sockets", "conntrack")),
+            ("169.254.169.254에 접속한 프로세스 있어?", ("sockets",)),  # the model's screen only (12-03)
             ("삭제한 파일 보여 줘", ("activities", "files")),
             ("/dev/shm 변조 흔적 보여 줘", ("drift",)),
         ):
@@ -42,8 +51,12 @@ class PodScopeTests(unittest.TestCase):
                 self.assertTrue(all("pod" not in args for args in scoped))
 
     def test_explicit_pin_survives_one_turn_entity_reference_and_broad_query(self):
-        agent, service = self.make_agent(decision(view="sessions", mentions={"pod": "billing"}),
-                                         decision(view="drift"))
+        agent, service = self.make_agent(
+            decision(mentions={"pod": "billing"}), show({"view": "sessions"}),
+            decision(), show({"view": "drift"}),
+            decision(), show({"view": "drift"}),
+            decision(), show({"view": "between"}),
+        )
         agent.handle("/pod lab/report-api")
         result = agent.handle("billing 파드 세션 전체 보여 줘")
         self.assertIn("이 질문에서 지정한 파드", result["message"])
@@ -67,13 +80,16 @@ class PodScopeTests(unittest.TestCase):
         self.assertNotIn("last_pod", agent.state["memo"])
         self.assertNotIn("get_result", [name for name, _ in service.calls[start:]])
 
-    def test_fast_fallback_is_visibly_run_wide_when_view_has_no_pod_filter(self):
-        agent, service = self.make_agent()
+    def test_planned_socket_read_keeps_the_picked_pod_and_the_question_ip(self):
+        # 12-03: no sentence-triggered fallback; the model's sockets screen is read
+        # in the picked pod, with the IP the question states.
+        agent, service = self.make_agent(decision(), show({"view": "sockets"}))
         agent.handle("/pod lab/billing")
         result = agent.handle("169.254.169.254에 접속한 프로세스 있어?")
-        self.assertEqual(service.calls[-2][1]["pod"], "uid-billing")
-        self.assertNotIn("pod", service.calls[-1][1])
-        self.assertIn("run 전체의 근거", result["message"])
+        name, args = service.calls[-1]
+        self.assertEqual((name, args["view"], args["pod"], args["query"]),
+                         ("get_result", "sockets", "uid-billing", "169.254.169.254"))
+        self.assertIn("파드 lab/billing만", result["message"])
 
     def test_codeact_relay_inherits_resolved_pod_and_rejects_mismatched_scope(self):
         agent, service = self.make_agent(json.dumps(code()))

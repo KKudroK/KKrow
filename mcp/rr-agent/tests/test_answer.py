@@ -1,4 +1,4 @@
-"""Answer node: every result ends here; fixed text for obvious shapes, checked model text otherwise."""
+"""Fixed answer rendering, cited evidence, and human approval."""
 import json
 import unittest
 from types import SimpleNamespace
@@ -35,6 +35,8 @@ class FakeService:
             return {"status": "ok", "cases": self.cases}
         if name == "get_result":
             return {"status": "ok", "evidence": EVIDENCE}
+        if name == "build_report":
+            return {"status": "ok", "report_id": "report", "filename": f"{args['run_id']}.{args['format']}"}
         if name == "check_case":
             return {"status": "ok", "case_id": args["case_id"], "check": {}}
         if name == "start_analysis":
@@ -66,6 +68,10 @@ def route(**value):
     return json.dumps(base)
 
 
+def pick(*views, need="show"):
+    return json.dumps({"need": need, "screens": [{"view": view} for view in views]})
+
+
 class AnswerNodeTests(unittest.TestCase):
     def agent(self, answers, service=None):
         self.service = service or FakeService()
@@ -86,13 +92,13 @@ class AnswerNodeTests(unittest.TestCase):
         self.assertEqual(len(self.model.messages), 1)  # router only
 
     def test_query_screen_is_not_model_written(self):
-        text = "세션 조회에서 host_pid 1624의 session_id sess:20:core가 MEDIUM으로 기록돼 있습니다 [E-0123456789abcdef]"
-        agent = self.agent([route(view="sessions"), text])
+        agent = self.agent([route(), pick("sessions")])
         agent.handle("/use drive-1")
         result = agent.handle("세션 뭐 나왔어?")
         self.assertEqual(result["answer_node"], "fixed")
-        self.assertNotIn(text, result["message"])
+        self.assertIn('session_id: "sess:20:core"', result["message"])
         self.assertIn("인과관계", result["message"])
+        self.assertEqual(len(self.model.messages), 2)
 
     def test_checker_rejects_paging_numbers_and_claims_about_all_rows(self):
         node = self.agent([]).answer
@@ -103,26 +109,27 @@ class AnswerNodeTests(unittest.TestCase):
         self.assertFalse(node.check("파드는 모두 dead입니다 [E-0123456789abcdef]", data, ids))
         self.assertTrue(node.check("파드는 27개입니다 [E-0123456789abcdef]", data, ids))
 
-    def test_invented_numbers_ids_or_claims_fall_back_to_fields(self):
+    def test_checker_rejects_invented_numbers_ids_or_claims(self):
+        node = self.agent([]).answer
+        data = {"evidence": EVIDENCE}
+        ids = [EVIDENCE["id"]]
         for bad in ("세션 3개가 확인됐습니다 [E-0123456789abcdef]",          # number not in result
                     "host_pid 1624 세션이 있습니다 [E-ffffffffffffffff]",    # unknown evidence id
                     "host_pid 1624 세션은 악성으로 확정됐습니다 [E-0123456789abcdef]",  # claim not in data
                     "host_pid 1624 세션이 HIGH입니다 [E-0123456789abcdef]",   # verdict not in data
                     "host_pid 1624 세션이 있습니다"):                          # missing citation
             with self.subTest(bad=bad):
-                agent = self.agent([route(view="sessions"), bad])
-                agent.handle("/use drive-1")
-                result = agent.handle("세션 뭐 나왔어?")
-                self.assertEqual(result["answer_node"], "fixed")
-                self.assertIn('session_id: "sess:20:core"', result["message"])
+                self.assertFalse(node.check(bad, data, ids))
 
-    def test_model_failure_while_writing_falls_back(self):
-        agent = self.agent([route(view="sessions"), ModelError("slow", code="timeout")])
+    def test_picker_failure_uses_fixed_error_before_any_query(self):
+        agent = self.agent([route(), ModelError("slow", code="timeout")])
         agent.handle("/use drive-1")
         result = agent.handle("세션 뭐 나왔어?")
-        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["status"], "error")
         self.assertEqual(result["answer_node"], "fixed")
-        self.assertIn("host_pid: 1624", result["message"])
+        self.assertIn("시간 안에", result["message"])
+        self.assertEqual(len(self.model.messages), 2)
+        self.assertNotIn("get_result", [name for name, _ in self.service.calls])
 
     def test_unknown_case_error_names_the_case_and_next_step(self):
         # A dump that disappears after matching still gets the named error.
@@ -157,7 +164,7 @@ class AnswerNodeTests(unittest.TestCase):
     def test_query_error_keeps_absence_caveat(self):
         service = FakeService()
         service.errors["get_result"] = "Run has no analysis.db"
-        agent = self.agent([route(view="pods")], service)
+        agent = self.agent([route(), pick("pods")], service)
         agent.handle("/use drive-1")
         result = agent.handle("파드 목록")
         self.assertIn("'drive-1'에 analysis.db가 없습니다", result["message"])
@@ -170,19 +177,15 @@ class AnswerNodeTests(unittest.TestCase):
         self.assertIn("시간 안에", result["message"])
         self.assertEqual(len(self.model.messages), 1)
 
-    def test_unknown_error_in_model_routes_is_explained_by_model_or_shows_reason(self):
+    def test_unknown_query_error_shows_reason_without_another_model_call(self):
         service = FakeService()
         service.errors["get_result"] = "rrudrok exited with status 3"
-        agent = self.agent([route(view="pods"), "rrudrok이 상태 코드 3으로 끝나 파드 목록을 읽지 못했습니다."], service)
-        agent.handle("/use drive-1")
-        result = agent.handle("파드 목록")
-        self.assertEqual(result["answer_node"], "model")
-        self.assertIn("상태 코드 3", result["message"])
-        agent = self.agent([route(view="pods"), "조회에 성공했습니다."], service)
+        agent = self.agent([route(), pick("pods")], service)
         agent.handle("/use drive-1")
         result = agent.handle("파드 목록")
         self.assertEqual(result["answer_node"], "fixed")
         self.assertIn("rrudrok exited with status 3", result["message"])
+        self.assertEqual(len(self.model.messages), 2)
 
     def test_fixed_routes_never_ask_the_model_to_write(self):
         service = FakeService()
@@ -218,19 +221,32 @@ class AnswerNodeTests(unittest.TestCase):
         self.assertIn("아직 외부로 보내지 않았습니다", result["message"])
 
 
-    def test_ioc_words_go_to_extraction_even_when_routed_as_a_result_question(self):
-        # 12-01 EC2: "공개 IOC 뭐 있어? 외부 조회 말고" was routed to query (summary).
-        service = FakeService()
-        original = service.call
-        service.call = lambda name, args: ({"status": "ok", "run_id": "drive-1", "items": [],
-                                            "scanned": ["between"], "failed": []}
-                                           if name == "extract_iocs" else original(name, args))
-        agent = self.agent([route(route="query", action=None)], service)
+    def test_ioc_request_with_explicit_negation_only_extracts(self):
+        for action in ("extract_iocs", "lookup_iocs"):
+            with self.subTest(action=action):
+                service = FakeService()
+                original = service.call
+                service.call = lambda name, args: (
+                    {"status": "ok", "run_id": "drive-1", "items": [{"type": "ip", "value": "203.0.113.7"}],
+                     "scanned": ["between"], "failed": []}
+                    if name == "extract_iocs" else original(name, args))
+                agent = self.agent([route(route="ioc", action=action)], service)
+                agent.handle("/use drive-1")
+                result = agent.handle("공개 IOC 뭐 있어? 외부 조회 말고")
+                self.assertEqual(result["status"], "ok")
+                self.assertIn("203.0.113.7", result["message"])
+                self.assertNotIn("lookup_iocs", [name for name, _ in service.calls])
+                self.assertEqual(len(self.model.messages), 1)
+
+    def test_report_uses_stored_evidence_without_a_model_summary(self):
+        agent = self.agent([route(route="report", action="build_report")])
         agent.handle("/use drive-1")
-        result = agent.handle("공개 IOC 뭐 있어? 외부 조회 말고")
-        self.assertEqual(agent.state["route"], "ioc")
-        self.assertIn("훑은 결과(run 전체)", result["message"])
-        self.assertNotIn("lookup_iocs", [name for name, _ in service.calls])
+        result = agent.handle("HTML 보고서 만들어 줘")
+        self.assertEqual(result["answer_node"], "fixed")
+        self.assertIn("drive-1.html", result["message"])
+        report_calls = [(name, args) for name, args in self.service.calls if name in ("get_evidence", "build_report")]
+        self.assertEqual(report_calls, [("build_report", {"run_id": "drive-1", "format": "html", "summary_text": ""})])
+        self.assertEqual(len(self.model.messages), 1)
 
     def test_offline_never_uses_model_and_errors_show_reason(self):
         service = FakeService()
@@ -271,8 +287,14 @@ class CodeActAnswerTests(unittest.TestCase):
               {"evidence_id": "E-0123456789abcdef", "path": "/0/host_pid", "value": "1624"}]
 
     def run_codeact(self, answer):
+        from tests.test_memory_lookup import observed
+
         service = FakeService()
-        model = FakeModel([route(mode="codeact"), answer])
+        call = service.call
+        service.call = lambda name, args: observed(args, EVIDENCE["data"]) if name == "get_result" else call(name, args)
+        plan = {"need": "investigate", "screens": [{"view": "sessions"}, {"view": "processes"}]}
+        select = json.dumps({"kind": "codeact", "text": "", "facts": [], "counts": [], "lookup": None})
+        model = FakeModel([route(plan=plan), select, answer])
         agent = InvestigationAgent(service, model_client=model)
         agent.handle("/use drive-1")
         agent._sources["E-0123456789abcdef"] = {"id": "E-0123456789abcdef", "data": EVIDENCE["data"]}
@@ -280,8 +302,11 @@ class CodeActAnswerTests(unittest.TestCase):
                 "facts": [{"evidence_id": v["evidence_id"], "path": v["path"]} for v in self.VALUES],
                 "evidence_ids": ["E-0123456789abcdef"], "values": self.VALUES,
                 "observations": [{"status": "ok", "output": "1624 sess:20:core"}]}
-        with patch("agent.cells.query_codeact.run", return_value=cell):
-            return agent.handle("세션이랑 프로세스 엮어서 조사해")
+        with patch("agent.cells.query_codeact.run", return_value=cell) as investigation:
+            result = agent.handle("세션이랑 프로세스 엮어서 조사해")
+        investigation.assert_called_once()
+        self.assertEqual(len(model.messages), 2)
+        return result
 
     def test_codeact_values_are_written_by_code_not_rephrased(self):
         # 12-01 EC2: the rephrasing model took 207 s and read a dump count as a
@@ -395,6 +420,111 @@ class KeepAliveTests(unittest.TestCase):
         # A failed prefill only costs the first question time; the model is loaded.
         client.opener.open.side_effect = [response, OSError("slow")]
         self.assertTrue(client.warm(prefix=Router.prefix()))
+
+
+class ConclusionFirstTests(unittest.TestCase):
+    def setUp(self):
+        self.service = FakeService()
+        self.model = FakeModel([])
+        self.agent = InvestigationAgent(self.service, model_client=self.model)
+        self.agent.state["route"] = "query"
+
+    @staticmethod
+    def check(role, view, count, index=1, *, run_id="run-1", complete=True, status="ok", **selector):
+        evidence_id = f"E-{index:016x}"
+        check = {"role": role, "run_id": run_id, "view": view, "selector": selector,
+                 "status": status, "evidence_id": evidence_id, "complete": complete, "count": count}
+        env = {"id": evidence_id, "run_id": run_id, "view": view, "selector": {**selector, "limit": 10},
+               "data": [], "digest": {"total": count, "partial": not complete}}
+        return check, env
+
+    def answer(self, parts, **extra):
+        result = self.agent._answered("이 근거들을 확인해 줘.", {
+            "status": "ok", "answer_checks": [check for check, _ in parts],
+            "evidence": [env for _, env in parts if env is not None], **extra,
+        })
+        self.assertEqual(self.model.messages, [])
+        self.assertEqual(self.service.calls, [])
+        return result
+
+    def test_scoped_zero_and_positive_partial_counts_stay_distinct(self):
+        trace = self.check("file_trace", "files", 3, complete=False, status="limited",
+                           where={"path": "/tmp/app.log"})
+        read = self.check("file_read", "activities", 0, 2, kind="read", where={"object_label": "/tmp/app.log"})
+        result = self.answer([trace, read], notes=["기존 조회 조건"], message="본문 설명")
+        self.assertEqual(result["status"], "limited")
+        self.assertEqual(result["answer_state"], "partial")
+        text = result["message"]
+        self.assertTrue(text.startswith("파일 흔적 · 조회한 범위에서 3건 확인 · 전체 건수 미확인"))
+        self.assertIn("읽기 행위 · 해당 조회 범위에서 0건", text)
+        self.assertLess(text.index("읽기 행위"), text.index("본문 설명"))
+        self.assertLess(text.index("기존 조회 조건"), text.index("■ 파일"))
+        self.assertEqual(result["evidence"], [trace[1], read[1]])
+
+    def test_incomplete_zero_is_not_a_scoped_zero(self):
+        part = self.check("http_request", "sessions", 0, kind="http", complete=False, status="limited")
+        text = self.answer([part])["message"].split("\n\n", 1)[0]
+        self.assertIn("전체 건수 미확인", text)
+        self.assertNotIn("0건", text)
+
+    def test_send_observation_is_reported_without_inferring_success(self):
+        connection = self.check("tcp_conntrack", "conntrack", 3, kind="tcp")
+        http = self.check("http_request", "sessions", 0, 2, kind="http")
+        send = self.check("send_activity", "activities", 1, 3, kind="send")
+        text = self.answer([connection, http, send])["message"].split("\n\n", 1)[0]
+        self.assertIn("전송 행위 1건 확인", text)
+        self.assertIn("데이터 전송 성공 여부는 이 근거만으로 판단할 수 없습니다.", text)
+
+    def test_exact_native_count_survives_display_truncation(self):
+        check, env = self.check("view", "between", 37)
+        env.update(truncated=True, digest={"total": 37, "partial": True, "known_total": True})
+        text = self.answer([(check, env)])["message"]
+        self.assertTrue(text.startswith("통신 관계 37건 확인"))
+
+    def test_scope_mismatches_are_not_displayed_or_remembered(self):
+        for difference in ({"run_id": "other-run"}, {"view": "sockets"}, {"selector": {"pod": "other"}},
+                           {"scope": {"unscoped_pod": "app/pod-a"}}):
+            with self.subTest(difference=difference):
+                check, env = self.check("view", "processes", 0, pod="uid-a")
+                result = self.answer([(check, {**env, **difference})])
+                self.assertEqual(result["status"], "unverified")
+                self.assertEqual(result["answer_state"], "mismatch")
+                self.assertEqual(result["evidence"], [])
+                self.assertNotIn("0건", result["message"])
+
+    def test_wrong_or_conflicting_ids_and_counts_are_not_asserted(self):
+        check, env = self.check("view", "conntrack", 2)
+        for parts in ([(check, {**env, "id": "E-000000000000000f"})],
+                      [({**check, "count": 77}, env)],
+                      [(check, env), (check, {**env, "digest": {"total": 77}})]):
+            with self.subTest(parts=parts):
+                result = self.answer(parts)
+                headline = result["message"].split("\n\n", 1)[0]
+                self.assertIn("근거 미확인", headline)
+                self.assertNotIn("2건", headline)
+                self.assertNotIn("77건", headline)
+
+    def test_comparison_labels_each_run_without_changing_detail_order(self):
+        old = self.check("view", "between", 4, run_id="run-old")
+        new = self.check("view", "between", 8, 2, run_id="run-new")
+        self.agent.targets = {"matched": ["이전 run 확인"]}
+        result = self.answer([old, new], adjusted=["조건 확인"])
+        remembered = self.agent._remember("비교해 줘.", result)
+        text = remembered["message"]
+        self.assertTrue(text.startswith("통신 관계 (run-old) 4건 확인"))
+        self.assertIn("통신 관계 (run-new) 8건 확인", text)
+        self.assertEqual(text.count("이름 확인:"), 1)
+        self.assertLess(text.index("통신 관계 (run-new)"), text.index("이름 확인:"))
+        self.assertLess(text.index("조건 확인"), text.index("■ 통신 관계"))
+        self.assertEqual(remembered["evidence"], [old[1], new[1]])
+
+    def test_all_failed_compound_keeps_the_fixed_error(self):
+        check, _ = self.check("view", "sockets", None, status="error", complete=None)
+        result = self.answer([({**check, "evidence_id": None}, None)],
+                             status="error", error="unexpected backend error")
+        self.assertEqual(result["status"], "error")
+        self.assertIn("조회에 실패", result["message"])
+        self.assertNotIn("0건", result["message"])
 
 
 if __name__ == "__main__":

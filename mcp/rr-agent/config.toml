@@ -16,6 +16,7 @@ num_ctx = 8192
 timeout_s = 180 # CPU inference; maximum 300.
 keep_alive = -1 # keep the model loaded between questions (-1 = never unload; or "30m")
 confidence_threshold = 0.6
+model_answer = true # every question: the model answers from what came back and asks for more rows when it needs them (false: code writes counts only)
 
 # For an EC2-hosted model, add placement = "remote" in [model].
 # The optional [model.ssm] table opens an authenticated per-session loopback tunnel.

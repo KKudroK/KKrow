@@ -1,0 +1,53 @@
+{
+  "rs01": [
+    {"rephrases":3,"question":"노드를 넘나드는 통신 있어?","model":{"view":"between","option":["cross_node"]},"expect":[["between","--cross-node-only"]]},
+    {"rephrases":3,"question":"다른 노드랑 주고받은 연결 관계 알려줘","model":{"view":"between","option":["cross_node"]},"expect":[["between","--cross-node-only"]]},
+    {"rephrases":5,"question":"telemetry로 시작하는 프로세스 찾아줘","model":{"view":"processes","query":"telemetry"},"expect":[["processes","--comm","telemetry"]]},
+    {"rephrases":7,"question":"138.197.148.200이랑 붙어 있는 소켓?","model":{"view":"sockets","query":"138.197.148.200"},"expect":[["sockets","--ip","138.197.148.200"]]},
+    {"rephrases":8,"question":"147.75.47.199로 연결 시도한 놈 누구임?","model":{"view":"activities","query":"147.75.47.199"},"expect":[["activities","--object","147.75.47.199"]]},
+    {"rephrases":9,"question":"45.9.150.36한테 보낸 HTTP 요청 있어?","model":{"view":"sessions","kind":"http","query":"45.9.150.36"},"expect":[["sessions","--protocol","http","--search","45.9.150.36"]]},
+    {"rephrases":10,"question":"8.8.8.8 들어간 거 다 찾아봐","model":{"view":"find","query":"8.8.8.8"},"expect":[["find","8.8.8.8"]]},
+    {"rephrases":14,"question":"main.main 함수 디컴파일 결과 보여줘","model":{"view":"code","query":"main.main"},"expect":[["code","--name","main.main"]]},
+    {"rephrases":18,"question":"gateway-config.json 누가 읽었어?","model":{"view":"activities","kind":"read","query":"gateway-config.json"},"expect":[["activities","--verb","read","--object","gateway-config.json"]]},
+    {"rephrases":19,"question":"169.254.169.254에 붙은 프로세스 있어?","model":{"view":"activities","query":"169.254.169.254"},"expect":[["activities","--object","169.254.169.254"]],"note":"질문의 '붙은 프로세스'가 attach로도 읽혀 attach 조회가 함께 나간다(모델의 connect는 유지)."},
+    {"rephrases":20,"question":"diag_staging에 뭐 쓴 기록 있어?","model":{"view":"activities","kind":"write","query":"diag_staging"},"expect":[["activities","--verb","write","--object","diag_staging"]]},
+    {"rephrases":21,"question":"45.9.150.36으로 데이터 빼돌린 흔적 있어?","model":{"view":"activities","kind":"send","query":"45.9.150.36"},"expect":[["activities","--verb","send","--object","45.9.150.36"]]},
+    {"rephrases":22,"question":"파일 삭제한 기록 보여줘","model":{"view":"files","option":["unlinked"]},"expect":[["files","--unlinked-only"]]},
+    {"rephrases":25,"question":"IMDS에서 뽑아간 클라우드 키 있어?","model":{"view":"secrets","kind":"cloud_credential"},"expect":[["secrets","--kind","cloud_credential"]]},
+    {"rephrases":26,"question":"끝까지 남아있는 흔적 시간순으로 보여줘","model":{"view":"timeline","kind":"residual"},"expect":[["timeline","--state","residual"]]},
+    {"rephrases":27,"question":"이미 죽은 프로세스들 보여줘","model":{"view":"processes","kind":"exited_slab"},"expect":[["processes","--lifecycle","exited_slab"]]},
+    {"rephrases":28,"question":"45.9.150.36 conntrack에 아직 있어?","model":{"view":"conntrack","query":"45.9.150.36"},"expect":[["conntrack","--ip","45.9.150.36"]]},
+    {"rephrases":29,"question":"삭제됐는데 캐시에 남아있는 파일 있어?","model":{"view":"files","option":["unlinked","cached"]},"expect":[["files","--unlinked-only","--cached-only"]]}
+  ],
+  "rs07": [
+    {"rephrases":2,"question":"ci-runners 네임스페이스 파드들 보여줘","model":{"view":"pods","query":"ci-runners"},"expect":[["pods","--namespace","ci-runners"]]},
+    {"rephrases":6,"question":"curl 돌았어?","model":{"view":"processes","query":"curl"},"expect":[["processes","--comm","curl"]]},
+    {"rephrases":7,"question":"execve 기록 보여줘","model":{"view":"activities","kind":"exec"},"expect":[["activities","--verb","exec"]]},
+    {"rephrases":8,"question":"어떤 프로세스가 다른 프로세스를 실행했어?","model":{"view":"activities","kind":"clone"},"expect":[["activities","--verb","clone"]]},
+    {"rephrases":9,"question":"178.62.86.114로 데이터 넘긴 흔적 있어?","model":{"view":"activities","kind":"send","query":"178.62.86.114"},"expect":[["activities","--verb","send","--object","178.62.86.114"]]},
+    {"rephrases":10,"question":"/upload/v2 경로로 POST한 거 보여줘","model":{"view":"sessions","kind":"http","query":"/upload/v2"},"expect":[["sessions","--protocol","http","--search","/upload/v2"]]},
+    {"rephrases":12,"question":"환경 변수에 들어있는 시크릿 보여줘","model":{"view":"secrets","kind":"env_secret"},"expect":[["secrets","--kind","env_secret"]]},
+    {"rephrases":13,"question":"Bearer 토큰 있어?","model":{"view":"secrets","kind":"bearer_token"},"expect":[["secrets","--kind","bearer_token"]]},
+    {"rephrases":18,"question":"같은 자격증명이 다른 파드들에서도 발견돼?","model":{"view":"secrets","option":["cross_pod","sightings"]},"expect":[["secrets","--cross-pod","--sightings"]]},
+    {"rephrases":18,"question":"토큰 하나가 여러 곳에서 쓰였는지 확인해줘","model":{"view":"secrets","option":["cross_pod","sightings"]},"expect":[["secrets","--cross-pod","--sightings"]]},
+    {"rephrases":19,"question":"git-scm-0 파드가 받은 http 요청 보여줘","model":{"view":"sessions","kind":"http"},"expect":[["sessions","--protocol","http","--pod","pod:git"]],"pod":"pod:git"},
+    {"rephrases":22,"question":"ledger-postgres-0 메모리 버퍼에서 SELECT 찾아줘","model":{"view":"buffers","query":"SELECT"},"expect":[["buffers","--search","SELECT","--pod","pod:postgres"]],"pod":"pod:postgres"},
+    {"rephrases":26,"question":"종료된 curl 프로세스 있어?","model":{"view":"processes","kind":"exited_slab","query":"curl"},"expect":[["processes","--lifecycle","exited_slab","--comm","curl"]]}
+  ],
+  "rs09": [
+    {"rephrases":1,"question":"진단 경고 뭐 있어?","model":{"view":"diagnostics"},"expect":[["diagnostics","--severity","warning"]]},
+    {"rephrases":2,"question":"BPF 필터 붙은 소켓 몇 개야?","model":{"view":"sockets","option":["filters"]},"expect":[["sockets","--filters"]]},
+    {"rephrases":2,"question":"패킷 필터 걸린 소켓 있어?","model":{"view":"sockets","option":["filters"]},"expect":[["sockets","--filters"]]},
+    {"rephrases":5,"question":"pkt-observer가 붙인 필터 내용 보여줘","model":{"view":"sockets","option":["filters"],"process":"pkt-observer"},"expect":[["sockets","--filters","--pid","4042","--node","node:w1"]],"processes":[["pkt-observer",4042,"node:w1"]]},
+    {"rephrases":4,"question":"pkt-observer 떠 있어?","model":{"view":"processes","query":"pkt-observer"},"expect":[["processes","--comm","pkt-observer"]]},
+    {"rephrases":11,"question":"pkt-observer가 열어둔 fd 목록","model":{"view":"open-files","process":"pkt-observer"},"expect":[["open-files","--pid","4042","--node","node:w1"]],"processes":[["pkt-observer",4042,"node:w1"]]},
+    {"rephrases":13,"question":"호스트 네트워크 네임스페이스 쓰는 파드 있어?","model":{"view":"namespaces","option":["host"]},"expect":[["namespaces","--host-only","--kind","net"]]},
+    {"rephrases":13,"question":"hostNetwork 켜진 파드?","model":{"view":"namespaces","option":["host"]},"expect":[["namespaces","--host-only","--kind","net"]]},
+    {"rephrases":14,"question":"203.0.113.66한테서 들어온 데이터 보여줘","model":{"view":"activities","kind":"receive","query":"203.0.113.66"},"expect":[["activities","--verb","receive","--object","203.0.113.66"]]},
+    {"rephrases":21,"question":"3306번 포트로 붙은 소켓","model":{"view":"sockets","query":"3306"},"expect":[["sockets","--port","3306"]]},
+    {"rephrases":21,"question":"mysql 포트(3306) 연결 보여줘","model":{"view":"sockets","query":"3306"},"expect":[["sockets","--port","3306"]]},
+    {"rephrases":23,"question":"DB 계정 비밀번호 나왔어?","model":{"view":"secrets","kind":"db_credential"},"expect":[["secrets","--kind","db_credential"]]},
+    {"rephrases":9,"question":"프로세스 이름 바꿔서 숨은 거 있어?","model":{"view":"drift","kind":"identity_mismatch"},"expect":[["drift","--kind","identity_mismatch"]]},
+    {"rephrases":25,"question":"아직 살아있는 pkt-observer 있어?","model":{"view":"processes","kind":"live","query":"pkt-observer"},"expect":[["processes","--lifecycle","live","--comm","pkt-observer"]]}
+  ]
+}

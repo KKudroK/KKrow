@@ -35,12 +35,25 @@ class ManualTests(unittest.TestCase):
             for option in options:
                 self.assertIn(option, manual.VIEW_MANUAL)
 
-    def test_router_and_tool_choice_share_one_prefix_with_both_manuals(self):
+    def test_router_uses_compact_guide_and_codeact_uses_detailed_manual(self):
         import inspect
         from agent.cells import query_codeact
-        from agent.router import _SYSTEM
-        for part in (manual.ROUTE_MANUAL, manual.VIEW_MANUAL, manual.PICK_RULES):
-            self.assertIn(part, _SYSTEM)
+        from agent.router import _PLAN_GUIDE, _SYSTEM
+        self.assertIn(manual.ROUTE_MANUAL, _SYSTEM)
+        self.assertIn(_PLAN_GUIDE, _SYSTEM)
+        # The fixed prefix stays under the size that ran on EC2 before 85c0378 (16,194 bytes).
+        from agent.router import Router
+        self.assertLess(sum(len(m["content"].encode()) for m in Router.prefix()), 16194)
+        for view in manual.VIEWS:
+            self.assertIn(view, _PLAN_GUIDE)
+        # Every kind and option reaches the router with its meaning, not as a bare name.
+        for kinds in manual.KINDS.values():
+            for kind in kinds:
+                self.assertIn(kind, _PLAN_GUIDE)
+        for view, options in manual.OPTION_WORDS.items():
+            for option in options:
+                self.assertRegex(_PLAN_GUIDE, rf"{option}=")
+        self.assertNotIn("ATT&CK", _SYSTEM)
         self.assertIn("VIEW_MANUAL", inspect.getsource(query_codeact.run))
 
     def test_the_need_choice_does_not_reuse_prompt_words(self):
@@ -52,7 +65,7 @@ class ManualTests(unittest.TestCase):
         self.assertNotIn("분석", request({"run_id": "r1", "focus": {}}))
 
     def test_commands_are_chosen_before_the_need(self):
-        self.assertEqual(list(schema()["properties"]), ["screens", "need"])
+        self.assertEqual(list(schema()["properties"])[:2], ["screens", "need"])
         self.assertEqual(schema()["required"], ["screens", "need"])
         self.assertEqual(schema()["properties"]["screens"]["maxItems"], manual.MAX_SCREENS)
 
@@ -83,15 +96,18 @@ class ManualTests(unittest.TestCase):
 
     def test_options_refer_to_the_current_question(self):
         cases = (
+            # 12-03: an option the question says nothing toward is dropped; a PID is never a port.
             ({"view": "sockets", "option": ["filters", "timewait"], "query": "4042"},
              "PID 4042의 소켓 목록 보여 줘", {"view": "sockets"}),
+            ({"view": "sockets", "option": ["filters"]}, "패킷 필터 걸린 소켓 있어?",
+             {"view": "sockets", "option": ["filters"]}),
             ({"view": "sockets", "option": ["unlinked"]},
              "3306 포트의 연결 보여 줘", {"view": "sockets", "query": "3306"}),
             ({"view": "pods"}, "페이지 캐시에 남은 삭제 파일 있어?",
              {"view": "files", "option": ["unlinked", "cached"]}),
-            ({"view": "sockets"}, "45.9.150.36 연결 흔적 아직 남아 있어?",
+            ({"view": "conntrack"}, "45.9.150.36 연결 흔적 아직 남아 있어?",
              {"view": "conntrack", "query": "45.9.150.36"}),
-            ({"view": "between"}, "같은 토큰이 여러 파드에 있어?",
+            ({"view": "summary"}, "같은 토큰이 여러 파드에 있어?",
              {"view": "secrets", "option": ["cross_pod", "sightings"]}),
             ({"view": "processes", "query": "mysql"}, "종료된 mysql 프로세스 있어?",
              {"view": "processes", "kind": "exited_slab", "query": "mysql"}),
@@ -100,6 +116,10 @@ class ManualTests(unittest.TestCase):
             with self.subTest(question=question):
                 parsed = parse_plan(json.dumps({"need": "show", "screens": [item]}))
                 self.assertEqual(ground(parsed, question)["screens"], [expected])
+        # A screen the question names through its condition is added next to the model's own.
+        parsed = parse_plan(json.dumps({"need": "show", "screens": [{"view": "between"}]}))
+        self.assertEqual(ground(parsed, "같은 토큰이 여러 파드에 있어?")["screens"],
+                         [{"view": "between"}, {"view": "secrets", "option": ["cross_pod", "sightings"]}])
 
     def test_cbpf_filter_owner_is_scoped_to_one_node_and_host_pid(self):
         for nodes in (["edge"], ["edge", "app"]):
@@ -115,7 +135,8 @@ class ManualTests(unittest.TestCase):
 
             agent = SimpleNamespace(call=call, state={"run_id": "r1", "focus": {},
                                                       "question": "pkt-observer에 붙은 cBPF 보여 줘"})
-            result = run(agent, RouteDecision("query", view="sockets", filters={"option": ["filters"]}))
+            result = run(agent, RouteDecision("query", view="sockets",
+                                              filters={"option": ["filters"], "process_comm": "pkt-observer"}))
             with self.subTest(nodes=nodes):
                 if len(nodes) == 1:
                     self.assertEqual(result["status"], "ok")

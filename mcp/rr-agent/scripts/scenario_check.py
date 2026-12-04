@@ -123,7 +123,6 @@ def rs04(t: dict) -> list[dict]:
                                                          ("경로가 가려지지 않음", lacks("[PATH]"))]},
         {"q": "공개 IOC 뭐 있어? 외부 조회 말고", "checks": [("run 전체를 훑음", has("훑은 결과(run 전체)")),
                                                        ("모델 없이", lambda text, agent: True)]},
-        {"q": "공격 기법 보여 줘", "checks": [("없어진 화면 안내", has("공격 기법(ATT&CK) 화면이 없어"))]},
         {"q": "수상한 프로세스가 뭐고 그게 어떤 변조 흔적이랑 이어지는지 엮어서 봐 줘",
          "checks": [("세션이 끝나지 않음", lambda text, agent: True)]},
         {"q": "분석 목록 보여 줘", "checks": [("앞 질문 뒤에도 계속 답함", has("분석 실행 목록"))]},
@@ -137,8 +136,6 @@ def rs01(t: dict) -> list[dict]:
     lacks = lambda *parts: (lambda text, agent: not any(p in text for p in parts))  # noqa: E731
     return [
         {"q": "파드 목록 보여 줘", "before": "/pod", "checks": [("파드 수", has(f"파드 {t['pods']}개"))]},
-        {"q": "공격 기법 보여 줘", "checks": [("없어진 화면 안내", has("공격 기법(ATT&CK) 화면이 없어")),
-                                       ("행위 화면", has("■ 행위"))]},
         {"q": "bioset으로 위장한 프로세스 있어?", "checks": [("irc_bioset", has("irc_bioset"))]},
         {"q": "ld.so.preload 흔적 보여 줘", "checks": [("libprocesshider.so", has("libprocesshider.so"))]},
         {"q": "stratum-mock 파드가 누구랑 통신했어?", "checks": [("api-gateway 상대", has("api-gateway")),

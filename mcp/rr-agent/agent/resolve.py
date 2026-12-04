@@ -232,6 +232,27 @@ def pod_scope(agent, view=None, *, run_id=None, options=(), whole_run=False):
     return pod, {"pod": label, "pinned": pinned}
 
 
+def code_candidate_selection(state, question):
+    """A short reply to an outstanding prompt can only pick a displayed function."""
+    memo_state = state.get("memo") or {}
+    asked = memo_state.get("asked") or {}
+    if asked.get("kind") != "code_unit" or not state.get("run_id") or asked.get("run_id") != state["run_id"]:
+        return None
+    ref = re.fullmatch(r"#([1-9][0-9]?)(?:\s*(?:로|으로|요))?|([1-9][0-9]?)\s*번(?:\s*(?:으로|요))?", question)
+    pid = re.fullmatch(r"(?:pid\s*)?([1-9][0-9]{0,9})(?:\s*(?:로|으로|요))?", question, re.I)
+    if not ref and not pid:
+        return None
+    candidates = []
+    for item in memo_state.get("items", []):
+        target = item.get("target") or {}
+        if (not isinstance(target.get("code_unit"), str) or not target["code_unit"]
+                or not isinstance(target.get("node"), str) or not target["node"] or type(target.get("pid")) is not int):
+            continue
+        if (ref and item.get("ref") == "#" + (ref[1] or ref[2])) or (pid and target["pid"] == int(pid[1])):
+            candidates.append(item["ref"])
+    return candidates[0] if len(candidates) == 1 else ""
+
+
 def resolve(agent, decision):
     """Return (decision, early_result). early_result ends the turn before any cell."""
     if decision.scope != "project":

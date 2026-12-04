@@ -11,6 +11,15 @@ class OfflineScenarioPlans(unittest.TestCase):
         failures = [(row["set"], row["n"], row["checks"]) for row in report["rows"] if not row["passed"]]
         self.assertFalse(failures)
 
+    def test_45_rephrased_questions_keep_the_planned_conditions(self):
+        # 12-03: the same intents in other words. Before, code dropped a correct
+        # kind or option the model chose in 24 of these 45 questions.
+        report = evaluate(rephrased=True)
+        self.assertEqual(report["total"], 45)
+        failures = [(row["set"], row["n"], row["question"], row["checks"][0]["displayed_commands"])
+                    for row in report["rows"] if not row["passed"]]
+        self.assertFalse(failures)
+
     def test_baseline_replay_is_one_question_and_three_command_checks(self):
         report = evaluate("rs07", only=[4])
         self.assertEqual((report["passed"], report["total"]), (1, 1))

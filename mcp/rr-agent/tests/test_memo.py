@@ -59,7 +59,7 @@ class Service:
 
 
 class Model:
-    """Router answers first; any later call (answer node) gets an unusable reply."""
+    """Return scripted router and picker JSON, and no usable prose."""
     def __init__(self, *routes):
         self.routes = list(routes)
         self.messages = []
@@ -183,14 +183,17 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(self.model.messages, [])
 
     def test_ref_points_at_the_previous_screen_item(self):
-        agent = self.agent(decision(view="drift"),
-                           decision(mode="codeact", view="none", refs=["#2"], understood="#2 python3가 한 일"))
+        agent = self.agent(decision(view="drift"), self.plan(),
+                           decision(mode="codeact", view="none", refs=["#2"], understood="#2 python3가 한 일"),
+                           self.plan("investigate", {"view": "drift"}, {"view": "timeline"}))
         agent.handle("/use w1-final")
         agent.handle("변조 흔적 보여 줘")
-        agent.offline = True  # stop at the CodeAct cell; resolve has already run
-        agent.handle("두 번째 거 왜 그런지 파 봐")
+        with patch("agent.cells.query_codeact.run") as codeact:
+            agent.handle("두 번째 거 왜 그런지 파 봐")
+        codeact.assert_not_called()
         self.assertEqual(agent.state["focus"], {})
         self.assertEqual(agent.targets["pod"]["uid"], "uid-billing")
+        self.assertEqual(self.service.calls[-1][1]["pod"], "uid-billing")
         self.assertEqual(agent.state["memo"]["last_pod"]["label"], "lab/billing")
         self.assertEqual(agent.targets["evidence_ids"], [E1])
         self.assertEqual(agent.targets["items"][0]["label"].split()[0], "drift:51")
@@ -209,14 +212,15 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(self.tools(), [])
 
     def test_run_prefix_selects_the_run_and_its_case(self):
-        agent = self.agent(decision(view="summary", mentions={"run": "14101d46"}))
+        agent = self.agent(decision(view="summary", mentions={"run": "14101d46"}),
+                           self.plan("show", {"view": "summary"}))
         result = agent.handle("run 14101d46 요약")
         self.assertEqual(agent.state["run_id"], "14101d46-27ba-4ce4-94af-743d767e8bdc")
         self.assertEqual(agent.state["case_id"], "k3s-falco")
         self.assertIn("이름 확인: '14101d46' → 14101d46-27ba-4ce4-94af-743d767e8bdc", result["message"])
 
     def test_pod_name_is_matched_against_the_runs_pods(self):
-        agent = self.agent(decision(view="between", mentions={"pod": "billing"}))
+        agent = self.agent(decision(view="between", mentions={"pod": "billing"}), self.plan("show", {"view": "between"}))
         agent.handle("/use w1-final")
         agent.handle("billing 통신 보여 줘")
         self.assertEqual(agent.state["focus"], {})
@@ -225,17 +229,20 @@ class ResolveTests(unittest.TestCase):
                                                                  "offset": 0, "pod": "uid-billing"}))
 
     def test_pod_command_without_a_name_clears_the_pod(self):
-        agent = self.agent(decision(view="between", mentions={"pod": "billing"}))
+        agent = self.agent(decision(view="between", mentions={"pod": "billing"}), self.plan("show", {"view": "between"}))
         agent.handle("/use w1-final")
+        self.assertEqual(len(self.model.messages), 0)
         agent.handle("billing 통신 보여 줘")
         self.assertEqual(agent.handle("/pod")["message"], "파드 선택을 풀었습니다. 이제 run 전체를 봅니다.")
+        self.assertEqual(len(self.model.messages), 2)
         self.assertEqual(agent.state["focus"], {})
         self.assertNotIn("last_pod", agent.state["memo"])
 
     def test_same_name_pods_pick_the_one_with_dumps_by_uid(self):
         # 11-29 EC2: t1190-victim was a dead pod and a target pod; the ask-back
         # listed the same name twice and could not be answered.
-        agent = self.agent(decision(view="between", mentions={"pod": "t1190-victim"}))
+        agent = self.agent(decision(view="between", mentions={"pod": "t1190-victim"}),
+                           self.plan("show", {"view": "between"}))
         self.service.pods = [{"uid": "uid-target", "label": "attack-lab/t1190-victim", "state": "target", "dumps": 3, "live": 2},
                              {"uid": "uid-dead", "label": "attack-lab/t1190-victim", "state": "dead", "dumps": 0, "live": 0}]
         agent.handle("/use w1-final")
@@ -305,16 +312,41 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(agent.state["memo"]["last"]["view"], "drift+pods")
         self.assertIn("[직전 처리] query · 고정 · 변조 흔적+파드", memo.build(agent.state))
 
-    def test_analysis_goes_to_codeact_and_a_broken_plan_too(self):
-        for plan in (self.plan("investigate", {"view": "drift"}, {"view": "timeline"}), '{"need":"show","screens":[{"view":"memory"}]}'):
+    def test_multi_screen_investigation_reaches_evidence_stage_before_codeact(self):
+        plan = self.plan("investigate", {"view": "drift"}, {"view": "timeline"})
+        agent = self.agent(decision(view="none"), plan)
+        agent.handle("/use w1-final")
+        with (patch("agent.cells.query_codeact.run") as codeact,
+              patch("agent.query_answer.respond", return_value={"status": "ok", "message": "조사 근거"}) as respond):
+            agent.handle("제일 위험한 게 뭐야?")
+        codeact.assert_not_called()
+        respond.assert_called_once()
+        self.assertTrue(callable(respond.call_args.kwargs["codeact"]))
+        self.assertEqual(agent.query_plan["mode"], "evidence")
+        self.assertEqual(agent.state["memo"]["last"]["mode"], "evidence")
+
+    def test_invalid_picker_plan_asks_back_without_running_tools_or_codeact(self):
+        for plan in ("not JSON", '{"need":"investigate","screens":[{"view":"memory"}]}',
+                     '{"need":"investigate","screens":[]}'):
             with self.subTest(plan=plan):
-                agent = self.agent(decision(view="none"), plan)
+                agent = self.agent(decision(mode="codeact", view="summary"), plan)
                 agent.handle("/use w1-final")
-                with patch("agent.cells.query_codeact.run", return_value={"status": "ok", "message": "조사함"}) as codeact:
-                    agent.handle("제일 위험한 게 뭐야?")
-                self.assertEqual(codeact.call_count, 1)
-                self.assertEqual(agent.query_plan["mode"], "codeact")
-                self.assertEqual(agent.state["memo"]["last"]["mode"], "codeact")
+                with patch("agent.cells.query_codeact.run") as codeact:
+                    result = agent.handle("제일 위험한 게 뭐야?")
+                codeact.assert_not_called()
+                self.assertEqual(result["status"], "clarification")
+                self.assertEqual(len(self.model.messages), 2)
+                self.assertEqual(self.tools(), [])
+
+    def test_legacy_query_fields_do_not_skip_picker_or_force_codeact(self):
+        agent = self.agent(decision(mode="codeact", view="summary"), self.plan("investigate", {"view": "drift"}))
+        agent.handle("/use w1-final")
+        with patch("agent.cells.query_codeact.run") as codeact:
+            result = agent.handle("변조 흔적 보여 줘")
+        codeact.assert_not_called()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(self.tool_choices()), 1)
+        self.assertEqual(self.service.calls[-1][1]["view"], "drift")
 
     def test_screens_reach_codeact_as_its_starting_hint(self):
         from agent.cells.query_codeact import _task
@@ -335,7 +367,8 @@ class ResolveTests(unittest.TestCase):
         self.assertNotIn("pod", [args.get("view") for name, args in self.service.calls if name == "get_result"])
 
     def test_pointed_items_reach_the_tool_choice(self):
-        agent = self.agent(decision(view="drift"), decision(view="none", refs=["#2"], understood="#2 python3 상세"),
+        agent = self.agent(decision(view="drift"), self.plan(),
+                           decision(view="none", refs=["#2"], understood="#2 python3 상세"),
                            self.plan("show", {"view": "pod", "section": "tree"}))
         agent.handle("/use w1-final")
         agent.handle("변조 흔적 보여 줘")
@@ -362,7 +395,7 @@ class ResolveTests(unittest.TestCase):
         # 2026-11-29 on EC2: the router copied the current run, cut to 40
         # characters by the memo, into mentions.run; every question was asked back.
         cut = self.LONG_RUN[:39] + "…"
-        agent = self.agent(decision(view="summary", mentions={"run": cut}))
+        agent = self.agent(decision(view="summary", mentions={"run": cut}), self.plan("show", {"view": "summary"}))
         agent.handle("/use " + self.LONG_RUN)
         result = agent.handle("전체적으로 분석 결과 어때")
         self.assertNotEqual(result["status"], "clarification")

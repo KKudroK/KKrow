@@ -341,7 +341,77 @@ def status_label(status) -> str:
     return _status(status)
 
 
-def render_result(result: dict) -> str | None:
+_FINDING_LABELS = {
+    "tcp_socket": "TCP 소켓 기록",
+    "tcp_conntrack": "TCP 연결 추적 기록",
+    "http_request": "복원된 HTTP 요청",
+    "send_activity": "전송 행위",
+    "file_trace": "파일 흔적",
+    "file_read": "읽기 행위",
+    "file_write": "쓰기 행위",
+}
+_FINDING_LIMITS = {
+    "incomplete": "일부 범위만 확인 · 전체 건수 미확인",
+    "scope_unresolved": "조회 범위를 확정할 수 없어 미조회",
+    "scope_mismatch": "요청한 조회 범위와 근거가 일치하지 않습니다.",
+    "not_run": "미조회",
+    "failed": "조회 실패",
+    "unverified": "근거 미확인",
+}
+
+
+def _render_findings(findings):
+    from .screens import TITLES, UNITS
+
+    roles = {item["role"] for item in findings}
+    cross_run = len({item["run_id"] for item in findings}) > 1
+    # Lead with the observed TCP trail. The per-view screens and row numbering
+    # retain execution order, and the socket and conntrack counts remain separate.
+    ordered = sorted(findings, key=lambda item: not (
+        item["role"] == "tcp_conntrack" and item["state"] in ("observed", "lower_bound")))
+    lines = []
+    for item in ordered:
+        role, view, state = item["role"], item["view"], item["state"]
+        label = _FINDING_LABELS.get(role) or TITLES.get(view, "조회 결과")
+        if cross_run:
+            label += f" ({_name(item['run_id'])})"
+        unit = UNITS.get(view, "건") if role == "view" else "건"
+        if state == "observed":
+            line = f"{label} {item['count']}{unit} 확인"
+        elif state == "empty":
+            line = f"{label} · 해당 조회 범위에서 0{unit}"
+        elif state == "lower_bound":
+            line = f"{label} · 조회한 범위에서 {item['count']}{unit} 확인 · 전체 건수 미확인"
+        else:
+            line = f"{label} · {_FINDING_LIMITS[state]}"
+        evidence_id = item.get("evidence_id")
+        lines.append(f"{line} [{evidence_id}]" if isinstance(evidence_id, str) and _EVIDENCE.fullmatch(evidence_id) else line)
+    if {"http_request", "send_activity"} <= roles and any(
+        item["view"] in ("sockets", "conntrack") for item in findings
+    ):
+        send_observed = any(item["role"] == "send_activity" and item["state"] in ("observed", "lower_bound")
+                            for item in findings)
+        lines.append("데이터 전송 성공 여부는 이 근거만으로 판단할 수 없습니다." if send_observed
+                     else "데이터 전송 여부는 이 근거만으로 판단할 수 없습니다.")
+    return "\n".join(lines)
+
+
+def render_result(result: dict, *, detail_notes=()) -> str | None:
+    if isinstance(result, dict) and result.get("status") in ("ok", "limited") and result.get("answer_findings"):
+        summary = _render_findings(result["answer_findings"])
+        details = _render_result_details({**result, "message": None})
+        notes = [*detail_notes]
+        if result.get("message"):
+            notes.append(str(result["message"]))
+        if details:
+            notes.append(details)
+        elif result.get("notes"):
+            notes.extend(note for note in result["notes"] if isinstance(note, str))
+        return "\n\n".join([summary, "\n".join(notes)]) if notes else summary
+    return _render_result_details(result)
+
+
+def _render_result_details(result: dict) -> str | None:
     """Return a human view for known shapes; leave existing messages/approvals alone."""
     if not isinstance(result, dict) or result.get("message") or result.get("status") == "approval_required":
         return None

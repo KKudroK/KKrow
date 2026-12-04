@@ -129,7 +129,7 @@ def main():
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--data-root", type=Path, default=Path("/data/rr-agent"))
     parser.add_argument("--rrudrok", default="rrudrok")
-    parser.add_argument("--model", default="qwen3:0.6b")
+    parser.add_argument("--model", default="gpt-oss:20b")
     parser.add_argument("--require-ready", action="store_true")
     args = parser.parse_args()
     report = inventory(args.source.resolve(), args.data_root, args.rrudrok, args.model)
