@@ -36,61 +36,68 @@ pub struct AnalysisReader {
     pub(crate) root_dir: PathBuf,
 }
 
+pub(crate) fn catalog_paths(dir_or_db: &Path) -> Result<(PathBuf, PathBuf)> {
+    let (db_path, root_dir) = if dir_or_db.is_file() {
+        let root = dir_or_db
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        (dir_or_db.to_path_buf(), root)
+    } else {
+        (dir_or_db.join("analysis.db"), dir_or_db.to_path_buf())
+    };
+    if !db_path.exists() {
+        bail!(
+            "Catalog database not found at {} (expected a Schema v13 analysis.db)",
+            db_path.display()
+        );
+    }
+    Ok((db_path, root_dir))
+}
+
+pub(crate) fn validate_completed_catalog(conn: &Connection, db_path: &Path) -> Result<()> {
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .context("Failed to read PRAGMA user_version")?;
+    if user_version != SCHEMA_VERSION {
+        bail!(
+            "Catalog schema v{user_version} is not supported; re-run `rrudrok analyze` to produce a v{SCHEMA_VERSION} catalog"
+        );
+    }
+
+    let run_state: Option<(String, String)> = conn
+        .query_row(
+            "SELECT run_id, view_state FROM analysis_runs ORDER BY started_at DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .context("Failed to verify analysis_runs.view_state")?;
+    let Some((run_id, view_state)) = run_state else {
+        bail!(
+            "Catalog at {} has no analysis_runs metadata row; re-run `rrudrok analyze`",
+            db_path.display()
+        );
+    };
+    if view_state != "complete" {
+        bail!(
+            "Catalog run '{run_id}' has view_state='{view_state}' (expected 'complete'); re-run `rrudrok analyze`"
+        );
+    }
+    Ok(())
+}
+
 impl AnalysisReader {
     /// Open a Schema v13 analysis directory (containing `analysis.db`) or a direct `.db` file path.
     pub fn open(dir_or_db: &Path) -> Result<Self> {
-        let (db_path, root_dir) = if dir_or_db.is_file() {
-            let root = dir_or_db
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            (dir_or_db.to_path_buf(), root)
-        } else {
-            let db = dir_or_db.join("analysis.db");
-            (db, dir_or_db.to_path_buf())
-        };
-        if !db_path.exists() {
-            bail!(
-                "Catalog database not found at {} (expected a Schema v13 analysis.db)",
-                db_path.display()
-            );
-        }
-
+        let (db_path, root_dir) = catalog_paths(dir_or_db)?;
         let conn = Connection::open_with_flags(
             &db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("Failed to open {} read-only", db_path.display()))?;
         conn.execute_batch("PRAGMA query_only = ON;")?;
-
-        let user_version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .context("Failed to read PRAGMA user_version")?;
-        if user_version != SCHEMA_VERSION {
-            bail!(
-                "Catalog schema v{user_version} is not supported; re-run `rrudrok analyze` to produce a v{SCHEMA_VERSION} catalog"
-            );
-        }
-
-        let run_state: Option<(String, String)> = conn
-            .query_row(
-                "SELECT run_id, view_state FROM analysis_runs ORDER BY started_at DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .context("Failed to verify analysis_runs.view_state")?;
-        let Some((run_id, view_state)) = run_state else {
-            bail!(
-                "Catalog at {} has no analysis_runs metadata row; re-run `rrudrok analyze`",
-                db_path.display()
-            );
-        };
-        if view_state != "complete" {
-            bail!(
-                "Catalog run '{run_id}' has view_state='{view_state}' (expected 'complete'); re-run `rrudrok analyze`"
-            );
-        }
+        validate_completed_catalog(&conn, &db_path)?;
 
         Ok(Self {
             conn,

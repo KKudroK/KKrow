@@ -5,7 +5,7 @@ use crate::{show::StructuredCliError, workspace};
 use anyhow::Result;
 use clap::error::ErrorKind;
 use clap::{Args, Subcommand};
-use rrudrok_storage::{ioc::read_candidates, AnalysisReader};
+use rrudrok_storage::ioc::IocStore;
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -22,7 +22,7 @@ pub(crate) struct IocArgs {
 
 #[derive(Subcommand)]
 enum IocCommand {
-    /// Validate the analysis result for a VirusTotal lookup
+    /// Prepare the selected analysis result for a VirusTotal lookup
     Search {
         /// Analysis result directory or analysis.db file
         #[arg(short, long)]
@@ -54,14 +54,16 @@ pub(crate) fn run(args: IocArgs, json: bool, quiet: bool) -> Result<()> {
     match args.command {
         Some(IocCommand::Search { out }) => {
             let selected = workspace::resolve_output(out.as_deref())?;
-            let reader = AnalysisReader::open(&selected)?;
-            let count = read_candidates(reader.connection())?.len();
+            let store = IocStore::open_for_search(&selected)?;
+            let pending = store.pending_candidates()?;
             Err(StructuredCliError {
                 code: "ioc_search_unavailable",
                 message: "VirusTotal lookup is not available in this build.".into(),
                 hint: Some(format!(
-                    "Selected database: {} ({count} network IoC candidates)",
-                    reader.db_path().display()
+                    "Selected database: {} ({} network IoC candidates pending, {} already saved)",
+                    store.db_path().display(),
+                    pending.candidates.len(),
+                    pending.already_saved
                 )),
             }
             .into())

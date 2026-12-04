@@ -1,5 +1,9 @@
 //! Read observed network indicators and prepare distinct reputation lookup targets.
 
+mod store;
+
+pub use store::{IocReputation, IocStore, PendingCandidates};
+
 use anyhow::Result;
 use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
 use rusqlite::Connection;
