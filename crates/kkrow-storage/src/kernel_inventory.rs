@@ -963,18 +963,12 @@ pub(crate) fn save_kernel_structures_v13(
         saved_count += 1;
     }
 
-    if omitted_count > 0 {
-        db.execute(
-            "INSERT INTO coverage(node_id, subsystem, scope_kind, item_count, capped, limit_value, omitted_count, status, note)
-             VALUES (?1, 'kernel_structures', 'isf_structs', ?2, 1, ?3, ?4, 'capped', 'Kernel structure inventory cap reached')",
-            params![
-                node_id,
-                saved_count as i64,
-                MAX_KERNEL_STRUCTURES as i64,
-                omitted_count as i64,
-            ],
-        )?;
-    }
+    db.execute(
+        "INSERT INTO coverage(node_id, subsystem, scope_kind, item_count, capped, limit_value, omitted_count, status, note)
+         VALUES (?1, 'kernel_structures', 'isf_structs', ?2, ?3, ?4, ?5, ?6, 'Counts are kernel structures')",
+        params![node_id, saved_count as i64, omitted_count > 0, MAX_KERNEL_STRUCTURES as i64,
+                omitted_count as i64, if omitted_count > 0 { "capped" } else { "complete_for_policy" }],
+    )?;
 
     // Store page-cache file extents directly into `file_extents` + `content_blobs`.
     save_file_extents_v13(db, blobs, node_id, report)?;

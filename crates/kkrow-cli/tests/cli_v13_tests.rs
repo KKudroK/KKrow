@@ -31,6 +31,47 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_kkrow")
 }
 
+fn show_json(dir: &Path, args: &[&str]) -> Value {
+    let out = Command::new(bin())
+        .env_remove("KKROW_JSON_PROFILE")
+        .env_remove("RRUDROK_JSON_PROFILE")
+        .args(["show", "--json", "-o"])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn coverage_exposes_complete_zero_count_collectors_without_marking_them_capped() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    for (subsystem, scope, limit) in [
+        ("kernel_fds", "live_processes", 65536),
+        ("kernel_threads", "live_processes", 16384),
+        ("kernel_pipes", "pipe_ring_buffers", 16777216),
+        ("kernel_structures", "isf_structs", 8192),
+    ] {
+        db.execute("INSERT INTO coverage(node_id,subsystem,scope_kind,item_count,capped,limit_value,omitted_count,status)
+                    VALUES ('node:w1',?1,?2,0,0,?3,0,'complete_for_policy')", params![subsystem,scope,limit]).unwrap();
+        let page = show_json(dir.path(), &["coverage", "--subsystem", subsystem]);
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"][0]["limit_value"], limit);
+        assert_eq!(page["items"][0]["status"], "complete_for_policy");
+    }
+    assert_eq!(
+        show_json(dir.path(), &["coverage", "--capped-only"])["total"],
+        0
+    );
+}
+
 #[test]
 fn ioc_key_rejects_visible_values_and_conflicting_commands() {
     let dir = TempDir::new().unwrap();

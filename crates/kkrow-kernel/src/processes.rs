@@ -25,7 +25,35 @@ pub struct CoverageRecord {
     pub status: String,
     pub observed_count: i64,
     pub skipped_count: i64,
+    #[serde(default)]
+    pub limit_value: Option<i64>,
     pub reason: String,
+}
+
+impl CoverageRecord {
+    fn budget(
+        scope: &str,
+        subject: &str,
+        observed: usize,
+        skipped: i64,
+        limit: usize,
+        units: &str,
+    ) -> Self {
+        Self {
+            scope: scope.into(),
+            subject: subject.into(),
+            status: if skipped > 0 {
+                "budget_exceeded"
+            } else {
+                "complete_for_policy"
+            }
+            .into(),
+            observed_count: observed as i64,
+            skipped_count: skipped,
+            limit_value: Some(limit as i64),
+            reason: units.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -813,26 +841,22 @@ pub fn scan_processes(
 
     // Collect pipe metadata & full ring buffers across ALL observed live processes.
     let pipes = collect_all_pipe_buffers(kernel, &fds, &mut syscall_buffers, &mut coverage);
-    if skipped_fd_procs > 0 {
-        coverage.push(CoverageRecord {
-            scope: "kernel_fds".to_string(),
-            subject: "live_processes".to_string(),
-            status: "budget_exceeded".to_string(),
-            observed_count: fds.len() as i64,
-            skipped_count: skipped_fd_procs,
-            reason: format!("MAX_TOTAL_LIVE_FDS={MAX_TOTAL_LIVE_FDS}"),
-        });
-    }
-    if skipped_thread_procs > 0 {
-        coverage.push(CoverageRecord {
-            scope: "kernel_threads".to_string(),
-            subject: "live_processes".to_string(),
-            status: "budget_exceeded".to_string(),
-            observed_count: threads.len() as i64,
-            skipped_count: skipped_thread_procs,
-            reason: format!("MAX_TOTAL_LIVE_THREADS={MAX_TOTAL_LIVE_THREADS}"),
-        });
-    }
+    coverage.push(CoverageRecord::budget(
+        "kernel_fds",
+        "live_processes",
+        fds.len(),
+        skipped_fd_procs,
+        MAX_TOTAL_LIVE_FDS,
+        "Observed FDs; omitted processes",
+    ));
+    coverage.push(CoverageRecord::budget(
+        "kernel_threads",
+        "live_processes",
+        threads.len(),
+        skipped_thread_procs,
+        MAX_TOTAL_LIVE_THREADS,
+        "Observed threads; omitted processes",
+    ));
 
     finalize_process_lineage(&mut processes);
 
@@ -2051,13 +2075,35 @@ fn collect_all_pipe_buffers(
     out_syscall_bufs: &mut Vec<KernelSyscallBufferRecord>,
     coverage: &mut Vec<CoverageRecord>,
 ) -> Vec<KernelPipeRecord> {
-    let f_priv_off = match kernel.isf.field_offset("file", "private_data") {
-        Some(o) => o,
-        None => return Vec::new(),
+    const MAX_TOTAL_PIPE_BYTES: usize = 16 * 1024 * 1024;
+    let pipe_coverage = |count, truncated| {
+        CoverageRecord::budget(
+            "kernel_pipes",
+            "pipe_ring_buffers",
+            count,
+            truncated,
+            MAX_TOTAL_PIPE_BYTES,
+            "Observed pipes; omitted count is pipe rings truncated by the byte budget",
+        )
     };
-    let head_off = match kernel.isf.field_offset("pipe_inode_info", "head") {
-        Some(o) => o,
-        None => return Vec::new(),
+    let mut required_offset = |ty, field| {
+        let offset = kernel.isf.field_offset(ty, field);
+        if offset.is_none() {
+            let mut record = pipe_coverage(0, 0);
+            record.status = "missing_kernel_field".into();
+            record.reason = format!("Missing {ty}.{field}");
+            coverage.push(record);
+        }
+        offset
+    };
+    let Some(f_priv_off) = required_offset("file", "private_data") else {
+        return Vec::new();
+    };
+    let Some(head_off) = required_offset("pipe_inode_info", "head") else {
+        return Vec::new();
+    };
+    let Some(bufs_off) = required_offset("pipe_inode_info", "bufs") else {
+        return Vec::new();
     };
     let tail_off = kernel
         .isf
@@ -2070,10 +2116,6 @@ fn collect_all_pipe_buffers(
     let readers_off = kernel.isf.field_offset("pipe_inode_info", "readers");
     let writers_off = kernel.isf.field_offset("pipe_inode_info", "writers");
     let files_off = kernel.isf.field_offset("pipe_inode_info", "files");
-    let bufs_off = match kernel.isf.field_offset("pipe_inode_info", "bufs") {
-        Some(o) => o,
-        None => return Vec::new(),
-    };
     let pbuf_size = kernel.isf.type_size("pipe_buffer").unwrap_or(40);
     let pb_page_off = kernel.isf.field_offset("pipe_buffer", "page").unwrap_or(0);
     let pb_off_off = kernel
@@ -2085,7 +2127,6 @@ fn collect_all_pipe_buffers(
     let mask = (1u64 << 57) - 1;
 
     const MAX_BYTES_PER_PIPE: usize = 1024 * 1024;
-    const MAX_TOTAL_PIPE_BYTES: usize = 16 * 1024 * 1024;
 
     let mut pipes_by_va: HashMap<u64, KernelPipeRecord> = HashMap::new();
     let mut total_pipe_bytes = 0usize;
@@ -2150,16 +2191,21 @@ fn collect_all_pipe_buffers(
                         } else {
                             &mut residual
                         };
-                        let avail = MAX_BYTES_PER_PIPE
+                        let wanted = MAX_BYTES_PER_PIPE
                             .saturating_sub(target_vec.len())
-                            .min(MAX_TOTAL_PIPE_BYTES.saturating_sub(total_pipe_bytes))
                             .min(len as usize);
+                        let avail =
+                            wanted.min(MAX_TOTAL_PIPE_BYTES.saturating_sub(total_pipe_bytes));
                         if avail == 0 {
                             continue;
                         }
                         if let Ok(bytes) = kernel.case.read_physical(phys, avail) {
                             total_pipe_bytes += bytes.len();
                             target_vec.extend_from_slice(&bytes);
+                            if avail < wanted && total_pipe_bytes == MAX_TOTAL_PIPE_BYTES {
+                                budget_truncated += 1;
+                                break;
+                            }
                         }
                     }
                 }
@@ -2211,16 +2257,7 @@ fn collect_all_pipe_buffers(
         }
     }
 
-    if budget_truncated > 0 {
-        coverage.push(CoverageRecord {
-            scope: "kernel_pipes".to_string(),
-            subject: "pipe_ring_buffers".to_string(),
-            status: "budget_exceeded".to_string(),
-            observed_count: pipes_by_va.len() as i64,
-            skipped_count: budget_truncated,
-            reason: format!("MAX_TOTAL_PIPE_BYTES={MAX_TOTAL_PIPE_BYTES}"),
-        });
-    }
+    coverage.push(pipe_coverage(pipes_by_va.len(), budget_truncated));
 
     let mut pipes: Vec<KernelPipeRecord> = pipes_by_va.into_values().collect();
     pipes.sort_by(|a, b| a.pipe_inode_addr.cmp(&b.pipe_inode_addr));
@@ -2707,5 +2744,34 @@ mod tests {
             parse_sockaddr_bytes(&unix_abs).as_deref(),
             Some("unix:@service")
         );
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::CoverageRecord;
+
+    #[test]
+    fn budget_status_tracks_actual_omissions_including_empty_scans() {
+        for (observed, skipped, status) in [
+            (0, 0, "complete_for_policy"),
+            (42, 0, "complete_for_policy"),
+            (65536, 2, "budget_exceeded"),
+        ] {
+            let row = CoverageRecord::budget(
+                "kernel_fds",
+                "live_processes",
+                observed,
+                skipped,
+                65536,
+                "FDs / processes",
+            );
+            assert_eq!(row.status, status);
+            assert_eq!(row.limit_value, Some(65536));
+            assert_eq!(
+                (row.observed_count, row.skipped_count),
+                (observed as i64, skipped)
+            );
+        }
     }
 }
