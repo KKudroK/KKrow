@@ -1216,6 +1216,8 @@ impl AnalysisReader {
                                 recovered_bytes: r.get(10)?,
                                 size_bytes: r.get(11)?,
                                 hash_coverage: r.get(12)?,
+                                lookup_target: None,
+                                reputation: None,
                             })
                         },
                     )

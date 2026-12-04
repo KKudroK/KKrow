@@ -7,12 +7,16 @@
 use super::{
     append_limit_offset, opt_addr_hex, opt_sha_hex, parse_json_or_empty_arr,
     parse_json_or_empty_obj, parse_opt_json, push_in_clause, ActivityEvidenceView, ActivityView,
-    AnalysisReader, DriftFileView, IndicatorView, Page, PeerRelationView, PodDossierView, PodView,
-    QueryFilter, ReplicaDifferenceView, SecretSightingView, SecretView, SessionView,
-    TimelineEntryView, DEFAULT_READER_LIMIT,
+    AnalysisReader, DriftFileView, IndicatorLookupTarget, IndicatorView, Page, PeerRelationView,
+    PodDossierView, PodView, QueryFilter, ReplicaDifferenceView, SecretSightingView, SecretView,
+    SessionView, TimelineEntryView, DEFAULT_READER_LIMIT,
 };
+use crate::ioc::{normalize_candidate, reputation_table_exists, IocReputation};
 use anyhow::{bail, Result};
-use rusqlite::{params, params_from_iter, types::Value as SqlVal};
+use rusqlite::{
+    params, params_from_iter,
+    types::{Type, Value as SqlVal},
+};
 
 fn select_dossier_pod(mut observations: Vec<PodView>, selector: &str) -> Result<PodView> {
     let selector = selector.trim();
@@ -663,43 +667,94 @@ impl AnalysisReader {
     ) -> Result<Page<IndicatorView>> {
         let node_ids = self.scope_nodes(filter)?;
         let pod_uids = self.scope_pods(filter, node_ids.as_deref())?;
-        let mut where_sql = String::from("FROM indicators WHERE 1=1");
+        let has_reputation = reputation_table_exists(&self.conn)?;
+        let include_url_hosts = kind.is_some_and(|kind| {
+            kind.eq_ignore_ascii_case("ip") || kind.eq_ignore_ascii_case("domain")
+        });
+        let lookup_kind = "rrudrok_ioc_part(i.indicator_kind, i.indicator_value, 0)";
+        let lookup_value = "rrudrok_ioc_part(i.indicator_kind, i.indicator_value, 1)";
+
+        let mut where_sql = String::from("WHERE 1=1");
         let mut params: Vec<SqlVal> = Vec::new();
-        if let Some(ref nodes) = node_ids {
-            push_in_clause(&mut where_sql, &mut params, " AND node_id", nodes);
+        if let Some(nodes) = node_ids.as_deref() {
+            push_in_clause(&mut where_sql, &mut params, " AND i.node_id", nodes);
         }
-        if let Some(ref pods) = pod_uids {
-            push_in_clause(&mut where_sql, &mut params, " AND pod_uid", pods);
+        if let Some(pods) = pod_uids.as_deref() {
+            push_in_clause(&mut where_sql, &mut params, " AND i.pod_uid", pods);
         }
         if let Some(pid) = filter.pid {
-            where_sql.push_str(" AND host_pid = ?");
+            where_sql.push_str(" AND i.host_pid = ?");
             params.push(SqlVal::from(pid));
         }
         if let Some(k) = kind {
-            where_sql.push_str(" AND lower(indicator_kind) = lower(?)");
+            if include_url_hosts {
+                where_sql.push_str(&format!(
+                    " AND (lower(i.indicator_kind) = lower(?) OR
+                        CASE WHEN i.indicator_kind = 'url' THEN {lookup_kind} = lower(?) END)"
+                ));
+                params.push(SqlVal::from(k.to_owned()));
+            } else {
+                where_sql.push_str(" AND lower(i.indicator_kind) = lower(?)");
+            }
             params.push(SqlVal::from(k.to_string()));
         }
         if let Some(v) = value {
-            where_sql.push_str(" AND lower(indicator_value) LIKE '%' || lower(?) || '%'");
+            where_sql.push_str(" AND lower(i.indicator_value) LIKE '%' || lower(?) || '%'");
             params.push(SqlVal::from(v.to_string()));
         }
-        let total = self.count_rows(&where_sql, &params)?;
+        // Each normalized key matches at most one reputation row, so counting
+        // observations alone gives the same total without normalizing them for the join.
+        let total = self.count_rows(&format!("FROM indicators AS i {where_sql}"), &params)?;
+        let (reputation_columns, reputation_join) = if has_reputation {
+            (
+                "r.last_analysis_stats, r.last_analysis_date, r.fetched_at",
+                format!(
+                    "LEFT JOIN main.ioc_reputation AS r ON r.indicator_kind = {lookup_kind}
+                         AND r.normalized_value = {lookup_value}"
+                ),
+            )
+        } else {
+            ("NULL, NULL, NULL", String::new())
+        };
         let mut sql = format!(
-            "SELECT indicator_id, indicator_kind, indicator_value, node_id, pod_uid,
-                    process_key, host_pid, source_table, source_key, file_path,
-                    recovered_bytes, size_bytes, hash_coverage
+            "SELECT i.indicator_id, i.indicator_kind, i.indicator_value, i.node_id, i.pod_uid,
+                    i.process_key, i.host_pid, i.source_table, i.source_key, i.file_path,
+                    i.recovered_bytes, i.size_bytes, i.hash_coverage, {reputation_columns}
+             FROM indicators AS i {reputation_join}
              {where_sql}
-             ORDER BY indicator_kind, indicator_value, indicator_id"
+             ORDER BY i.indicator_kind, i.indicator_value, i.indicator_id"
         );
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);
         let mut stmt = self.conn.prepare(&sql)?;
         let items = stmt
             .query_map(params_from_iter(params), |r| {
+                let indicator_kind: String = r.get(1)?;
+                let indicator_value: String = r.get(2)?;
+                let lookup_target =
+                    normalize_candidate(&indicator_kind, &indicator_value).map(|key| {
+                        let (kind, value) = key.parts();
+                        IndicatorLookupTarget {
+                            kind: kind.to_owned(),
+                            value: value.into_owned(),
+                        }
+                    });
+                let reputation = if let Some(stats) = r.get::<_, Option<String>>(13)? {
+                    let last_analysis_stats = serde_json::from_str(&stats).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(13, Type::Text, Box::new(error))
+                    })?;
+                    Some(IocReputation {
+                        last_analysis_stats,
+                        last_analysis_date: r.get(14)?,
+                        fetched_at: r.get(15)?,
+                    })
+                } else {
+                    None
+                };
                 Ok(IndicatorView {
                     indicator_id: r.get(0)?,
-                    indicator_kind: r.get(1)?,
-                    indicator_value: r.get(2)?,
+                    indicator_kind,
+                    indicator_value,
                     node_id: r.get(3)?,
                     pod_uid: r.get(4)?,
                     process_key: r.get(5)?,
@@ -710,6 +765,8 @@ impl AnalysisReader {
                     recovered_bytes: r.get(10)?,
                     size_bytes: r.get(11)?,
                     hash_coverage: r.get(12)?,
+                    lookup_target,
+                    reputation,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

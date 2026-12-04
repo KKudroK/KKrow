@@ -536,20 +536,6 @@ fn node_batch_size(available: Option<u64>, remaining: usize) -> usize {
     })
 }
 
-#[cfg(test)]
-mod memory_tests {
-    use super::node_batch_size;
-
-    #[test]
-    fn limits_parallel_nodes_without_stalling_the_last_node() {
-        const GIB: u64 = 1 << 30;
-        assert_eq!(node_batch_size(Some(0), 4), 1);
-        assert_eq!(node_batch_size(Some(6 * GIB), 4), 2);
-        assert_eq!(node_batch_size(Some(32 * GIB), 1), 1);
-        assert_eq!(node_batch_size(None, 4), 4);
-    }
-}
-
 #[cfg(windows)]
 fn available_memory() -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
@@ -2305,4 +2291,18 @@ fn analyze_host_daemons(
     }
 
     out
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::node_batch_size;
+
+    #[test]
+    fn limits_parallel_nodes_without_stalling_the_last_node() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(node_batch_size(Some(0), 4), 1);
+        assert_eq!(node_batch_size(Some(6 * GIB), 4), 2);
+        assert_eq!(node_batch_size(Some(32 * GIB), 1), 1);
+        assert_eq!(node_batch_size(None, 4), 4);
+    }
 }

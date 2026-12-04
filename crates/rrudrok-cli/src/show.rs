@@ -621,9 +621,12 @@ pub enum ShowView {
         severity: Option<String>,
     },
 
-    /// Materialized factual indicators (SHA-256, IP, domain, URL)
+    /// Observed indicators, their sources, and saved VirusTotal reputation
     Indicators {
-        #[arg(long, help = "Filter by indicator_kind (ip, domain, url, sha256)")]
+        #[arg(
+            long,
+            help = "Filter by kind (ip, domain, url, sha256). IP and domain include matching public URL hosts"
+        )]
         kind: Option<String>,
         #[arg(long, help = "Filter by indicator_value substring")]
         value: Option<String>,
