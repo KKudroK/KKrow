@@ -90,7 +90,26 @@ fn ioc_search_uses_show_result_precedence_without_writing() {
         fs::create_dir_all(path).unwrap();
         seed_cli_v13_db(path);
     }
-    let check_search = |env_path: Option<&Path>, opt_path: Option<&Path>, db: &Path| {
+    let explicit_db = explicit.join("analysis.db");
+    let conn = Connection::open(&explicit_db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO indicators
+            (indicator_kind, indicator_value, node_id, pod_uid, host_pid, source_table, source_key)
+         VALUES
+            ('domain', 'Docs.Rust-Lang.org.', 'node:w1', 'pod-1', 12, 'sessions', 'sni'),
+            ('url', 'https://user:pass@docs.rust-lang.org:443/path?private-query#frag', 'node:w1', 'pod-2', 13, 'sessions', 'url'),
+            ('domain', 'docs.rust-lang.org', 'node:w1', 'pod-2', 13, 'sessions', 'host'),
+            ('ip', '8.8.4.4', 'node:w1', 'pod-2', 13, 'sockets', 'public'),
+            ('ip', '::ffff:8.8.4.4', 'node:w1', NULL, NULL, 'conntrack', 'mapped'),
+            ('url', 'https://[2606:4700::1111]/query', 'node:w1', 'pod-2', 13, 'sessions', 'ipv6'),
+            ('ip', '10.244.1.2', 'node:w1', 'pod-1', 12, 'sockets', 'private'),
+            ('domain', 'db.prod.svc.corp.rust-lang.org', 'node:w1', 'pod-1', 12, 'sessions', 'svc'),
+            ('domain', CAST(X'FF' AS TEXT), 'node:w1', 'pod-1', 12, 'sessions', 'invalid-utf8'),
+            ('sha256', 'docs.rust-lang.org', 'node:w1', 'pod-1', 12, 'drift_files', 'sha');",
+    )
+    .unwrap();
+    drop(conn);
+    let check_search = |env_path: Option<&Path>, opt_path: Option<&Path>, db: &Path, count| {
         let bytes = fs::read(db).unwrap();
         let mut command = Command::new(bin());
         command
@@ -105,16 +124,21 @@ fn ioc_search_uses_show_result_precedence_without_writing() {
         }
         let out = command.output().unwrap();
         assert_eq!(out.status.code(), Some(1));
-        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let output = String::from_utf8(out.stdout).unwrap();
+        let json: Value = serde_json::from_str(&output).unwrap();
         assert_eq!(json["error"]["code"], "ioc_search_unavailable");
-        assert!(json["error"]["hint"]
-            .as_str()
-            .unwrap()
-            .contains(&db.display().to_string()));
+        let hint = json["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains(&db.display().to_string()));
+        assert!(
+            hint.contains(&format!("{count} network IoC candidates")),
+            "{hint}"
+        );
+        assert!(!output.contains("private-query"));
+        assert!(!output.contains("docs.rust-lang.org"));
         assert_eq!(fs::read(db).unwrap(), bytes);
     };
     let work_dir = dir.path().canonicalize().unwrap();
-    check_search(None, None, &work_dir.join("analysis.db"));
+    check_search(None, None, &work_dir.join("analysis.db"), 0);
     assert!(Command::new(bin())
         .current_dir(&work_dir)
         .arg("use")
@@ -123,10 +147,9 @@ fn ioc_search_uses_show_result_precedence_without_writing() {
         .unwrap()
         .status
         .success());
-    check_search(None, None, &work_dir.join("stored/analysis.db"));
-    check_search(Some(&from_env), None, &from_env.join("analysis.db"));
-    let explicit_db = explicit.join("analysis.db");
-    check_search(Some(&from_env), Some(&explicit_db), &explicit_db);
+    check_search(None, None, &work_dir.join("stored/analysis.db"), 0);
+    check_search(Some(&from_env), None, &from_env.join("analysis.db"), 0);
+    check_search(Some(&from_env), Some(&explicit_db), &explicit_db, 3);
 }
 
 #[test]

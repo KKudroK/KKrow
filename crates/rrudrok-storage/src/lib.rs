@@ -13,6 +13,7 @@ pub mod diff;
 pub(crate) mod drift;
 pub(crate) mod image_identity;
 mod indicators;
+pub mod ioc;
 pub mod isolation;
 mod kernel_inventory;
 pub(crate) mod lineage;

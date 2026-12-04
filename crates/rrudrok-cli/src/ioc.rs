@@ -5,7 +5,7 @@ use crate::{show::StructuredCliError, workspace};
 use anyhow::Result;
 use clap::error::ErrorKind;
 use clap::{Args, Subcommand};
-use rrudrok_storage::AnalysisReader;
+use rrudrok_storage::{ioc::read_candidates, AnalysisReader};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -55,10 +55,14 @@ pub(crate) fn run(args: IocArgs, json: bool, quiet: bool) -> Result<()> {
         Some(IocCommand::Search { out }) => {
             let selected = workspace::resolve_output(out.as_deref())?;
             let reader = AnalysisReader::open(&selected)?;
+            let count = read_candidates(reader.connection())?.len();
             Err(StructuredCliError {
                 code: "ioc_search_unavailable",
                 message: "VirusTotal lookup is not available in this build.".into(),
-                hint: Some(format!("Selected database: {}", reader.db_path().display())),
+                hint: Some(format!(
+                    "Selected database: {} ({count} network IoC candidates)",
+                    reader.db_path().display()
+                )),
             }
             .into())
         }

@@ -31,10 +31,10 @@
 
 **위치** — `crates/rrudrok-storage/src/ioc/mod.rs` 신설, `src/lib.rs`에 모듈 연결. 기존 관측 생성 코드는 `src/indicators.rs`에 둔다.
 
-- [ ] 후보 입력은 선택한 DB의 기존 `indicators.indicator_kind`와 `indicator_value`에서 읽는다. 현행 `indicators::materialize_v13`가 소켓·conntrack의 IP와 세션의 HTTP Host·TLS SNI·절대 URL을 기록한다. 이미 분석이 끝난 DB로 입력 테스트를 구성하고 덤프 재분석 없이 후보를 추출한다.
-- [ ] `normalize_candidate(kind: &str, value: &str) -> Option<IocKey>`를 Worker와 조회기가 공유한다. `IocKey`는 IP 또는 도메인 종류와 정규화 값만 담는다. IP는 표준 표기, 도메인은 소문자·IDNA ASCII·끝점 제거, URL은 HTTP(S) 파서가 반환한 호스트에 같은 규칙을 적용한다.
-- [ ] 공인 유니캐스트 IP와 공개 도메인 형식만 허용한다. 사설·루프백·링크 로컬·멀티캐스트·문서용 IP, 단일 레이블, 특수 용도 도메인과 Kubernetes 서비스 이름을 제외한다. IPv4-mapped IPv6도 IPv4와 같은 판정을 거친다. 도메인 판정은 로컬 공개 접미사 데이터와 관측 가능한 내부 이름을 사용한다. 조직의 공개 도메인을 사설 용도로 쓰는 경우까지 문자열만으로 구별할 수 있다는 가정은 두지 않는다. [IANA IPv4 특수 대역](https://www.iana.org/assignments/iana-ipv4-special-registry/) · [IPv6 특수 대역](https://www.iana.org/assignments/iana-ipv6-special-registry/)
-- [ ] 테이블 기반 테스트로 Host, SNI, URL에서 관측한 동일 도메인이 하나의 키가 되는지 확인한다. URL의 사용자 정보·포트·경로·쿼리·fragment, SHA-256, 상대 경로는 전송 값에 들어가지 않아야 한다. 검증 명령은 `cargo test -p rrudrok-storage normalize_candidate`다.
+- [x] `read_candidates`는 선택한 v13 DB의 `indicators.indicator_kind`와 `indicator_value`에서 중복 없는 후보를 읽는다. `ioc search`는 읽기 전용 연결에서 후보를 생성하고 건수를 표시한다. 관측 행에는 소켓·conntrack·세션 출처와 Pod·PID가 남는다.
+- [x] `normalize_candidate(kind: &str, value: &str) -> Option<IocKey>`는 Worker와 조회기가 공유할 IP 또는 도메인 키를 생성한다. IP는 표준 표기와 IPv4-mapped IPv6 변환을 적용한다. 도메인은 소문자 IDNA ASCII로 정규화하고 끝점을 제거한다. URL은 절대 HTTP(S) 형식에서 호스트를 읽어 같은 판정을 적용한다.
+- [x] IANA가 할당한 주소 대역과 로컬 Public Suffix List로 공인 IP와 공개 도메인 형식을 선별한다. 예약·문서용 주소, 6to4·NAT64 변환 대역, ORCHIDv2·DRIP 식별자 대역, 특수 용도 도메인, Kubernetes의 `<리소스>.<네임스페이스>.svc`와 `pod` 형태를 제외한다. `gov.uk`처럼 여러 레이블로 된 공개 접미사 자체도 관측된 호스트면 후보에 포함한다. 공개 접미사 아래 조직이 자체적으로 운영하는 내부 도메인의 실제 용도는 문자열만으로 판별할 수 없다. [IANA IPv4 특수 대역](https://www.iana.org/assignments/iana-ipv4-special-registry/) · [IPv6 할당 대역](https://www.iana.org/assignments/ipv6-unicast-address-assignments/) · [IPv6 특수 대역](https://www.iana.org/assignments/iana-ipv6-special-registry/) · [특수 용도 도메인](https://www.iana.org/assignments/special-use-domain-names/)
+- [x] 정규화 테스트와 v13 CLI fixture로 여러 Pod의 동일 호스트가 후보 한 건이 되는지 확인한다. URL의 사용자 정보·포트·경로·쿼리·fragment와 SHA-256은 키에 포함되지 않는다. 검증 명령은 `cargo test -p rrudrok-storage --test ioc_candidates_tests`와 `cargo test -p rrudrok-cli --test cli_v13_tests ioc_search`다.
 
 ## 3. analysis.db — 평판 스키마와 저장·재실행 정책
 
@@ -43,7 +43,7 @@
 - [ ] `IocStore::open_for_search(path: &Path)`는 기존 파일을 읽기·쓰기 모드로 열고 **같은 연결에서** v13과 `view_state='complete'`를 확인한다. 없는 경로에 빈 SQLite 파일을 만들지 않는다. 쓰기 불가능한 DB는 HTTP 요청 전에 오류를 반환한다.
 - [ ] 저장 단위를 검증한다. `indicators` 한 행은 노드·Pod·프로세스에서 얻은 관측 한 건이고, `ioc_reputation` 한 행은 같은 DB에서 조회에 성공한 고유 지표 한 개다. 두 Pod에서 같은 도메인을 관측한 fixture로 DB에 관측 2행과 평판 1행이 남으며 `source_table`과 `source_key`가 보존되는지 확인한다.
 - [ ] 첫 검색에서 선택 테이블 `ioc_reputation`을 멱등하게 생성한다. STRICT 테이블의 열은 `indicator_kind`(ip/domain), `normalized_value`(TEXT), `last_analysis_stats`(유효한 JSON 객체 TEXT), `last_analysis_date`(UTC epoch 초, 제공되지 않으면 NULL), `fetched_at`(UTC epoch 초)로 둔다. 기본 v13 스키마와 `user_version`은 유지한다. 조회 경로에서는 DDL을 실행하지 않는다.
-- [ ] `pending_candidates`는 2단계에서 정규화한 지표 키로 중복을 제거하고 성공 결과가 없는 키를 일정한 순서로 반환한다. `save_success`는 한 건씩 짧은 트랜잭션에서 기본 키 충돌 시 기존 성공 행을 보존한다. 네트워크 대기 동안 SQLite 쓰기 잠금을 잡지 않는다. 동시에 실행해도 성공 행은 하나다. 서로 다른 프로세스가 저장 직전에 같은 후보를 요청할 가능성은 남는다.
+- [ ] `pending_candidates`는 2단계의 `read_candidates` 결과에서 기존 성공 키를 제외한다. `save_success`는 한 건씩 짧은 트랜잭션에서 기본 키 충돌 시 기존 성공 행을 보존한다. 네트워크 대기 동안 SQLite 쓰기 잠금을 잡지 않는다. 동시에 실행해도 성공 행은 하나다. 서로 다른 프로세스가 저장 직전에 같은 후보를 요청할 가능성은 남는다.
 - [ ] `crates/rrudrok-storage/tests/ioc_reputation_tests.rs`에서 기존 51개 테이블의 v13 fixture, 중복 저장, 악성 0건, 다른 DB의 동일 지표, 불완전·읽기 전용 DB를 검증한다. 검증 명령은 `cargo test -p rrudrok-storage --test ioc_reputation_tests`다.
 
 ## 4. IoC Worker — VirusTotal 조회와 검색 명령 실행
