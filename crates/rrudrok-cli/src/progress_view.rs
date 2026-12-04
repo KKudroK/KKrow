@@ -234,7 +234,7 @@ impl Dashboard {
         let mut lines = vec![
             format!(
                 "{}  ·  Kubernetes Memory Forensics",
-                paint("1;36", concat!("RRUDROK v", env!("CARGO_PKG_VERSION")))
+                paint("1;36", concat!("KKROW v", env!("CARGO_PKG_VERSION")))
             ),
             String::new(),
             row("", "Step 1/4: Validating inputs", &self.validation, false),

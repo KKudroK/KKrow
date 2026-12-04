@@ -1,4 +1,4 @@
-//! Strictly read-only, zero-blind-spot, MCP-friendly `rrudrok show` subcommand tree.
+//! Strictly read-only, zero-blind-spot, MCP-friendly `kkrow show` subcommand tree.
 //!
 //! Covers 100% of all 51 physical Schema v13 tables, emits uniform JSON pagination envelopes,
 //! validates inapplicable global filters explicitly, and never invokes decoders or ISF parsers.
@@ -39,7 +39,7 @@ impl StructuredCliError {
             code: "unsupported_filter",
             message: format!("Filter {flag} is not applicable to `show {cmd_name}`"),
             hint: Some(format!(
-                "Allowed global filters for `show {cmd_name}`: {allowed_str}. Run `rrudrok show capabilities --json` for details."
+                "Allowed global filters for `show {cmd_name}`: {allowed_str}. Run `kkrow show capabilities --json` for details."
             )),
         })
     }
@@ -63,7 +63,7 @@ pub struct ShowCmd {
         long = "out",
         short = 'o',
         global = true,
-        help = "Result directory or analysis.db path (or run `rrudrok use <DIR>`)"
+        help = "Result directory or analysis.db path (or run `kkrow use <DIR>`)"
     )]
     pub out: Option<PathBuf>,
 
@@ -1112,7 +1112,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                 if file_id.is_none() && path.is_none() {
                     return Err(StructuredCliError::invalid_argument(
                         "--save-to requires --file-id <FILE_ID> or --path <SUBSTR>",
-                        Some("List files first with `rrudrok show files --json` to obtain file_id or path.".into()),
+                        Some("List files first with `kkrow show files --json` to obtain file_id or path.".into()),
                     ));
                 }
                 let res = reader.export_file(
@@ -2119,7 +2119,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                 return Err(StructuredCliError::invalid_argument(
                     "Specify --sha256 <HEX>, or both --input <ID> and --addr <HEX>, or --list",
                     Some(
-                        "Run `rrudrok show bytes --list --json` to browse stored content_blobs."
+                        "Run `kkrow show bytes --list --json` to browse stored content_blobs."
                             .into(),
                     ),
                 ));

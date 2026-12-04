@@ -34,7 +34,7 @@ enum IocCommand {
 pub(crate) fn usage_error(kind: ErrorKind) -> clap::Error {
     clap::Error::raw(
         kind,
-        "Use `rrudrok ioc --key` for hidden key entry or `rrudrok ioc search [-o PATH]` to select a result.\n",
+        "Use `kkrow ioc --key` for hidden key entry or `kkrow ioc search [-o PATH]` to select a result.\n",
     )
 }
 
@@ -64,7 +64,7 @@ pub(crate) fn run(args: IocArgs, json: bool, quiet: bool) -> Result<ExitCode> {
                 quiet,
             )
         }
-        None => anyhow::bail!("Use `rrudrok ioc --key` or `rrudrok ioc search`."),
+        None => anyhow::bail!("Use `kkrow ioc --key` or `kkrow ioc search`."),
     }
 }
 

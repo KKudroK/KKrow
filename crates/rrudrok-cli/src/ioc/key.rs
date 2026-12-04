@@ -13,7 +13,7 @@ pub(super) fn register() -> Result<()> {
     if !interactive_terminal() {
         return Err(key_error(
             "ioc_key_terminal_required",
-            "Run `rrudrok ioc --key` in an interactive terminal to enter the key.",
+            "Run `kkrow ioc --key` in an interactive terminal to enter the key.",
         ));
     }
 
