@@ -6,14 +6,12 @@ from unittest.mock import Mock, patch
 
 from mcp_server import rrudrok_cli
 from mcp_server.rrudrok_cli import RrudrokCLI
+from scripts.scenario_plan import integrated_capabilities
 
 
 CAPS = json.loads((Path(__file__).parent / "fixtures" / "rrudrok_capabilities_27204e2.json").read_text(encoding="utf-8"))
 COMMANDS = {row["command"]: row for row in CAPS["commands"]}
-INTEGRATED_COMMANDS = dict(COMMANDS)
-for name in ("rrudrok_bindings_integrated.json", "kkrow_indicators_integrated.json"):
-    command = json.loads((Path(__file__).parent / "fixtures" / name).read_text(encoding="utf-8"))
-    INTEGRATED_COMMANDS[command["command"]] = command
+INTEGRATED_COMMANDS = {row["command"]: row for row in integrated_capabilities()["commands"]}
 
 
 class ScenarioCLIOptions(unittest.TestCase):
@@ -40,6 +38,53 @@ class ScenarioCLIOptions(unittest.TestCase):
             for query in ("0", "65536", "-1", "３３０６"):
                 with self.subTest(view=view, query=query), self.assertRaises(ValueError):
                     self.args(view, query=query)
+
+    def test_indicator_options_and_named_filters_compose(self):
+        options = ["public", "distinct", "with_reputation"]
+        expected = ["indicators", "--scope", "public", "--distinct", "--with-reputation"]
+        args = self.args("indicators", option=options, scope="public", distinct=True)
+        self.assertEqual(args[args.index("indicators"):], expected)
+        for scope in ("public", "private", "link_local", "loopback"):
+            with self.subTest(scope=scope):
+                self.assertEqual(self.args("indicators", scope=scope, distinct=True)[-4:],
+                                 ["indicators", "--scope", scope, "--distinct"])
+        self.assertEqual(self.args("indicators", distinct=False)[-1], "indicators")
+
+    def test_target_only_and_multiple_exclusions_compose_on_each_view(self):
+        for view in ("timeline", "activities", "processes", "files"):
+            for targets in ({"option": ["target_only"]}, {"target_only": True}):
+                with self.subTest(view=view, targets=targets):
+                    args = self.args(view, **targets, exclude_namespace=["kube-system", "monitoring"])
+                    self.assertEqual(args[args.index(view):], [view, "--target-only", "--exclude-namespace",
+                                                               "kube-system", "--exclude-namespace", "monitoring"])
+            self.assertEqual(self.args(view, exclude_namespace="monitoring")[-3:], [view, "--exclude-namespace", "monitoring"])
+
+    def test_bindings_comm_and_object_id_are_independent(self):
+        self.assertEqual(self.args("bindings", query="obj:42", comm="worker")[-5:],
+                         ["bindings", "--object", "obj:42", "--comm", "worker"])
+
+    def test_named_filters_reject_wrong_views_types_and_conflicts(self):
+        cases = [("sockets", {"scope": "public"}), ("files", {"comm": "worker"}), ("bindings", {"target_only": True}),
+                 ("pods", {"exclude_namespace": "app"}), ("indicators", {"scope": "other"}),
+                 ("indicators", {"distinct": "true"}), ("files", {"exclude_namespace": ["system", "--all"]}),
+                 ("indicators", {"option": ["public"], "scope": "private"}),
+                 ("indicators", {"option": ["distinct"], "distinct": False})]
+        for view, filters in cases:
+            with self.subTest(view=view, filters=filters), self.assertRaises(ValueError):
+                self.args(view, **filters)
+
+    def test_old_capabilities_reject_new_flags_before_running_show(self):
+        cli = RrudrokCLI()
+        for view, filters, flag in (("indicators", {"scope": "public"}, "--scope"),
+                                    ("indicators", {"distinct": True}, "--distinct"),
+                                    ("timeline", {"option": ["target_only"]}, "--target-only"),
+                                    ("files", {"exclude_namespace": "app"}, "--exclude-namespace"),
+                                    ("bindings", {"comm": "worker"}, "--comm")):
+            cli.use_capabilities({"commands": {view: {"filters": COMMANDS[view]["command_filters"]}}})
+            with self.subTest(view=view, flag=flag), patch.object(cli, "run_json") as run:
+                with self.assertRaisesRegex(ValueError, flag):
+                    cli.show_page(Path("out"), view, **filters)
+                run.assert_not_called()
 
     def test_known_multi_options_and_fixed_value(self):
         options = self.args("secrets", option=["cross_pod", "sightings"])
@@ -159,6 +204,21 @@ class ScenarioServiceOptions(unittest.TestCase):
         self.assertEqual(service.cli.show.call_args.kwargs["option"], ["timewait"])
         with self.assertRaises(ValueError):
             service.find_rows("r1", "files", option=["--save-to"])
+
+    def test_find_rows_projects_observed_indicator_and_attribution_fields(self):
+        for view, row, filters in (
+                ("indicators", {"ip_scope": "public", "occurrence_count": 5, "source_tables": ["sockets", "sessions"]},
+                 {"scope": "public", "distinct": True}),
+                ("sockets", {"attributed_pod_uid": "pod-a", "attribution_basis": "timewait_netns"},
+                 {"option": ["timewait"]})):
+            service = self.service([row])
+            args = {"run_id": "r1", "view": view, "fields": list(row), **filters}
+            result = service.call("find_rows", args)
+            with self.subTest(view=view):
+                self.assertEqual(result["evidence"]["data"], [row])
+                for key, value in filters.items():
+                    self.assertEqual(service.cli.show.call_args.kwargs[key], value)
+                    self.assertEqual(result["evidence"]["selector"][key], value)
 
     def test_structured_search_cannot_match_hidden_preview(self):
         service = self.service([{"node_id": "node-a", "content_preview": "opaque-example"}])

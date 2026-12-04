@@ -40,7 +40,7 @@ LIST_NAMES = {"processes": "프로세스", "peer_relations": "통신 관계", "s
 GROUP_NAMES = {"state": "상태", "drift_kind": "종류", "secret_kind": "종류", "protocol": "프로토콜",
                "source_kind": "출처", "kind": "종류", "relation_kind": "종류", "flow_category": "흐름",
                "status": "상태", "lifecycle": "상태", "temporal_state": "시점", "entry_kind": "종류", "verb": "동사",
-               "indicator_kind": "종류", "source_table": "나온 곳", "access_kind": "종류", "severity": "심각도",
+               "indicator_kind": "종류", "source_table": "나온 곳", "ip_scope": "IP 범위", "access_kind": "종류", "severity": "심각도",
                "diff_category": "종류", "dialect": "언어", "level": "수준", "entity_kind": "대상",
                "anomaly_kind": "종류", "status_label": "상태", "stage": "단계",
                "buffer_kind": "버퍼 종류", "direction": "방향", "artifact_kind": "조각 종류",
@@ -150,6 +150,9 @@ def _filter_line(row):
 
 def _indicator_line(row):
     kind, value = row.get("indicator_kind"), row.get("indicator_value")
+    count = row.get("occurrence_count")
+    sources = row.get("source_tables")
+    source = _join(*(v(s, 30) for s in sources), sep=", ") if isinstance(sources, list) else None
     target = row.get("lookup_target")
     target_label = None
     if isinstance(target, dict) and target.get("value") and (target.get("kind"), target["value"]) != (kind, value):
@@ -162,7 +165,8 @@ def _indicator_line(row):
                   if isinstance(stats, dict) and type(stats.get(key)) is int and stats[key] >= 0]
         dates = [f"{key}={report[key]}" for key in ("last_analysis_date", "fetched_at") if type(report.get(key)) is int]
         reputation = _join("VirusTotal", *counts, *dates, sep=" ")
-    return _join(v(kind, 10), v(value, 70), v(row.get("source_table"), 20),
+    return _join(v(kind, 10), v(value, 70), v(row.get("ip_scope"), 16),
+                 f"count={count}" if type(count) is int else None, source or v(row.get("source_table"), 20),
                  v(row.get("file_path"), 50), _pid(row.get("host_pid")), target_label, reputation)
 
 
@@ -226,8 +230,12 @@ def line(view: str, row, kind: str | None = None) -> str:
         filters = row.get("filters")
         filter_text = " / ".join(_filter_line(item) for item in filters[:2] if isinstance(item, dict)) \
             if isinstance(filters, list) else ""
+        owner = _owners(row)
+        if not row.get("owners") and (uid := v(row.get("attributed_pod_uid"), 80)):
+            basis = v(row.get("attribution_basis"), 50)
+            owner = f"pod={uid}" + (f" ({basis})" if basis else "")
         return _join(v(row.get("protocol"), 10), _join(src, dst, sep=" → ") or v(row.get("unix_path"), 60),
-                     v(row.get("state"), 16), _owners(row), filter_text)
+                     v(row.get("state"), 16), owner, filter_text)
     if key == "conntrack":
         original = _join(_address(row, "orig_src"), _address(row, "orig_dst"), sep=" → ")
         reply = _join(_address(row, "reply_src"), _address(row, "reply_dst"), sep=" → ")
@@ -639,7 +647,12 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
     view = envelope.get("view")
     table = envelope.get("digest") if isinstance(envelope.get("digest"), dict) else {}
     selector = envelope.get("selector") if isinstance(envelope.get("selector"), dict) else {}
-    conditions = [f"{key}={v(selector[key], 40)}" for key in ("kind", "query", "section", "node", "pid") if selector.get(key)]
+    conditions = [f"{key}={v(selector[key], 40)}" for key in
+                  ("kind", "query", "section", "node", "pid", "comm", "scope", "distinct", "target_only") if selector.get(key)]
+    excluded = selector.get("exclude_namespace")
+    if excluded:
+        names = excluded if isinstance(excluded, list) else [excluded]
+        conditions.append("exclude_namespace=" + _join(*(v(name, 63) for name in names), sep=", "))
     where = selector.get("where")
     if isinstance(where, dict):
         for key in ("path", "path_or_uri", "orig_src_ip", "orig_dst_ip", "src_ip", "dst_ip"):

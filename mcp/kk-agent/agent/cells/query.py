@@ -5,7 +5,7 @@ from ipaddress import IPv4Address, AddressValueError
 import json
 import re
 
-from mcp_server.rrudrok_cli import GLOBAL_FILTERS, OPTIONS, OPTION_LIMIT
+from mcp_server.rrudrok_cli import COMMANDS, GLOBAL_FILTERS, OPTIONS, OPTION_LIMIT
 
 from ..manual import (KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OLD_VERBS, OPTION_STEMS, OPTION_WORDS, PICK_RULES,
                       POD_SECTIONS, QUERY_VIEWS, RELATED_QUERIES, REMOVED_SCREENS, SELECTORS, VIEW_MANUAL, VIEW_WORDS,
@@ -21,6 +21,8 @@ _READ_INTENTS = ("network_delivery", "deleted_files")
 # themselves. The model says it; the answer's first line is written from it.
 ASKS = ("exists", "count", "list")
 _PROCESS_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+_NAMESPACE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_EXCLUSION = re.compile(r"제외|빼|뺀|말고|생략|건너뛰|걸러|거르|\b(?:exclu|except|omit|skip|without)")
 _COMPARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,95}$")
 _ALL_KINDS = sorted({kind for kinds in KINDS.values() for kind in kinds})
 _ALL_OPTIONS = sorted({option for options in OPTIONS.values() for option in options})
@@ -34,7 +36,10 @@ def schema(*, combined=True) -> dict:
                              "section": {"type": "string", "enum": list(POD_SECTIONS)},
                              "option": {"type": "array", "maxItems": OPTION_LIMIT,
                                         "items": {"type": "string", "enum": _ALL_OPTIONS}},
-                             "process": {"type": "string", "minLength": 1, "maxLength": 64}}}
+                             "process": {"type": "string", "minLength": 1, "maxLength": 64},
+                             "comm": {"type": "string", "minLength": 1, "maxLength": 64},
+                             "exclude_namespace": {"type": "array", "items": {"type": "string", "minLength": 1,
+                                                                              "maxLength": 63}}}}
     properties = {"screens": {"type": "array", "minItems": 1, "maxItems": MAX_SCREENS, "items": screen},
                   "need": {"type": "string", "enum": list(_UNIFIED_NEEDS if combined else NEEDS)}}
     if combined:
@@ -63,6 +68,14 @@ def _screen(item) -> dict:
         screen["query"] = query
     if isinstance(section, str) and view == "pod" and section in POD_SECTIONS:
         screen["section"] = section
+    comm = item.get("comm")
+    if "comm" in COMMANDS[view] and isinstance(comm, str) and _PROCESS_NAME.fullmatch(comm):
+        screen["comm"] = comm
+    namespaces = item.get("exclude_namespace")
+    if "exclude_namespace" in COMMANDS[view] and isinstance(namespaces, list):
+        names = [ns for ns in namespaces if isinstance(ns, str) and _NAMESPACE_NAME.fullmatch(ns)]
+        if names:
+            screen["exclude_namespace"] = list(dict.fromkeys(names))
     process = item.get("process")
     if isinstance(process, str) and _PROCESS_NAME.fullmatch(process) and "pid" in GLOBAL_FILTERS.get(view, ()):
         # The process the question is about; code resolves it to one PID and node.
@@ -143,6 +156,10 @@ def _query_named(query: str, text: str) -> bool:
     """The search word came from the question (or a word of it did)."""
     query = query.lower()
     return query in text or any(len(word) >= 3 and word in text for word in query.replace("/", " ").split())
+
+
+def _literal_name(name: str, text: str) -> bool:
+    return re.search(rf"(?<![a-z0-9_.-]){re.escape(name.lower())}(?![a-z0-9_.-])", text) is not None
 
 
 _PORT_PATTERNS = (
@@ -478,7 +495,12 @@ def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str 
             screen.pop("query")
             changes.append(f"파드 이름({query})은 검색어가 아니라 파드 범위로 조회")
         query = screen.get("query")
-        moved = _process_in_query(view, query)
+        comm = screen.get("comm")
+        if comm and not _literal_name(comm, basis_text):
+            screen.pop("comm")
+            changes.append(f"근거에 없는 프로세스 이름({comm})은 빼고 조회")
+        # With an explicit bindings name filter, query is the separate object ID.
+        moved = not screen.get("comm") and _process_in_query(view, query)
         if moved:
             # 12-03 EC2: the router put a process name into an IP or path search
             # ("sockets --ip pkt-observer"). The name names the process instead.
@@ -492,6 +514,15 @@ def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str 
         if process and not _query_named(process, basis_text):
             screen.pop("process_comm")
             changes.append(f"질문에 없는 프로세스({process})는 빼고 조회")
+        namespaces = screen.get("exclude_namespace")
+        if namespaces:
+            excluded = [ns for ns in namespaces if _literal_name(ns, text)] if _EXCLUSION.search(text) else []
+            if excluded != namespaces:
+                changes.append("질문에서 제외를 요청한 네임스페이스 이름만 사용")
+            if excluded:
+                screen["exclude_namespace"] = excluded
+            else:
+                screen.pop("exclude_namespace")
         query = screen.get("query")
         if query and not _query_named(query, basis_text) and not (
                 view in _PORT_VIEWS and query.isascii() and query.isdigit() and query in text):

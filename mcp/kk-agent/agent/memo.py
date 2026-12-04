@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import re
 
+from mcp_server.rrudrok_cli import OPTION_LIMIT
+
 MEMO_BUDGET = 1536
 MAX_ITEMS = 10  # = screens.ROWS: every numbered screen row can be pointed at
 # Case, run and pod names are written whole: the router may copy them, and a
@@ -197,7 +199,7 @@ def _plan_screens(screens) -> list:
                 item[key] = screen[key][:200]
         options = [o for o in screen.get("option") or () if isinstance(o, str)]
         if options:
-            item["option"] = options[:2]
+            item["option"] = options[:OPTION_LIMIT]
         kept.append(item)
     return kept[:3]
 

@@ -30,33 +30,38 @@ COMMANDS = {
     "summary": {}, "nodes": {}, "inputs": {"kind": "--kind"}, "coverage": {"query": "--subsystem"},
     "diagnostics": {"kind": "--severity", "query": "--code"},
     "pods": {"kind": "--state", "query": "--namespace"}, "pod": {"section": None},
-    "processes": {"kind": "--lifecycle", "query": "--comm"},
+    "processes": {"kind": "--lifecycle", "query": "--comm", "exclude_namespace": "--exclude-namespace"},
     "threads": {"query": "--syscall"}, "anomalies": {"kind": "--kind"}, "vmas": {"query": "--path"},
     "namespaces": {"kind": "--kind"}, "open-files": {"kind": "--kind", "query": "--path"},
-    "files": {"query": "--path"}, "pipes": {},
+    "files": {"query": "--path", "exclude_namespace": "--exclude-namespace"}, "pipes": {},
     "sockets": {"kind": "--protocol", "query": "--ip"}, "conntrack": {"kind": "--protocol", "query": "--ip"},
     "neighbors": {"query": "--ip"}, "buffers": {"kind": "--kind", "query": "--search"},
     "host-accesses": {"kind": "--kind"}, "log": {"query": "--search"},
     "carved": {"kind": "--kind", "query": "--search"},
     "code": {"kind": "--dialect", "query": "--name"}, "flow": {"query": POSITIONAL},
     "goroutines": {"query": "--func"}, "objects": {"kind": "--kind", "query": "--search"},
-    "bindings": {"kind": "--runtime", "query": "--object"},
+    "bindings": {"kind": "--runtime", "query": "--object", "comm": "--comm"},
     "secrets": {"kind": "--kind"}, "sessions": {"kind": "--protocol", "query": "--search"},
     "between": {"kind": "--kind", "query": "--peer"}, "drift": {"kind": "--kind", "query": "--path"},
-    "diff": {"kind": "--category", "query": "--stem"}, "indicators": {"kind": "--kind", "query": "--value"},
-    "activities": {"kind": "--verb", "query": "--object"}, "timeline": {"kind": "--state"},
+    "diff": {"kind": "--category", "query": "--stem"}, "indicators": {"kind": "--kind", "query": "--value", "scope": "--scope"},
+    "activities": {"kind": "--verb", "query": "--object", "exclude_namespace": "--exclude-namespace"},
+    "timeline": {"kind": "--state", "exclude_namespace": "--exclude-namespace"},
     "find": {"query": POSITIONAL},
 }
-OPTION_LIMIT = 2
+OPTION_LIMIT = 3
+SHOW_FILTERS = ("scope", "distinct", "target_only", "exclude_namespace", "comm")
+IP_SCOPES = ("public", "private", "link_local", "loopback")
 OPTIONS = {
     "sockets": {"filters": ("--filters",), "timewait": ("--timewait-only",)},
     "secrets": {"cross_pod": ("--cross-pod",), "cross_node": ("--cross-node",), "sightings": ("--sightings",)},
     "between": {"cross_node": ("--cross-node-only",)},
-    "processes": {"unlinked": ("--unlinked-only",), "cred": ("--cred-differs",)},
+    "processes": {"unlinked": ("--unlinked-only",), "cred": ("--cred-differs",), "target_only": ("--target-only",)},
+    "timeline": {"target_only": ("--target-only",)},
+    "activities": {"target_only": ("--target-only",)},
     "drift": {"unlinked": ("--unlinked-only",)},
-    "files": {"unlinked": ("--unlinked-only",), "cached": ("--cached-only",)},
+    "files": {"unlinked": ("--unlinked-only",), "cached": ("--cached-only",), "target_only": ("--target-only",)},
     "namespaces": {"host": ("--host-only",)},
-    "indicators": {"with_reputation": ("--with-reputation",)},
+    "indicators": {"with_reputation": ("--with-reputation",), "public": ("--scope", "public"), "distinct": ("--distinct",)},
     "bindings": {"socket": ("--resource-kind", "socket"), "object_backed": ("--object-backed",)},
 }
 PORT_VIEWS = frozenset({"sockets", "conntrack"})
@@ -80,15 +85,35 @@ GLOBAL_FILTERS = {
 CODE_VIEWS = ("summary", "pseudocode", "disasm", "rust-like", "cfg", "calls", "literals", "all")
 
 
-def option_arguments(view, option):
+def option_arguments(view, option, **filters):
+    """Resolve plan options and named MCP filters to the same CLI arguments."""
     if option is None:
-        return ()
+        option = []
     allowed = OPTIONS.get(view, {})
     if (not isinstance(option, list) or len(option) > OPTION_LIMIT
             or any(not isinstance(key, str) or key not in allowed for key in option)
             or len(set(option)) != len(option)):
         raise ValueError(f"Invalid options for show {view}")
-    return tuple(allowed[key] for key in option)
+    arguments = [allowed[key] for key in option]
+    for name, value in filters.items():
+        if name not in SHOW_FILTERS:
+            raise ValueError(f"Unknown show filter: {name}")
+        if value is None:
+            continue
+        if name in ("distinct", "target_only"):
+            if name not in allowed or type(value) is not bool or (not value and name in option):
+                raise ValueError(f"Invalid {name} for show {view}")
+            if value:
+                arguments.append(allowed[name])
+            continue
+        flag = COMMANDS.get(view, {}).get(name)
+        if not flag:
+            raise ValueError(f"show {view} does not take {name}")
+        if name == "scope" and (value not in IP_SCOPES or ("public" in option and value != "public")):
+            raise ValueError("Invalid indicator scope")
+        values = value if name == "exclude_namespace" and isinstance(value, list) else [value]
+        arguments.extend((flag, selector(item, name)) for item in values)
+    return tuple(dict.fromkeys(arguments))
 
 
 def selector(value, name="selector") -> str:
@@ -204,7 +229,7 @@ class RrudrokCLI:
         """Keep the native JSON list envelope and its pagination metadata."""
         return self.show(result_dir, view, _page=True, **kwargs)
 
-    def show(self, result_dir:Path, view:str, *, pod=None,kind=None,query=None,section=None,option=None,limit=50,offset=0,pid=None,node=None,detail=False,all=False,_page=False,_timeout_s=None):
+    def show(self, result_dir:Path, view:str, *, pod=None,kind=None,query=None,section=None,option=None,limit=50,offset=0,pid=None,node=None,detail=False,all=False,_page=False,_timeout_s=None,**filters):
         if view not in COMMANDS:
             raise ValueError("Unsupported rrudrok view")
         if type(limit) is not int or not 1<=limit<=1000 or type(offset) is not int or offset<0:
@@ -237,7 +262,7 @@ class RrudrokCLI:
             args += [self._filter(view, flags["kind"]),selector(kind,"kind")]
         if section is not None and view!="pod":
             raise ValueError("Only the pod view has sections")
-        for flag, *values in option_arguments(view, option):
+        for flag, *values in option_arguments(view, option, **filters):
             args.extend((self._filter(view, flag), *values))
         options = {"profile": False} if _page else {}
         if _timeout_s is not None:
