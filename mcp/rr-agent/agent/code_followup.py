@@ -8,7 +8,10 @@ from .memo import clean, empty
 from .screens import code_text
 
 
-_SUBJECT = re.compile(r"^(?:(?:이|그|직전|방금(?:본)?)(?:함수|의사코드|코드)|의사코드)(?:은|는|이|가|의)?")
+_SUBJECT = re.compile(r"^(?:(?:이|그|직전|방금(?:본)?)(?:함수|의사코드|코드)|의사코드|이거|그거|이건|그건)(?:은|는|이|가|의)?")
+# "이거 무슨 함수야?": what the function is for, not line by line (12-04, analyst).
+_PURPOSE = re.compile(r"(?:무슨|어떤|뭐하는|뭘하는|무엇을하는)(?:함수|코드|프로그램)|(?:무슨|어떤)(?:역할|기능|용도|목적)"
+                      r"|용도|목적|정체|역할(?:이|을|은)?(?:뭐|무엇)|^(?:뭐야|뭐예요|뭐에요|뭔가요|뭐지)$")
 _EXPLAIN = re.compile(
     r"무슨(?:뜻|의미)(?:이야|이죠|이니|인가요|인지(?:설명해줘|알려줘))?"
     r"|(?:무슨|어떤)(?:일|역할|동작)(?:을)?(?:해|하니|하나요|하는지(?:설명해줘|알려줘)?)"
@@ -56,6 +59,9 @@ class _Source:
     lines: tuple[tuple[int, str], ...]
     operations: tuple[_Operation, ...]
     flow: dict | None
+    calls: tuple[str, ...] = ()
+    literals: tuple[str, ...] = ()
+    callers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -236,10 +242,53 @@ def capture(agent, result: dict) -> None:
         node=clean(unit.get("node_id") or "", 100), pid=pid if type(pid) is int and pid > 0 else None,
         partial=partial, lines=lines, operations=_operations(lines, data),
         flow=data["code_flow"] if isinstance(data.get("code_flow"), dict) and data.get("mode") != "machine_listing" else None,
+        calls=_calls(data), literals=_texts(data.get("literals"), 30, 90), callers=_texts(data.get("callers"), 10, 80),
     )
     agent._code_followup = source
     memo["last_code"] = {"run_id": run_id, "name": source.name, "pid": source.pid, "node": source.node,
                          "evidence_id": source.evidence_id}
+
+
+_RUNTIME = ("runtime.", "internal/", "sync.", "sync/", "type:", "go:", "reflect.", "unicode/", "strconv.", "errors.")
+
+
+def _calls(data) -> tuple[str, ...]:
+    """Called functions, the program's own and library calls before Go runtime helpers."""
+    from .screens import v
+    calls = []
+    for call in data.get("calls") or []:
+        name = v(call.get("name"), 90) if isinstance(call, dict) else None
+        if name:
+            count = call.get("count") if type(call.get("count")) is int else 1
+            calls.append((name.startswith(_RUNTIME), -count, name + (f" ×{count}" if count > 1 else "")))
+    return tuple(text for _, _, text in sorted(calls)[:40])
+
+
+def _texts(values, limit, width) -> tuple[str, ...]:
+    from .screens import v
+    return tuple(text for value in (values or []) if isinstance(value, str) and (text := v(value, width)))[:limit]
+
+
+def _purpose(source) -> dict:
+    """What the function is for: the model reads its calls, strings and first lines.
+
+    No line-by-line assignments: the analyst asks what kind of function this is."""
+    body, paths = ["이 함수의 역할을 판단할 근거입니다."], []
+    if source.calls:
+        body.append("호출하는 함수: " + ", ".join(source.calls))
+        paths.append("/calls")
+    if source.literals:
+        body.append("문자열: " + " · ".join(f'"{text}"' for text in source.literals))
+        paths.append("/literals")
+    if source.callers:
+        body.append("이 함수를 부르는 곳: " + ", ".join(source.callers))
+        paths.append("/callers")
+    first = [(number, line) for number, line in source.lines if line.strip()][:15]
+    if first:
+        body.append("의사코드 앞부분:")
+        body.extend(f"  L{number:03d} {_backtick(line.strip())}" for number, line in first)
+        paths.extend(f"/pseudocode/{number - 1}" for number, _ in first)
+    return dict(_response(source, body, paths), code_question="purpose")
 
 
 def _groups(operations, *, flow):
@@ -431,7 +480,9 @@ def answer_routed(agent, question: str, *, target=None) -> dict:
         return {"status": "clarification", "message": f"표시한 의사코드 범위에 {selected_line}번 줄이 없습니다."}
     facets = [(label, field) for label, field, pattern in _FACET_WORDS if pattern.search(question)]
     wants_paths = "흐름" in q or (line_match is not None and _BRANCH_REQUEST.fullmatch(line_match["request"]) is not None)
-    if facets:
+    if selected_line is None and not facets and not wants_paths and _PURPOSE.search(_SUBJECT.sub("", q)):
+        result = _purpose(source)
+    elif facets:
         result = _describe_facets(source, facets, selected_line=selected_line, wants_paths=wants_paths)
     else:
         result = _describe(source, selected_line=selected_line, wants_paths=wants_paths, flow="흐름" in q)
@@ -476,14 +527,19 @@ def answer(agent, question: str) -> dict | None:
         wants_paths = bool(_BRANCH_REQUEST.fullmatch(request))
         if wants_paths or _LINE_EXPLAIN.fullmatch(request):
             selected_line = int(line_match["label"] or line_match["num"])
+    purpose = False
     if selected_line is None:
         subject = _SUBJECT.match(q)
-        if not subject or not _EXPLAIN.fullmatch(q[subject.end():]):
+        rest = q[subject.end():] if subject else ""
+        purpose = bool(subject) and "흐름" not in q and _PURPOSE.search(rest) is not None
+        if not subject or not (purpose or _EXPLAIN.fullmatch(rest)):
             return None
         wants_paths = "흐름" in q
     source = getattr(agent, "_code_followup", None)
     if source is None or source.run_id != agent.state.get("run_id"):
         return {"status": "clarification", "message": _NO_SOURCE}
+    if purpose:
+        return _purpose(source)
     return _describe(source, selected_line=selected_line, wants_paths=wants_paths, flow="흐름" in q)
 
 

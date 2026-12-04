@@ -16,7 +16,7 @@ import time
 import uuid
 from collections.abc import Callable
 
-_TOOLS = frozenset({"get_result", "find_rows", "extract_iocs", "get_evidence"})
+_TOOLS = frozenset({"get_result", "find_rows", "get_evidence"})
 _MAX_LINE = 64 * 1024
 _MAX_RESPONSE = 1024 * 1024
 _MAX_SOURCE = 64 * 1024

@@ -13,12 +13,11 @@ from typing import Any
 
 from .manual import PLAN_SCREENS, POD_SECTIONS, ROUTE_MANUAL, VIEWS
 
-ROUTES = ("server", "analyze", "query", "ioc", "report")
+ROUTES = ("server", "analyze", "query", "report")
 TOOLS = {
     "server": ("list_dumps", "list_runs", "server_status", "get_audit", "cleanup"),
     "analyze": ("check_case", "start_analysis", "get_status"),
-    "query": ("get_result", "extract_iocs", "get_evidence"),
-    "ioc": ("extract_iocs", "lookup_iocs"),
+    "query": ("get_result", "get_evidence"),
     "report": ("get_evidence", "build_report", "list_reports"),
 }
 # scope: project = about these dumps/this server; general = a concept question;
@@ -473,9 +472,9 @@ _SYSTEM = (
     "인사·잡담·다른 주제면 off. general/off이면 route=none, action=null.\n"
     "- '분석'이라는 단어만으로 새 분석을 시작하지 않는다. run 여러 건의 목록은 끝난 것이어도 server의 list_runs, "
     "run 한 건의 진행 상태만 물으면 analyze의 get_status, 빠진 수집 범위·진단 오류 등 끝난 결과 안의 내용은 query다.\n"
-    "- 결과에 있는 공개 IOC를 추려 달라고 하면 ioc/extract_iocs. 외부 평판을 명시적으로 조회해 달라고 할 때만 lookup_iocs.\n"
+    "- IOC·지표(공개 IP, 도메인, URL, 해시)를 물으면 query의 indicators 화면을 고른다. 외부 평판 조회는 하지 않는다.\n"
     "- action은 칸 설명서에 적힌 도구 이름만 쓴다. query는 보통 null. [직전 의사코드]에 나온 함수의 동작이나 코드 줄 설명만 물으면 "
-    "explain_code와 refs=[]를 쓴다. 직전 함수의 특정 줄·참/거짓 분기를 묻는 질문도 포함한다. 새 코드 조회나 추가 조사도 요구하면 null.\n"
+    "explain_code와 refs=[]를 쓴다. 직전 함수가 무슨 함수인지, 특정 줄·참/거짓 분기를 묻는 질문도 포함한다. 새 코드 조회나 추가 조사도 요구하면 null.\n"
     "- refs: 질문이 [직전 화면]의 항목을 가리킬 때만 그 #번호. 아니면 [].\n"
     "- mentions: 질문에 새로 나온 덤프(case)·run·pod·IOC 이름을 사용자가 쓴 그대로 넣는다. 목록에 없어도 고치거나 "
     "비슷한 이름으로 바꾸지 않는다. 없으면 {}.\n"
@@ -530,7 +529,6 @@ _EXAMPLES = (
     ("세션이 run lab-b-1 때보다 늘었어?", None,
      _answer("lab-b-1과 현재 run의 세션 비교", "project", "query",
              plan={"screens": [{"view": "sessions"}], "need": "show", "compare": "lab-b-1"})),
-    ("관측된 공개 IP의 외부 평판을 조회해", None, _answer("공개 IP 외부 평판 조회", "project", "ioc", action="lookup_iocs")),
     ("이 근거로 HTML 보고서를 생성해", None, _answer("HTML 보고서 생성", "project", "report", action="build_report")),
     ("주말에 뭐 하지?", None, _answer("덤프 분석과 관계없는 잡담", "off", NO_ROUTE)),
     ("eBPF가 뭐야?", None, _answer("eBPF 개념 설명 요청", "general", NO_ROUTE)),
@@ -594,8 +592,6 @@ class Router:
                 mentions[key] = match.group(1)
         if "보고서" in q or re.search(r"\breport\b(?!-api)", q) or "pdf" in q:
             return RouteDecision("report", mentions=mentions, action="list_reports" if "목록" in q else "build_report")
-        if any(x in q for x in ("평판", "reputation", "외부 조회", "ioc 조회")):
-            return RouteDecision("ioc", mentions=mentions, action="lookup_iocs")
         if any(x in q for x in ("분석 돌", "분석 시작", "analyze", "분석 끝", "진행", "입력 검사")):
             action = "get_status" if any(x in q for x in ("끝", "진행", "상태", "status")) else "check_case" if "검사" in q else "start_analysis"
             return RouteDecision("analyze", mentions=mentions, action=action)
@@ -606,7 +602,7 @@ class Router:
                    "pods": ("파드 목록", "pods"), "timeline": ("순서", "타임라인", "timeline"),
                    "between": ("통신", "between"), "sessions": ("세션", "sessions"),
                    "processes": ("프로세스", "processes"), "activities": ("행위", "activities"),
-                   "indicators": ("지표", "indicators"), "drift": ("memfd", "변조", "drift"),
+                   "indicators": ("지표", "indicators", "ioc"), "drift": ("memfd", "변조", "drift"),
                    "secrets": ("키", "토큰", "secrets"), "pod": ("파드 자세", "pod detail"),
                    "summary": ("전체", "요약", "summary")}
         if any(x in q for x in ("파 봐", "파봐", "뭘 했", "조사해", "codeact")):

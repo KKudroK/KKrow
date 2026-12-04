@@ -44,6 +44,27 @@ class CodeFollowupTests(unittest.TestCase):
         self.assertIn("`ready`이면 `loc_50`으로 분기합니다. [L003]", result["message"])
         self.assertIn("실제 실행·성공 여부", result["message"])
 
+    def test_what_kind_of_function_hands_the_model_calls_and_strings(self):
+        data = detail(["func main() {", "    flag.Parse()", "    conn = net.DialTimeout(addr)", "}"])
+        data["evidence"]["data"].update(
+            calls=[{"name": "runtime.mapassign_faststr", "count": 20}, {"name": "net.DialTimeout", "count": 1},
+                   {"name": "flag.(*FlagSet).String", "count": 3}],
+            literals=["198.51.100.77:3333", "JSON-RPC pool address"], callers=["runtime.main"])
+        capture(self.agent, data)
+        result = answer(self.agent, "이거 무슨 함수야?")
+        self.assertEqual(result["code_question"], "purpose")
+        self.assertIn("호출하는 함수: flag.(*FlagSet).String ×3, net.DialTimeout, runtime.mapassign_faststr ×20",
+                      result["message"])
+        self.assertIn('문자열: "198.51.100.77:3333" · "JSON-RPC pool address"', result["message"])
+        self.assertIn("이 함수를 부르는 곳: runtime.main", result["message"])
+        self.assertIn("L003 `conn = net.DialTimeout(addr)`", result["message"])
+        self.assertNotIn("대입합니다", result["message"])
+        self.agent.model.chat.assert_not_called()
+        for question in ("이 함수 뭐 하는 함수야?", "이거 뭐야", "이 함수 역할이 뭐야?", "그 함수 용도 알려 줘"):
+            self.assertEqual(answer_routed(self.agent, question).get("code_question"), "purpose", question)
+        for question in ("이 함수가 호출하는 함수는?", "3번 줄 뭐야?", "이 함수 무슨 뜻이야?"):
+            self.assertIsNone(answer_routed(self.agent, question).get("code_question"), question)
+
     def test_leaves_new_query_and_mixed_instruction_for_normal_routing(self):
         capture(self.agent, detail())
         self.assertIsNone(answer(self.agent, "worker 함수 의사코드 보여 줘"))

@@ -774,6 +774,8 @@ def run(agent, decision):
         return agent.need_run()
     if decision.action == "explain_code":
         result = _explain_displayed_code(agent, decision, question, plan)
+        if result.get("code_question") == "purpose":
+            return result  # the answer node interprets the function from its calls and strings
         # Older show plans retain the checked deterministic explanation of the cited operation.
         if result.get("status") == "ok" and (plan["need"] == EXPLAIN or raw_plan is not None):
             from .. import query_answer

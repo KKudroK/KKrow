@@ -141,8 +141,14 @@ class RouterRegressionTests(unittest.TestCase):
         from agent.manual import ROUTE_MANUAL
         from agent.router import _SYSTEM
         self.assertIn(ROUTE_MANUAL, _SYSTEM)
-        for tool in ("list_dumps", "list_runs", "start_analysis", "lookup_iocs", "build_report"):
+        for tool in ("list_dumps", "list_runs", "start_analysis", "build_report"):
             self.assertIn(tool, ROUTE_MANUAL)
+        # 12-04: IOCs are read with show indicators; no IOC route or external lookup.
+        from agent.router import ROUTES
+        self.assertNotIn("ioc", ROUTES)
+        for tool in ("extract_iocs", "lookup_iocs"):
+            self.assertNotIn(tool, _SYSTEM)
+        self.assertIn("indicators 화면", _SYSTEM)
 
     def test_prompt_contains_varied_valid_examples_without_changing_raw_answer(self):
         class Model:

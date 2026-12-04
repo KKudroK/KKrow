@@ -168,7 +168,7 @@ VIEW_WORDS = {"timeline": ("타임라인", "시간순"), "drift": ("변조 흔�
               "secrets": ("비밀정보",), "pods": ("파드 목록",), "summary": ("전체 요약",),
               "between": ("통신 관계",), "diff": ("레플리카 비교",), "processes": ("프로세스 목록", "프로세스 계보"),
               "code": ("의사코드", "디스어셈", "pseudocode", "disasm", "함수 목록", "코드 보여", "코드 분석", "코드를 보여"),
-              "activities": ("행위 기록", "활동 기록", "한 일 목록"), "indicators": ("지표 목록", "indicator"),
+              "activities": ("행위 기록", "활동 기록", "한 일 목록"), "indicators": ("지표 목록", "indicator", "ioc", "IOC"),
               "host-accesses": ("호스트 접근",), "sockets": ("소켓 목록", "소켓 상태", "열린 소켓"),
               "log": ("커널 로그", "dmesg", "printk"), "find": ("전체 검색",),
               "conntrack": ("conntrack", "연결 추적"),
@@ -244,7 +244,6 @@ analyze (분석 실행) — 새 분석을 시작하거나 run 한 건의 진행�
 - check_case: 분석 전에 입력 파일만 검사한다.
 - get_status: 선택된 run 한 건이 어디까지 됐는지 본다(진행 중·끝남·실패, 로그 끝부분). 예: 분석 끝났어?, 아직 돌아가? 분석에서 빠진 범위·오류를 묻는 질문은 query에서 summary 또는 diagnostics를 고른다.
 query (결과 조회) — 끝난 run의 결과를 읽는다. 보여 준 함수 한 개를 이어서 설명하는 요청만 action=explain_code. 새 조회 또는 여러 작업이 섞인 요청은 action=null로 조회 계획을 세운다.
-ioc (외부 평판) — 결과에서 공개 IP·도메인·해시를 추린다(extract_iocs). 외부 평판 조회를 분명히 요청할 때만 lookup_iocs(승인 필요). 원본 덤프나 파일은 보내지 않는다.
 report (보고서) — 보고서 파일을 명시적으로 요청할 때만 build_report(PDF/HTML). 만든 보고서 목록은 list_reports."""
 
 VIEW_MANUAL = """[화면 설명서] rrudrok 분석 결과 화면. 화면 하나가 한 가지 대상을 보여 준다.
@@ -276,7 +275,7 @@ VIEW_MANUAL = """[화면 설명서] rrudrok 분석 결과 화면. 화면 하나�
 - open-files: 프로세스가 현재 열고 있는 파일 디스크립터와 연결 자원. 과거에 파일을 연 행위는 activities. query는 경로.
 - host-accesses: 컨테이너가 호스트 자원에 닿은 경로(호스트 파일을 열고 있음·호스트 경로 마운트·장치 파일), 심각도. kind: held_file, mapped_mount, device_node.
 - namespaces: 네임스페이스 및 소속. kind net은 네트워크 네임스페이스, option host는 호스트 네임스페이스에 한정한다.
-- indicators: 결과에서 뽑은 사실 지표(IP, 도메인, URL, SHA-256)와 나온 곳. kind: ip, domain, url, sha256. query는 값 검색어.
+- indicators: IOC·지표. 결과에서 뽑은 IP, 도메인, URL, SHA-256과 나온 곳. kind: ip, domain, url, sha256. query는 값 검색어.
 5단계 행위·시간
 - activities: 누가(프로세스) 무엇을 했는지(KAIROS 9가지 동사: start, close, clone, open, exec, read, write, send, receive)와 대상. kind는 동사, query는 대상 이름. 접속·연결은 sockets와 함께 kind 없이 query=상대 주소. 삭제한 파일은 files option unlinked.
 - timeline: 행위와 수집 시각을 시간순으로. kind: in_progress(수집 순간 진행 중), retained(남아 있음), residual(잔존).

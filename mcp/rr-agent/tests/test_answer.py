@@ -206,37 +206,14 @@ class AnswerNodeTests(unittest.TestCase):
                 self.assertEqual(result["answer_node"], "fixed")
                 self.assertEqual(len(self.model.messages), 1)
 
-    def test_ioc_extraction_is_code_written_from_items(self):
-        service = FakeService()
-        original = service.call
-        service.call = lambda name, args: ({"status": "ok", "run_id": "drive-1", "items": [
-            {"type": "ip", "value": "203.0.113.7", "evidence_ids": ["E-0123456789abcdef"]}]}
-            if name == "extract_iocs" else original(name, args))
-        # 12-01 RS04: the model took 86 s for this list; code writes it now.
-        agent = self.agent([route(route="ioc", action="extract_iocs")], service)
+    def test_ioc_is_no_longer_a_route(self):
+        # 12-04: IOCs come from rrudrok show (indicators); the router cannot pick an IOC tool.
+        agent = self.agent([route(route="ioc", action="extract_iocs")])
         agent.handle("/use drive-1")
-        result = agent.handle("공개 IOC 뭐 있어? 외부 조회 말고")
-        self.assertEqual(result["answer_node"], "fixed")
-        self.assertIn("203.0.113.7", result["message"])
-        self.assertIn("아직 외부로 보내지 않았습니다", result["message"])
-
-
-    def test_ioc_request_with_explicit_negation_only_extracts(self):
-        for action in ("extract_iocs", "lookup_iocs"):
-            with self.subTest(action=action):
-                service = FakeService()
-                original = service.call
-                service.call = lambda name, args: (
-                    {"status": "ok", "run_id": "drive-1", "items": [{"type": "ip", "value": "203.0.113.7"}],
-                     "scanned": ["between"], "failed": []}
-                    if name == "extract_iocs" else original(name, args))
-                agent = self.agent([route(route="ioc", action=action)], service)
-                agent.handle("/use drive-1")
-                result = agent.handle("공개 IOC 뭐 있어? 외부 조회 말고")
-                self.assertEqual(result["status"], "ok")
-                self.assertIn("203.0.113.7", result["message"])
-                self.assertNotIn("lookup_iocs", [name for name, _ in service.calls])
-                self.assertEqual(len(self.model.messages), 1)
+        agent.handle("공개 IOC 뭐 있어?")
+        called = [name for name, _ in self.service.calls]
+        self.assertNotIn("extract_iocs", called)
+        self.assertNotIn("lookup_iocs", called)
 
     def test_report_uses_stored_evidence_without_a_model_summary(self):
         agent = self.agent([route(route="report", action="build_report")])
