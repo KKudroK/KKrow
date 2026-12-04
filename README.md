@@ -221,23 +221,37 @@ kkrow mcp --run rs01_s3 --debug
 
 ## 실제 실행 화면
 
-### 1. VirusTotal API 키 등록 및 네트워크 IoC 평판 조회
+### 1. 입력 사전 검증(`--check-inputs`) · 결과 선택(`use`) · 요약(`summary`)
+
+`kkrow analyze --case .\dumps\rs01_s3\ --check-inputs`로 4노드 입력과 ISF 경로를 검증하고, `kkrow use .\runs\rs01_s3\`와 `kkrow show summary`로 분석 완료 상태와 전체 집계(4노드 · 43파드 · 656프로세스 · 824행위 · 790고루틴)를 확인한 화면입니다.
+
+![kkrow analyze --check-inputs, use 및 show summary 실행 결과](docs/images/captures/cli_check_summary.png)
+
+### 2. VirusTotal API 키 등록 및 네트워크 IoC 평판 조회
 
 `kkrow ioc --key`로 키를 화면 노출 없이 OS 자격 증명 저장소에 저장하고, `kkrow ioc search`로 `RS01_S3`에서 관측된 공인 IP 4건의 평판을 VirusTotal API v3에서 조회해 `analysis.db`에 기록한 화면입니다.
 
 ![kkrow ioc --key와 kkrow ioc search 실행 결과](docs/images/captures/cli_ioc_search.png)
 
-### 2. 수집 범위(`coverage`)·공인 IP 중복 제거·`TIME_WAIT` 파드 귀속 조회
+사설 주소를 걸러내고 중복을 묶은 공인 IP 4건의 VirusTotal 평판(`malicious=8, 4, 1`, `suspicious=1`)을 한 화면에서 확인할 수 있습니다.
 
-노드별 4개 수집기(`kernel_fds`, `kernel_pipes`, `kernel_structures`, `kernel_threads`)의 완전성 기록(`status=complete_for_policy`)과, 사설 주소를 걸러내고 중복을 묶은 공인 IP 4건의 VirusTotal 평판(`malicious=8, 4, 1`, `suspicious=1`)을 한 화면에서 확인할 수 있습니다.
+![kkrow ioc search와 공인 IP 평판 조회 결과](docs/images/captures/cli_show_ioc_indicators.png)
 
-![kkrow show coverage와 공인 IP 평판 조회 결과](docs/images/captures/cli_show_coverage_ioc.png)
+### 3. 수집 범위(`coverage`) · `TIME_WAIT` 파드 귀속 · Wave 7 조회
 
-종료된 연결인 `TIME_WAIT` 소켓(`10.244.3.4:42714 -> 169.254.169.254:80`)에 `timewait_netns` 근거로 `payment-dispatcher` 파드가 귀속되고, 해당 IMDS 잔존 `send` 행위와 `45.9.150.36:80`의 출발 포트별 3개 흐름, `bindings --comm`, `files --unlinked-only --target-only`가 정확히 조회됩니다.
+노드별 4개 수집기(`kernel_fds`, `kernel_pipes`, `kernel_structures`, `kernel_threads`)의 완전성 기록 16행(`status=complete_for_policy`)을 모두 확인할 수 있습니다.
 
-![TIME_WAIT 파드 귀속, 잔존 활동, bindings --comm, 대상 파드 삭제 파일 조회 결과](docs/images/captures/cli_show_timewait_wave7.png)
+![kkrow show coverage 16행 조회 결과](docs/images/captures/cli_show_coverage.png)
 
-### 3. `kkrow mcp` 한국어 질의와 근거 기반 응답 (서울 EC2 `gpt-oss:20b`)
+종료된 연결인 `TIME_WAIT` 소켓(`10.244.3.4:42714 -> 169.254.169.254:80`)에 `timewait_netns` 근거로 `payment-dispatcher` 파드가 귀속되고, 해당 IMDS 잔존 `send` 행위와 `45.9.150.36:80`의 출발 포트별 3개 흐름이 정확히 조회됩니다.
+
+![TIME_WAIT 파드 귀속, IMDS 잔존 send 및 외부 IP 행위 조회 결과](docs/images/captures/cli_show_timewait_imds.png)
+
+`bindings --comm compute-worker`와 대상 파드 우선 삭제 파일 조회(`files --unlinked-only --target-only`) 결과입니다.
+
+![bindings --comm과 대상 파드 삭제 파일 조회 결과](docs/images/captures/cli_show_bindings_files.png)
+
+### 4. `kkrow mcp` 한국어 질의와 근거 기반 응답 (서울 EC2 `gpt-oss:20b`)
 
 저장된 VirusTotal 평판을 외부 재조회 없이 `show indicators --with-reputation`으로 읽어와 근거 번호(`[E-…]`)와 함께 답변합니다.
 
@@ -247,7 +261,7 @@ kkrow mcp --run rs01_s3 --debug
 
 ![kkrow mcp에서 169.254.169.254 IMDS 접속 파드와 활동 질의 결과](docs/images/captures/mcp_imds_timewait.png)
 
-### 4. Go 객체-커널 소켓 연결 (`RS07_S3`) 및 cBPF 패킷 필터·교차 노드 통신 (`RS09_S3`)
+### 5. Go 객체-커널 소켓 연결 (`RS07_S3`) 및 cBPF 패킷 필터·교차 노드 통신 (`RS09_S3`)
 
 `RS07_S3`에서는 공인 IP 평판(`178.62.86.114`, `malicious=3`)과 호스트 변조 파일(`drift`), 그리고 Go 힙 객체(`net.TCPConn`, `tls.Conn`, `net/http.Client`)가 커널 소켓 구조체(`sock:0xffff...`)와 연결된 37건을 바로 추적합니다.
 
