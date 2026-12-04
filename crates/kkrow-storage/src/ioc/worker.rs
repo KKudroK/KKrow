@@ -36,7 +36,7 @@ impl SearchStopReason {
             Self::KeyInputFailed => "Could not read the hidden terminal input.",
             Self::KeyEmpty => "The VirusTotal API key is empty.",
             Self::InvalidKey => {
-                "Invalid VirusTotal API key format. Run `kkrow ioc --key` to register it again."
+                "Use a nonempty VirusTotal API key containing only printable ASCII characters and no spaces."
             }
             Self::AuthRejected => "VirusTotal rejected the key or account permissions.",
             Self::RateLimited => "VirusTotal request limit reached.",

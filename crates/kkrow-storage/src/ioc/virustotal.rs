@@ -9,6 +9,13 @@ use ureq::Agent;
 const API_BASE: &str = "https://www.virustotal.com/api/v3";
 const RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 
+pub fn validate_api_key(api_key: &str) -> Result<(), SearchStopReason> {
+    if api_key.is_empty() || !api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(SearchStopReason::InvalidKey);
+    }
+    Ok(())
+}
+
 pub(super) struct VirusTotal {
     agent: Agent,
     api_key: HeaderValue,
@@ -16,9 +23,7 @@ pub(super) struct VirusTotal {
 
 impl VirusTotal {
     pub(super) fn new(api_key: &str) -> Result<Self, SearchStopReason> {
-        if api_key.is_empty() || !api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(SearchStopReason::InvalidKey);
-        }
+        validate_api_key(api_key)?;
         let mut api_key =
             HeaderValue::from_str(api_key).map_err(|_| SearchStopReason::InvalidKey)?;
         api_key.set_sensitive(true);

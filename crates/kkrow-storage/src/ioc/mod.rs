@@ -5,6 +5,7 @@ mod virustotal;
 mod worker;
 
 pub use store::{IocReputation, IocStore, PendingCandidates};
+pub use virustotal::validate_api_key;
 pub use worker::{run_search, SearchStopReason, SearchSummary};
 
 use anyhow::Result;
