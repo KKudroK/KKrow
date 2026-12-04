@@ -72,6 +72,7 @@ class RrudrokJSON:
     def __init__(self):
         self.calls = []
         self.pods = PODS
+        self.indicators = []
 
     def show(self, path, view, **kwargs):
         self.calls.append((view, kwargs))
@@ -79,6 +80,8 @@ class RrudrokJSON:
             rows = self.pods
         elif view == "drift":
             rows = [r for r in DRIFT if not kwargs.get("kind") or r["drift_kind"] == kwargs["kind"]]
+        elif view == "indicators":
+            rows = self.indicators
         elif view == "summary":
             return SUMMARY
         elif view == "pod":
@@ -137,6 +140,32 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(len(pods), 27)
         self.assertEqual(pods[0], {"uid": "uid-victim", "label": "attack-lab/t1190-victim", "state": "target",
                                    "dumps": 3, "live": 2, "node": "worker-1"})
+
+    def test_indicator_reputation_counts_rows_before_paging_and_shows_the_lookup_target(self):
+        self.cli.indicators = [
+            {"indicator_kind": "url", "indicator_value": "https://example.org/page", "source_table": "sessions",
+             "lookup_target": {"kind": "domain", "value": "example.org"},
+             "reputation": {"last_analysis_stats": {"malicious": 8, "suspicious": 1, "harmless": 48, "undetected": 36},
+                            "last_analysis_date": 1796174759, "fetched_at": 1796378125}},
+            {"indicator_kind": "ip", "reputation": {"last_analysis_stats": {"suspicious": 1}}},
+            {"indicator_kind": "ip", "reputation": {"last_analysis_stats": {"malicious": 0}}},
+            {"indicator_kind": "ip", "reputation": None},
+        ]
+        text = render_result(self.get("indicators", limit=1))
+        self.assertIn("저장된 평판이 있는 지표 3건 · 악성 또는 의심 판정이 있는 지표 2건", text)
+        self.assertIn("1. url · https://example.org/page · sessions · target=domain:example.org", text)
+        self.assertIn("VirusTotal malicious=8개 suspicious=1개 harmless=48개 undetected=36개", text)
+        self.assertIn("last_analysis_date=1796174759 fetched_at=1796378125", text)
+        self.assertIn("전체 4건 중 1건 표시", text)
+
+    def test_indicator_without_stored_reputation_keeps_the_observed_fields(self):
+        row = {"indicator_kind": "ip", "indicator_value": "45.9.148.108", "source_table": "conntrack"}
+        for extra in ({}, {"reputation": None, "lookup_target": {"kind": "ip", "value": "45.9.148.108"}}):
+            with self.subTest(extra=extra):
+                self.cli.indicators = [{**row, **extra}]
+                text = render_result(self.get("indicators"))
+                self.assertIn("1. ip · 45.9.148.108 · conntrack", text.splitlines())
+                self.assertNotIn("저장된 평판", text)
 
     def test_grouped_pods_count_the_whole_result_and_keep_screen_refs(self):
         legacy_dump = pod("left", "target", "left")

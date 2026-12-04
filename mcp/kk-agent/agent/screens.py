@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 
-from mcp_server.digest import pod_dump_count, pod_label, pod_node, process_flags
+from mcp_server.digest import indicator_reputation_counts, pod_dump_count, pod_label, pod_node, process_flags
 from mcp_server.shaping import redact
 from .router import safe_evidence
 from .style import CODE_PREFIX
@@ -148,6 +148,24 @@ def _filter_line(row):
                  _owners(row), v(row.get("summary"), 160))
 
 
+def _indicator_line(row):
+    kind, value = row.get("indicator_kind"), row.get("indicator_value")
+    target = row.get("lookup_target")
+    target_label = None
+    if isinstance(target, dict) and target.get("value") and (target.get("kind"), target["value"]) != (kind, value):
+        target_label = "target=" + _join(v(target.get("kind"), 10), v(target["value"], 253), sep=":")
+    report = row.get("reputation")
+    reputation = None
+    if isinstance(report, dict):
+        stats = report.get("last_analysis_stats")
+        counts = [f"{key}={stats[key]}개" for key in ("malicious", "suspicious", "harmless", "undetected", "timeout")
+                  if isinstance(stats, dict) and type(stats.get(key)) is int and stats[key] >= 0]
+        dates = [f"{key}={report[key]}" for key in ("last_analysis_date", "fetched_at") if type(report.get(key)) is int]
+        reputation = _join("VirusTotal", *counts, *dates, sep=" ")
+    return _join(v(kind, 10), v(value, 70), v(row.get("source_table"), 20),
+                 v(row.get("file_path"), 50), _pid(row.get("host_pid")), target_label, reputation)
+
+
 def line(view: str, row, kind: str | None = None) -> str:
     """One row as one line; kind names the list a pod dossier row came from."""
     if not isinstance(row, dict):
@@ -282,8 +300,7 @@ def line(view: str, row, kind: str | None = None) -> str:
                      v(row.get("host_path"), 60) or v(row.get("resource_path"), 60) or v(row.get("devname"), 30),
                      _pid(row.get("host_pid")), pod_label(row))
     if key == "indicators":
-        return _join(v(row.get("indicator_kind"), 10), v(row.get("indicator_value"), 70), v(row.get("source_table"), 20),
-                     v(row.get("file_path"), 50), _pid(row.get("host_pid")))
+        return _indicator_line(row)
     if key in ("diff", "replica_differences"):
         return _join(v(row.get("severity"), 10), v(row.get("diff_category"), 20), v(row.get("summary"), 90),
                      v(row.get("workload_stem"), 40))
@@ -412,8 +429,8 @@ def _count_line(view, table) -> str:
 SAME_NAMES = 3  # same-name pods listed by name; the rest are counted
 
 
-def digest_lines(view: str, table: dict) -> list[str]:
-    if not isinstance(table, dict) or not table:
+def digest_lines(view: str, table: dict, rows=()) -> list[str]:
+    if not isinstance(table, dict) or not (table or rows):
         return []
     lines = []
     if view == "summary":
@@ -485,6 +502,18 @@ def digest_lines(view: str, table: dict) -> list[str]:
             lines.append(f"조건 없이 보면 {COUNT_NAMES.get(view, TITLES.get(view, '결과'))} {whole}{UNITS.get(view, '건')}입니다.")
     lines.extend(_groups(table.get("groups")))
     extra = []
+    if view == "indicators":
+        counts = table
+        scope = "읽은 범위에서 " if table.get("partial") else ""
+        if "with_reputation" not in table:
+            # Older saved digests and later pages can have reports only in the displayed rows.
+            counts = indicator_reputation_counts(row for _, row in rows)
+            scope = "표시된 행 중 "
+        elif table.get("known_total") and type(table.get("digest_rows")) is int:
+            scope = f"처음 읽은 {table['digest_rows']}건 중 "
+        if counts.get("with_reputation"):
+            extra.append(f"{scope}저장된 평판이 있는 지표 {counts['with_reputation']}건"
+                         f" · 악성 또는 의심 판정이 있는 지표 {counts['malicious_or_suspicious']}건")
     if view == "pods":
         for key, label in (("with_dumps", "Pod 덤프 있는 파드"), ("live", "살아 있는 프로세스가 있는 파드"), ("unnamed", "이름 없는 파드")):
             if type(table.get(key)) is int:
@@ -631,11 +660,11 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
     if pod_scope:
         title += f" · 파드 {v(pod_scope, 120)}만"
     lines = [f"■ {title} [{envelope.get('id')}]"]
-    lines.extend(digest_lines(display_view, table))
+    rows = display_rows(envelope)
+    lines.extend(digest_lines(display_view, table, rows))
     data = envelope.get("data")
     if view == "code" and isinstance(data, dict) and isinstance(data.get("pseudocode"), list):
         lines.extend(code_lines(data))
-    rows = display_rows(envelope)
     grouped_pods = view == "pods" and envelope.get("group_by") == "node"
     if grouped_pods:
         counts = table.get("by_node") or {}

@@ -218,6 +218,16 @@ def _indicator_key(row):
     return {"sha256": 0, "url": 1, "domain": 2}.get(kind, 3)
 
 
+def indicator_reputation_counts(rows):
+    reports = (_get(row, "reputation.last_analysis_stats") for row in rows)
+    stored = [stats for stats in reports if isinstance(stats, dict)]
+    if not stored:
+        return {}
+    flagged = sum(any(type(stats.get(key)) is int and stats[key] > 0 for key in ("malicious", "suspicious"))
+                  for stats in stored)
+    return {"with_reputation": len(stored), "malicious_or_suspicious": flagged}
+
+
 def _filter_signature(row):
     if isinstance(row, dict) and type(row.get("insn_count")) is int and row["insn_count"] >= 0:
         return (_text(row.get("filter_kind"), 30) or "unknown", row["insn_count"])
@@ -344,6 +354,8 @@ def _list(view, rows):
     if view in BY_POD and rows:
         out["by_pod"] = _rows_by_pod(rows, view)
     dicts = [r for r in rows if isinstance(r, dict)]
+    if view == "indicators":
+        out.update(indicator_reputation_counts(dicts))
     if view == "drift":
         out["unlinked"] = sum(1 for r in dicts if r.get("unlinked") is True)
     if view == "secrets":
