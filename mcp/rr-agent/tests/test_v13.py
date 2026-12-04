@@ -1,9 +1,9 @@
-"""rrudrok 27204e2 (Schema v13) and rr-agent: the contract, the code view, the CLI.
+"""Schema v13 compatibility between kkrow and rr-agent.
 
-The fixture is that rrudrok's own `show capabilities --json`, trimmed. When
-rrudrok drops a command or a filter, these tests fail before an analyst
+The fixture is the trimmed `show capabilities --json` output from revision
+27204e2. When kkrow drops a command or a filter, these tests fail before an analyst
 gets a wrong screen. tests/test_v13.py::LiveTests runs the real binary on the
-seed database when both are present (RRUDROK_BIN, RRUDROK_SEED_OUT)."""
+seed database when both are present (KKROW_BIN, KKROW_SEED_OUT)."""
 import json
 import os
 import tempfile
@@ -17,7 +17,7 @@ from agent.cells.query import function_name, ground
 from agent.router import RouteDecision
 from mcp_server import rrudrok_cli
 from mcp_server.config import Config
-from mcp_server.rrudrok_cli import CLIError, RrudrokCLI
+from mcp_server.rrudrok_cli import CLIError, KkrowCLI, RrudrokCLI
 from mcp_server.service import Service
 
 CAPS = json.loads((Path(__file__).parent / "fixtures" / "rrudrok_capabilities_27204e2.json").read_text(encoding="utf-8"))
@@ -59,14 +59,25 @@ class CLITests(unittest.TestCase):
         return run.call_args.args[0]
 
     def test_profile_is_set_for_every_call(self):
-        cli = RrudrokCLI("rrudrok")
+        self.assertIs(KkrowCLI, RrudrokCLI)
+        cli = KkrowCLI()
+        self.assertEqual(cli.executable, "kkrow")
         with patch("subprocess.run") as run:
             run.return_value.returncode = 0
             with self.assertRaises(CLIError):  # empty stdout is not JSON; the env is what matters
                 cli.run_json(["show", "summary"])
-        self.assertEqual(run.call_args.kwargs["env"]["RRUDROK_JSON_PROFILE"], "rr-agent")
+        for name in ("KKROW_JSON_PROFILE", "RRUDROK_JSON_PROFILE"):
+            self.assertEqual(run.call_args.kwargs["env"][name], "rr-agent")
 
-    def test_selectors_become_rrudrok_flags(self):
+    def test_show_page_clears_inherited_profiles(self):
+        profiles = dict(KKROW_JSON_PROFILE="rr-agent", RRUDROK_JSON_PROFILE="rr-agent")
+        with patch.dict(os.environ, profiles), patch("subprocess.run") as run:
+            run.return_value.returncode = 0
+            with self.assertRaises(CLIError):
+                KkrowCLI().show_page(Path("out"), "nodes")
+        self.assertTrue(profiles.keys().isdisjoint(run.call_args.kwargs["env"]))
+
+    def test_selectors_become_kkrow_flags(self):
         args = self.args("activities", kind="send", query="pool", pod="ns/p")
         self.assertEqual(args[args.index("--verb") + 1], "send")
         self.assertEqual(args[args.index("--object") + 1], "pool")
@@ -75,7 +86,7 @@ class CLITests(unittest.TestCase):
         args = self.args("drift", query="/tmp")
         self.assertEqual(args[args.index("--path") + 1], "/tmp")
 
-    def test_pod_is_never_sent_where_rrudrok_refuses_it(self):
+    def test_pod_is_never_sent_where_kkrow_refuses_it(self):
         with self.assertRaises(ValueError):
             self.args("log", pod="ns/p")
         args = self.args("pod", pod="uid-1", section="net")
@@ -170,7 +181,7 @@ class CodeServiceTests(unittest.TestCase):
         env = self.get(unit="u:3083", pid=3083)
         self.assertEqual(env["data"]["unit"]["comm"], "stratum_miner")
 
-    def test_a_view_rrudrok_lacks_is_refused_in_its_words(self):
+    def test_a_view_kkrow_lacks_is_refused_in_its_words(self):
         self.service._caps = {"commands": {"summary": {}}}
         result = self.service.call("get_result", {"run_id": "r1", "view": "code", "limit": 10, "offset": 0})
         self.assertEqual(result["status"], "error")
@@ -213,14 +224,18 @@ class GroundCodeTests(unittest.TestCase):
         self.assertEqual(ground(plan, "httpd 프로세스 보여 줘")["screens"], [{"view": "processes", "query": "httpd"}])
 
 
-@unittest.skipUnless(os.environ.get("RRUDROK_BIN") and os.environ.get("RRUDROK_SEED_OUT"), "real rrudrok not configured")
+CLI_BIN = os.environ.get("KKROW_BIN") or os.environ.get("RRUDROK_BIN")
+SEED_OUT = os.environ.get("KKROW_SEED_OUT") or os.environ.get("RRUDROK_SEED_OUT")
+
+
+@unittest.skipUnless(CLI_BIN and SEED_OUT, "kkrow binary and seed database are required")
 class LiveTests(unittest.TestCase):
     def test_every_rr_agent_command_answers_on_the_seed(self):
-        cli = RrudrokCLI(os.environ["RRUDROK_BIN"])
+        cli = KkrowCLI(CLI_BIN)
         caps = cli.capabilities()
         self.assertEqual(caps["schema_version"], 13)
         self.assertTrue(set(rrudrok_cli.COMMANDS) <= set(caps["commands"]))
-        out = Path(os.environ["RRUDROK_SEED_OUT"])
+        out = Path(SEED_OUT)
         for view in manual.VIEWS:
             if view in ("pod", "find"):
                 continue
@@ -228,9 +243,9 @@ class LiveTests(unittest.TestCase):
             self.assertIsInstance(value, dict if view == "summary" else list, view)
 
     def test_option_combinations_on_the_seed(self):
-        cli = RrudrokCLI(os.environ["RRUDROK_BIN"])
+        cli = KkrowCLI(CLI_BIN)
         cli.use_capabilities(cli.capabilities())
-        out = Path(os.environ["RRUDROK_SEED_OUT"])
+        out = Path(SEED_OUT)
         for view, kwargs in (
             ("sockets", {"option": ["filters"]}),
             ("sockets", {"query": "3306"}),

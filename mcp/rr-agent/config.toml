@@ -2,8 +2,8 @@
 [paths]
 # Optional: path to the rr-agent executable, relative to this file or absolute.
 # agent = "./venv/Scripts/rr-agent.exe"
-# Use the kkrow binary on PATH. Both rrudrok and kkrow are accepted as keys.
-rrudrok = "kkrow"
+# Use the kkrow binary on PATH. The legacy rrudrok key is also accepted.
+kkrow = "kkrow"
 dumps = "./data/dumps"
 runs = "./data/runs"
 reports = "./data/reports"

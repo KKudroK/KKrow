@@ -49,7 +49,7 @@ class Config:
         defaults = dict(dumps="data/dumps", runs="data/runs", reports="data/reports", state="data/state")
         defaults.update(raw.get("paths", {}))
         paths = {k: (base / v).resolve() for k, v in defaults.items() if k not in ("kkrow", "rrudrok")}
-        executable = defaults.get("kkrow", defaults.get("rrudrok", "rrudrok"))
+        executable = defaults.get("kkrow", defaults.get("rrudrok", "kkrow"))
         if "/" in executable or "\\" in executable:
             executable = str((base / executable).resolve())
         paths["kkrow"] = paths["rrudrok"] = executable

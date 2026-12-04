@@ -1,0 +1,503 @@
+//! Stable node -> Pod -> process dashboard, independent of terminal I/O.
+use kkrow_core::progress::{ProgressEvent, Scope};
+use std::collections::BTreeMap;
+
+pub fn safe_label(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                format!("\\u{:04x}", ch as u32)
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Default)]
+struct Work {
+    status: String,
+    started: Option<f64>,
+    ended: Option<f64>,
+    active: BTreeMap<u64, String>,
+    issue: bool,
+}
+
+impl Work {
+    fn update(&mut self, event: &ProgressEvent, now: f64, terminal: bool) {
+        if event.status == "pending" {
+            return;
+        }
+        if event.status == "running" {
+            self.started.get_or_insert(now);
+            self.ended = None;
+            self.status = "running".into();
+            self.active.insert(event.id, event.stage.clone());
+        } else {
+            self.active.remove(&event.id);
+            self.issue |= !matches!(event.status.as_str(), "complete" | "available");
+            if terminal || event.status == "aborted" {
+                self.status = if self.issue && event.status == "complete" {
+                    "partial".into()
+                } else {
+                    event.status.clone()
+                };
+                self.ended = Some(now);
+            }
+        }
+    }
+
+    fn elapsed(&self, now: f64) -> f64 {
+        self.started
+            .map(|s| (self.ended.unwrap_or(now) - s).max(0.0) / 1000.0)
+            .unwrap_or(0.0)
+    }
+
+    fn status(&self, stopped: bool) -> &str {
+        if stopped && self.status == "running" {
+            "aborted"
+        } else if self.status.is_empty() {
+            "pending"
+        } else {
+            &self.status
+        }
+    }
+
+    fn detail(&self) -> String {
+        self.active
+            .last_key_value()
+            .map(|(_, stage)| safe_label(stage))
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Default)]
+struct Process {
+    scope: Scope,
+    work: Work,
+}
+
+#[derive(Clone, Default)]
+struct Node {
+    input: Work,
+    kernel: Work,
+    storage: Work,
+    processes: BTreeMap<String, Process>,
+}
+
+#[derive(Clone, Default)]
+pub struct Dashboard {
+    validation: Work,
+    linking: Work,
+    finalizing: Work,
+    nodes: BTreeMap<String, Node>,
+    pub finished: bool,
+    pub verify_hashes: bool,
+}
+
+impl Dashboard {
+    pub fn receive(&mut self, event: &ProgressEvent, now: f64) {
+        if let Some(name) = &event.scope.node {
+            let node = self.nodes.entry(name.clone()).or_default();
+            if let Some(target) = &event.scope.target_id {
+                let process = node.processes.entry(target.clone()).or_default();
+                // Preserve identified runtime while later non-runtime events arrive.
+                let mut scope = event.scope.clone();
+                if scope.runtime.is_none() {
+                    scope.runtime = process.scope.runtime.clone();
+                    scope.runtime_version = process.scope.runtime_version.clone();
+                }
+                process.scope = scope;
+                let terminal = (event.engine == "runtime" && event.stage.ends_with(" analysis"))
+                    || matches!(
+                        event.status.as_str(),
+                        "aborted" | "unavailable" | "unsupported"
+                    );
+                process.work.update(event, now, terminal);
+            } else {
+                match event.engine.as_str() {
+                    "input" => node.input.update(event, now, true),
+                    "kernel" => node
+                        .kernel
+                        .update(event, now, event.stage == "kernel analysis"),
+                    "storage" => node.storage.update(
+                        event,
+                        now,
+                        event.stage == "write node results / correlate evidence",
+                    ),
+                    _ => {}
+                }
+            }
+        } else if event.engine == "input"
+            && event.stage == "validate inputs / node and boot identity"
+        {
+            self.validation.update(event, now, true);
+        } else if event.engine == "cluster" {
+            self.linking.update(event, now, true);
+        } else if event.engine == "finalize" {
+            self.finalizing.update(event, now, true);
+        }
+    }
+
+    fn analysis_work(&self) -> Work {
+        let mut work = Work::default();
+        let all_done =
+            !self.nodes.is_empty() && self.nodes.values().all(|n| n.storage.ended.is_some());
+        for node in self.nodes.values() {
+            for child in [&node.input, &node.kernel, &node.storage]
+                .into_iter()
+                .chain(node.processes.values().map(|p| &p.work))
+            {
+                if let Some(start) = child.started {
+                    work.started = Some(work.started.map_or(start, |s| s.min(start)));
+                }
+                work.issue |= child.issue;
+            }
+            if all_done {
+                if let Some(end) = node.storage.ended {
+                    work.ended = Some(work.ended.map_or(end, |e| e.max(end)));
+                }
+            }
+        }
+        work.status = if all_done {
+            if work.issue {
+                "partial"
+            } else {
+                "complete"
+            }
+        } else if work.started.is_some() {
+            "running"
+        } else {
+            "pending"
+        }
+        .into();
+        work
+    }
+
+    pub fn render(&self, now: f64, color: bool) -> Vec<String> {
+        let paint = |code, text: &str| {
+            if color {
+                format!("\x1b[{code}m{text}\x1b[0m")
+            } else {
+                text.into()
+            }
+        };
+        let row = |indent: &str, label: &str, work: &Work, details: bool| {
+            let status = work.status(self.finished);
+            let (symbol, label_status, code) = match status {
+                "complete" | "available" => ("[+]", "FINISHED", "32"),
+                "running" => ("[*]", "RUNNING", "36"),
+                "partial" => ("[!]", "PARTIAL", "33"),
+                "unsupported" => ("[-]", "UNSUPPORTED", "33"),
+                "unavailable" => ("[!]", "UNAVAILABLE", "33"),
+                "aborted" | "failed" => ("[!]", "FAILED", "31"),
+                _ => ("[ ]", "WAITING", "90"),
+            };
+            let duration = if work.started.is_some() {
+                format!("  {:.1}s", work.elapsed(now))
+            } else {
+                String::new()
+            };
+            let detail = if details && status == "running" {
+                let d = work.detail();
+                if d.is_empty() {
+                    d
+                } else {
+                    format!("  - {d}")
+                }
+            } else {
+                String::new()
+            };
+            format!(
+                "{indent}{} {label}  {}{duration}{detail}",
+                paint(code, symbol),
+                paint(code, label_status)
+            )
+        };
+        let mut pods = std::collections::BTreeSet::new();
+        let mut process_count = 0;
+        for (name, node) in &self.nodes {
+            for process in node.processes.values() {
+                pods.insert((
+                    name,
+                    process
+                        .scope
+                        .pod_uid
+                        .as_deref()
+                        .or(process.scope.pod.as_deref())
+                        .unwrap_or("unknown"),
+                ));
+                process_count += 1;
+            }
+        }
+        let mut lines = vec![
+            format!(
+                "{}  ·  Kubernetes Memory Forensics",
+                paint("1;36", concat!("KKROW v", env!("CARGO_PKG_VERSION")))
+            ),
+            String::new(),
+            row("", "Step 1/4: Validating inputs", &self.validation, false),
+            format!(
+                "    {} nodes · {} Pods · {} processes · SHA-256 {}",
+                self.nodes.len(),
+                pods.len(),
+                process_count,
+                if self.verify_hashes { "ON" } else { "OFF" }
+            ),
+            String::new(),
+            row(
+                "",
+                "Step 2/4: Analyzing nodes",
+                &self.analysis_work(),
+                false,
+            ),
+        ];
+        for (name, node) in &self.nodes {
+            let preparing = if node.input.status == "running" {
+                format!("  - {}", node.input.detail())
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "    {}{preparing}",
+                paint("1;36", &format!("Node {}", safe_label(name)))
+            ));
+            lines.push(row("      ", "Kernel", &node.kernel, true));
+            let mut groups: BTreeMap<&str, Vec<&Process>> = BTreeMap::new();
+            for process in node.processes.values() {
+                groups
+                    .entry(
+                        process
+                            .scope
+                            .pod_uid
+                            .as_deref()
+                            .or(process.scope.pod.as_deref())
+                            .unwrap_or("unassigned"),
+                    )
+                    .or_default()
+                    .push(process);
+            }
+            for (uid, mut processes) in groups {
+                processes.sort_by_key(|p| p.scope.pid);
+                let pod = processes
+                    .iter()
+                    .filter_map(|p| p.scope.pod.as_deref())
+                    .find(|name| *name != uid)
+                    .unwrap_or(uid);
+                lines.push(format!(
+                    "      Pod {}  ({} processes)",
+                    safe_label(pod),
+                    processes.len()
+                ));
+                for process in processes {
+                    let scope = &process.scope;
+                    let family = match scope.runtime.as_deref() {
+                        Some("native") => "Native (C/C++)",
+                        Some("rust") => "Rust",
+                        Some("go") => "Go",
+                        Some(other) => other,
+                        None => "detecting",
+                    };
+                    let version = scope
+                        .runtime_version
+                        .as_deref()
+                        .map(|v| format!(" {}", safe_label(v)))
+                        .unwrap_or_default();
+                    let label = format!(
+                        "PID {} {} · {}{version}",
+                        scope.pid.unwrap_or(0),
+                        safe_label(scope.process.as_deref().unwrap_or("unknown")),
+                        safe_label(family)
+                    );
+                    lines.push(row("        ", &label, &process.work, true));
+                }
+            }
+            lines.push(row("      ", "Save node results", &node.storage, true));
+        }
+        lines.push(String::new());
+        if self.nodes.len() == 1 && self.analysis_work().ended.is_some() {
+            lines.push("[-] Step 3/4: Linking nodes  NOT NEEDED (single node)".into());
+        } else {
+            lines.push(row("", "Step 3/4: Linking nodes", &self.linking, true));
+        }
+        lines.push(row(
+            "",
+            "Step 4/4: Finalizing results",
+            &self.finalizing,
+            true,
+        ));
+        lines
+    }
+}
+
+/// Wrap without losing labels, and retain node/Pod context when a small terminal pages.
+pub fn frame(lines: &[String], width: usize, height: usize, tick: f64, full: bool) -> Vec<String> {
+    let wrapped: Vec<String> = lines
+        .iter()
+        .flat_map(|line| crate::terminal::wrap(line, width.saturating_sub(1).max(2)))
+        .collect();
+    let budget = height.saturating_sub(2).max(6);
+    if full || wrapped.len() <= budget {
+        return wrapped;
+    }
+    let page_size = budget.saturating_sub(5).max(1);
+    let pages = wrapped.len().div_ceil(page_size);
+    let page = ((tick / 8.0) as usize) % pages;
+    let start = page * page_size;
+    let mut result = Vec::new();
+    // Repeated context makes a process on a later page unambiguous.
+    let mut node = None;
+    let mut pod = None;
+    for line in &wrapped[..start] {
+        let plain = crate::render::strip_ansi(line);
+        if plain.trim_start().starts_with("Node ") {
+            node = Some(line.clone());
+            pod = None;
+        }
+        if plain.trim_start().starts_with("Pod ") {
+            pod = Some(line.clone());
+        }
+    }
+    if let Some(node) = node {
+        result.push(node);
+    }
+    if let Some(pod) = pod {
+        result.push(pod);
+    }
+    result.extend_from_slice(&wrapped[start..(start + page_size).min(wrapped.len())]);
+    result.push(format!(
+        "  View {}/{} · auto · full tree remains after completion",
+        page + 1,
+        pages
+    ));
+    // The footer itself must also respect narrow terminal geometry.
+    result
+        .into_iter()
+        .map(|line| {
+            let parts = crate::terminal::wrap(&line, width.saturating_sub(1).max(2));
+            parts.first().cloned().unwrap_or_default()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn event(
+        id: u64,
+        node: &str,
+        target: Option<&str>,
+        stage: &str,
+        status: &str,
+    ) -> ProgressEvent {
+        ProgressEvent {
+            id,
+            scope: Scope {
+                node: Some(node.into()),
+                target_id: target.map(str::to_string),
+                pid: target.map(|_| 42),
+                pod: target.map(|_| "web".into()),
+                pod_uid: target.map(|_| "uid".into()),
+                process: target.map(|_| "app".into()),
+                runtime: target.map(|_| "go".into()),
+                runtime_version: target.map(|_| "go1.26.0".into()),
+            },
+            engine: if target.is_some() {
+                "runtime"
+            } else {
+                "kernel"
+            }
+            .into(),
+            stage: stage.into(),
+            status: status.into(),
+            elapsed_ms: 100.0,
+        }
+    }
+    #[test]
+    fn same_pid_on_different_nodes_and_runtime_versions_stay_separate() {
+        let mut d = Dashboard::default();
+        for node in ["worker-a", "worker-b"] {
+            d.receive(&event(1, node, Some("42:1"), "go analysis", "running"), 0.0);
+        }
+        d.receive(
+            &event(1, "worker-a", Some("42:1"), "go analysis", "partial"),
+            200.0,
+        );
+        let text = d.render(1000.0, false).join("\n");
+        assert_eq!(text.matches("PID 42 app · Go go1.26.0").count(), 2);
+        assert!(text.contains("PARTIAL  0.2s"));
+        assert!(text.contains("RUNNING  1.0s"));
+        assert!(text.contains("2 nodes · 2 Pods · 2 processes"));
+    }
+    #[test]
+    fn completed_child_does_not_finish_kernel_and_aborted_is_not_success() {
+        let mut d = Dashboard::default();
+        d.receive(&event(1, "worker", None, "kernel analysis", "running"), 0.0);
+        d.receive(&event(2, "worker", None, "network", "running"), 100.0);
+        d.receive(&event(2, "worker", None, "network", "complete"), 200.0);
+        assert!(d
+            .render(300.0, false)
+            .join("\n")
+            .contains("Kernel  RUNNING"));
+        d.receive(
+            &event(1, "worker", None, "kernel analysis", "aborted"),
+            400.0,
+        );
+        assert!(d.render(500.0, false).join("\n").contains("Kernel  FAILED"));
+    }
+    #[test]
+    fn nested_storage_substages_keep_running_until_outer_storage_finishes() {
+        let mut d = Dashboard::default();
+        let make = |id: u64, stage: &str, status: &str| ProgressEvent {
+            id,
+            scope: Scope {
+                node: Some("worker-a".into()),
+                ..Default::default()
+            },
+            engine: "storage".into(),
+            stage: stage.into(),
+            status: status.into(),
+            elapsed_ms: 100.0,
+        };
+        d.receive(
+            &make(1, "write node results / correlate evidence", "running"),
+            0.0,
+        );
+        d.receive(&make(2, "symmetric AEAD decryption", "running"), 100.0);
+        d.receive(&make(2, "symmetric AEAD decryption", "complete"), 250.0);
+        let mid = d.render(300.0, false).join("\n");
+        assert!(mid.contains("Save node results  RUNNING"));
+        d.receive(
+            &make(1, "write node results / correlate evidence", "complete"),
+            400.0,
+        );
+        d.finished = true;
+        let done = d.render(500.0, false).join("\n");
+        assert!(done.contains("Save node results  FINISHED"));
+        assert!(done.contains("Step 2/4: Analyzing nodes  FINISHED"));
+    }
+    #[test]
+    fn small_viewport_is_bounded_and_final_tree_keeps_every_process() {
+        let lines: Vec<_> = (0..100)
+            .map(|n| format!("PID {n} 한글 process · Go"))
+            .collect();
+        for width in [40, 80, 120] {
+            for height in [12, 24, 40] {
+                let display = frame(&lines, width, height, 7.0, false);
+                assert!(display.len() <= height - 2);
+                assert!(display
+                    .iter()
+                    .all(|s| crate::render::visible_width(s) < width));
+            }
+        }
+        assert_eq!(frame(&lines, 80, 24, 7.0, true).len(), 100);
+    }
+    #[test]
+    fn labels_cannot_inject_terminal_controls() {
+        let text = safe_label("node\x1b[31m\nFAKE\u{202e}");
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\n'));
+        assert!(text.contains("\\u001b"));
+    }
+}

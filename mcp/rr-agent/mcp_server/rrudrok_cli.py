@@ -1,7 +1,7 @@
-"""rrudrok `show` (Schema v13) as JSON, one subprocess per call.
+"""kkrow `show` (Schema v13) as JSON, one subprocess per call.
 
-rrudrok 27204e2 (12-02) rebuilt `show` around 43 commands and an rr-agent
-JSON profile (RRUDROK_JSON_PROFILE=rr-agent): lists come back as a bare array,
+Revision 27204e2 (12-02) rebuilt `show` around 43 commands and an rr-agent
+JSON profile (KKROW_JSON_PROFILE=rr-agent): lists come back as a bare array,
 single items as a bare object, pod rows carry node_name and
 target_dump_count, and errors also go to stderr as "error [code]: message".
 
@@ -9,7 +9,7 @@ COMMANDS defines the CLI arguments for kind and query. Section is interpreted
 by rr-agent, and OPTIONS defines the allowed extra arguments by view.
 Global filters (--pod, --node,
 --pid) are passed only to commands that list them in
-`rrudrok show capabilities --json` (GLOBAL_FILTERS is that list for
+`kkrow show capabilities --json` (GLOBAL_FILTERS is that list for
 27204e2; the service replaces it with the live one, see Service.capabilities).
 """
 from __future__ import annotations
@@ -24,8 +24,8 @@ import tempfile
 PROFILE = "rr-agent"
 POSITIONAL = "<positional>"
 
-# rr-agent command -> {selector: rrudrok flag}. section is pod-only and is
-# applied by rr-agent itself (rrudrok 27204e2 has no `pod --section`).
+# rr-agent command -> {selector: kkrow flag}. section is pod-only and is
+# applied by rr-agent itself (revision 27204e2 has no `pod --section`).
 COMMANDS = {
     "summary": {}, "nodes": {}, "inputs": {"kind": "--kind"}, "coverage": {"query": "--subsystem"},
     "diagnostics": {"kind": "--severity", "query": "--code"},
@@ -60,7 +60,7 @@ OPTIONS = {
 }
 PORT_VIEWS = frozenset({"sockets", "conntrack"})
 VIEWS = frozenset(COMMANDS)
-# `show capabilities --json` global_filters for rrudrok 27204e2 (fallback only).
+# `show capabilities --json` global_filters for revision 27204e2 (fallback only).
 GLOBAL_FILTERS = {
     "summary": (), "nodes": ("node",), "inputs": ("node",), "coverage": ("node",), "diagnostics": ("node",),
     "pods": ("node", "pod"), "pod": ("node",), "processes": ("node", "pod", "pid"),
@@ -97,7 +97,7 @@ def selector(value, name="selector") -> str:
 
 
 def unwrap(value):
-    """Without the rr-agent profile rrudrok wraps results: {"schema","items",...} / {"schema","item"}."""
+    """Without the rr-agent profile kkrow wraps results: {"schema","items",...} / {"schema","item"}."""
     if isinstance(value,dict) and "schema" in value and ("items" in value or "item" in value):
         return value.get("items",value.get("item"))
     return value
@@ -112,7 +112,7 @@ class CLITimeout(CLIError):
 
 
 def error_text(raw: str) -> str:
-    """The rrudrok error line ("error [code]: message") without the rest of stderr."""
+    """The kkrow error line ("error [code]: message") without the rest of stderr."""
     for line in raw.splitlines():
         if line.startswith("error ["):
             return line.strip()
@@ -120,7 +120,9 @@ def error_text(raw: str) -> str:
 
 
 class RrudrokCLI:
-    def __init__(self, executable="rrudrok", *, timeout_s=60, max_bytes=16777216):
+    # agent.answer matches the legacy wording of timeout, missing executable,
+    # invalid JSON, and unsupported view errors to its localized messages.
+    def __init__(self, executable="kkrow", *, timeout_s=60, max_bytes=16777216):
         self.executable, self.timeout_s, self.max_bytes = executable, timeout_s, max_bytes
         self.global_filters = dict(GLOBAL_FILTERS)
         self.command_filters = {}
@@ -129,8 +131,9 @@ class RrudrokCLI:
         # Temporary streams avoid unbounded in-memory capture; raw bytes never reach the model.
         env = dict(os.environ)
         if profile:
-            env["RRUDROK_JSON_PROFILE"] = PROFILE
+            env["KKROW_JSON_PROFILE"] = env["RRUDROK_JSON_PROFILE"] = PROFILE
         else:
+            env.pop("KKROW_JSON_PROFILE", None)
             env.pop("RRUDROK_JSON_PROFILE", None)
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             try:
@@ -138,9 +141,9 @@ class RrudrokCLI:
             except subprocess.TimeoutExpired as exc:
                 raise CLITimeout("rrudrok query timed out") from exc
             except OSError as exc:
-                raise CLIError("rrudrok executable is unavailable; configure paths.rrudrok") from exc
+                raise CLIError("rrudrok executable is unavailable; configure paths.kkrow") from exc
             if stdout.tell()>self.max_bytes:
-                raise CLIError("rrudrok JSON exceeds configured raw result limit; narrow the query")
+                raise CLIError("kkrow JSON exceeds configured raw result limit; narrow the query")
             stdout.seek(0); stderr.seek(0)
             raw=stdout.read(self.max_bytes).decode("utf-8",errors="replace")
             error=stderr.read(4096).decode("utf-8",errors="replace")
@@ -153,7 +156,7 @@ class RrudrokCLI:
                     info = payload.get("error") if isinstance(payload,dict) else None
                     if isinstance(info,dict) and isinstance(info.get("message"),str):
                         error = info["message"]
-                raise CLIError(f"rrudrok exited {p.returncode}: {error_text(error)}")
+                raise CLIError(f"kkrow exited {p.returncode}: {error_text(error)}")
             try:
                 value=json.loads(raw)
             except json.JSONDecodeError as exc:
@@ -208,7 +211,7 @@ class RrudrokCLI:
         args=["show","--out",str(result_dir),"--limit",str(limit),"--offset",str(offset)]
         if all is True: args.append("--all")  # every row; the service counts and pages them
         if detail: args.append("--detail")
-        # `show pod` takes its Pod as the selector only (rrudrok refuses "--pod X pod X").
+        # `show pod` takes its Pod as the selector only (kkrow refuses "--pod X pod X").
         self._globals(args,view,None if view=="pod" else pod,node,pid)
         args.append(view)
         flags=COMMANDS[view]
@@ -254,3 +257,6 @@ class RrudrokCLI:
         self._globals(args,"code",pod,node,pid)
         args += ["code",selector(unit,"unit"),"--view",view]
         return self.run_json(args)
+
+
+KkrowCLI = RrudrokCLI

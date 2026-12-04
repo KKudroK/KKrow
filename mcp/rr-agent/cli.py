@@ -331,7 +331,7 @@ def _run(args, resources):
                 print(json.dumps(result, ensure_ascii=False, indent=2)) if args.json else _display(result)
         return 0
     service = None
-    os.environ["RRUDROK_MEMORY_SESSION"] = uuid.uuid4().hex
+    os.environ["KKROW_MEMORY_SESSION"] = os.environ["RRUDROK_MEMORY_SESSION"] = uuid.uuid4().hex
     try:
         if args.mcp:
             from mcp_server.client import MCPClientService

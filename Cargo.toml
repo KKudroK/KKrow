@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/rrudrok-core",
-    "crates/rrudrok-kernel",
-    "crates/rrudrok-runtime",
-    "crates/rrudrok-storage",
-    "crates/rrudrok-cli",
+    "crates/kkrow-core",
+    "crates/kkrow-kernel",
+    "crates/kkrow-runtime",
+    "crates/kkrow-storage",
+    "crates/kkrow-cli",
 ]
 
 [workspace.package]
