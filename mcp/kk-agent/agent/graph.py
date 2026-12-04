@@ -258,7 +258,30 @@ class InvestigationAgent:
             return {"status": "ok", "message": "파드 선택을 풀었습니다. 이제 run 전체를 봅니다."}
         if command in ("/use", "/case", "/pod"):
             key = {"/use": "run", "/case": "case", "/pod": "pod"}[command]
-            check_selection(key, value)
+            if not value and command in ("/case", "/use"):
+                tool = "list_dumps" if command == "/case" else "list_runs"
+                field = "cases" if command == "/case" else "runs"
+                id_key = "case_id" if command == "/case" else "run_id"
+                try:
+                    entries = self.service.call(tool, {}).get(field) or []
+                    names = [safe_text(str(item[id_key])) for item in entries if isinstance(item, dict) and item.get(id_key)]
+                except Exception:
+                    names = []
+                if command == "/case":
+                    example = names[0] if names else "./case.json"
+                    hint = f"선택할 덤프 이름이나 case.json 경로를 함께 입력해 주세요. 예: /case {example}"
+                    if names:
+                        hint += "\n사용 가능한 덤프: " + ", ".join(names)
+                else:
+                    example = names[0] if names else "RUN_ID"
+                    hint = f"열 분석 결과 이름을 함께 입력해 주세요. 예: /use {example}"
+                    if names:
+                        hint += "\n사용 가능한 결과: " + ", ".join(names)
+                return {"status": "clarification", "message": hint}
+            try:
+                check_selection(key, value)
+            except ValueError as exc:
+                return {"status": "error", "error": safe_text(str(exc))}
             if command == "/use":
                 self.state["run_id"] = value
                 self.state["focus"] = {}

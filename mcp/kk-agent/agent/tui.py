@@ -367,10 +367,10 @@ class _ModelAdmission:
 
 class ChatScreen:
     def __init__(self, agent, *, commands, service=None, gate=None, debug=False, offline=False, stdio=True,
-                 banner="", wait_for_run=None, case_input=None, warm_up=None, input=None, output=None):
+                 banner="", wait_for_run=None, case_input=None, run_input=None, warm_up=None, input=None, output=None):
         self.agent, self.service, self.gate = agent, service, gate
         self.debug, self.offline, self.stdio = debug, offline, stdio
-        self.commands, self.wait_for_run, self.case_input, self.warm_up = commands, wait_for_run, case_input, warm_up
+        self.commands, self.wait_for_run, self.case_input, self.run_input, self.warm_up = commands, wait_for_run, case_input, run_input, warm_up
         self.mascot = _mascot_rows(banner)
         self.version = _plain(os.environ.get("KKROW_CLI_VERSION") or "1.0.1").removeprefix("v")
         self.turns = self.selected = 0
@@ -640,6 +640,9 @@ class ChatScreen:
         if not self.debug and question.startswith("/case ") and self.case_input:
             names = [entry["case_id"] for entry in self.service.call("list_dumps", {}).get("cases", [])]
             question = "/case " + self.case_input(self.service, question[6:], names)
+        if not self.debug and question.startswith("/use ") and self.run_input:
+            runs = [entry["run_id"] for entry in self.service.call("list_runs", {}).get("runs", []) if entry.get("run_id")]
+            question = "/use " + self.run_input(self.service, question[5:], runs)
         if self.wait_for_run is not None:
             waiting = self.wait_for_run(self.agent, question, self.agent.progress, cancelled=self.cancelled)
             if waiting:
