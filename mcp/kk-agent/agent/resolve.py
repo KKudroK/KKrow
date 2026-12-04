@@ -26,6 +26,12 @@ _MIN_PARTIAL = 4  # shorter typed names must match exactly (no 'a' → everythin
 _POD_REFERENCE = re.compile(r"(?<!\w)(?:(?:그|이|해당)\s*파드|(?:that|this)\s+pod\b)", re.I)
 _NAMED_POD = re.compile(r"(?<![\w./-])`?([A-Za-z0-9][A-Za-z0-9./_-]*)`?(?:의)?\s+파드")
 _PID_OWNER = re.compile(r"(?<![\w./-])`?([A-Za-z0-9][A-Za-z0-9./_-]*)`?의\s+(?:host\s+)?pid\s*[:=]?\s*[1-9][0-9]*", re.I)
+_OWNER = re.compile(
+    r"(?<![\w./-])([A-Za-z_][A-Za-z0-9_.-]{1,63})"
+    r"(?:에\s*붙은|가\s*(?:열고\s*있는|연\s*파일)|의\s+(?:c?bpf|필터|(?:go\s+)?객체)|"
+    r"\s+(?:go\s+객체|(?:프로세스\s+)?c?bpf))",
+    re.I,
+)
 _POD_EXCLUSION = re.compile(r"파드(?:는|를|는\s*)?\s*(?:말고|빼고|제외)")
 
 
@@ -332,7 +338,6 @@ def resolve(agent, decision):
         if hit is None and kind == "pod" and not known and _POD.fullmatch(said):
             hit = said  # pod list unavailable: keep the old format-checked behaviour
         if hit is None and not found and kind == "pod" and not re.search(r"파드|\bpod\b", question, re.I):
-            from .cells.query_fixed import _OWNER
             if said in _OWNER.findall(question):
                 continue  # the selected view will resolve the process identity
         if hit is None:

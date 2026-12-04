@@ -7,7 +7,8 @@ from unittest.mock import patch
 from agent import InvestigationAgent
 from agent import memo
 from agent.presentation import render_result
-from agent.resolve import match
+from agent.resolve import match, resolve
+from agent.router import RouteDecision
 from agent.state import initial_state
 
 E1 = "E-0123456789abcdef"
@@ -227,6 +228,16 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(agent.targets["pod"]["uid"], "uid-billing")
         self.assertEqual(self.service.calls[-1], ("get_result", {"run_id": "w1-final", "view": "between", "limit": 10,
                                                                  "offset": 0, "pod": "uid-billing"}))
+
+    def test_process_owner_mistaken_for_a_pod_is_left_to_the_selected_view(self):
+        agent = self.agent()
+        agent.handle("/use w1-final")
+        routed = RouteDecision.parse(decision(view="open-files", mentions={"pod": "nginx"}))
+        agent.state["question"] = "nginx가 연 파일을 보여 줘"
+        _, early_result = resolve(agent, routed)
+        self.assertIsNone(early_result)
+        self.assertNotIn("pod", agent.targets)
+        self.assertIn("list_pods", self.tools())
 
     def test_pod_command_without_a_name_clears_the_pod(self):
         agent = self.agent(decision(view="between", mentions={"pod": "billing"}), self.plan("show", {"view": "between"}))
