@@ -7,7 +7,7 @@ use crate::render::{self, Colorizer};
 use crate::workspace;
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use kkrow_storage::{build_capabilities_catalog, AnalysisReader, QueryFilter};
+use kkrow_storage::{build_capabilities_catalog, AnalysisReader, IndicatorFilter, QueryFilter};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::PathBuf;
@@ -630,6 +630,9 @@ pub enum ShowView {
         kind: Option<String>,
         #[arg(long, help = "Filter by indicator_value substring")]
         value: Option<String>,
+        /// Only show indicators with saved reputation, highest malicious and suspicious counts first
+        #[arg(long)]
+        with_reputation: bool,
     },
 
     /// Materialized KAIROS 9-verb Subject -> Verb(+Data) -> Object provenance records
@@ -1951,14 +1954,28 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                 render::render_diff(&page, col);
             }
         }
-        ShowView::Indicators { kind, value } => {
+        ShowView::Indicators {
+            kind,
+            value,
+            with_reputation,
+        } => {
             validate_global_filters(cmd, "indicators", &["--node", "--pod", "--pid"])?;
-            let page = reader.indicators(&filter, kind.as_deref(), value.as_deref())?;
+            let page = reader.filtered_indicators(
+                &filter,
+                IndicatorFilter {
+                    kind: kind.as_deref(),
+                    value: value.as_deref(),
+                    with_reputation: *with_reputation,
+                },
+            )?;
             if json_out {
                 render::emit_list_json(
                     "indicators/v1",
                     &page,
-                    active_filters_json(cmd, json!({"kind": kind, "value": value})),
+                    active_filters_json(
+                        cmd,
+                        json!({"kind": kind, "value": value, "with_reputation": with_reputation.then_some(true)}),
+                    ),
                 )?;
             } else {
                 render::render_indicators(&page, col);

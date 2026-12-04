@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 pub struct CapabilitiesCatalog {
     pub schema_version: u32,
     pub total_tables: usize,
-    pub fundamental_verbs: Vec<&'static str>,
+    pub fundamental_verbs: Vec<String>,
     pub temporal_states: Vec<&'static str>,
     pub commands: Vec<ShowCommandCapability>,
     /// Additional response schemas selected by a command's arguments.
@@ -518,7 +518,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             schema: "indicators/v1",
             tables: vec!["indicators"],
             global_filters: vec!["--node", "--pod", "--pid"],
-            command_filters: vec!["--kind", "--value"],
+            command_filters: vec!["--kind", "--value", "--with-reputation"],
             examples: vec!["kkrow show indicators --kind ip --json"],
         },
         ShowCommandCapability {
@@ -662,9 +662,12 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
     CapabilitiesCatalog {
         schema_version: 13,
         total_tables: table_coverage.len(),
-        fundamental_verbs: vec![
+        fundamental_verbs: [
             "start", "close", "clone", "open", "exec", "read", "write", "send", "receive",
-        ],
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
         temporal_states: vec!["in_progress", "retained", "residual"],
         commands,
         schema_variants: BTreeMap::from([
