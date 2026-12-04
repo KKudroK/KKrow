@@ -125,7 +125,7 @@ fn two_pods_share_one_http_lookup_and_research_sends_none() {
     let key_reads = Cell::new(0);
     let search = || {
         let store = IocStore::open_for_search(&db).unwrap();
-        run_search_with_client(&store, || {
+        run_search_with_client(&store, Duration::ZERO, || {
             key_reads.set(key_reads.get() + 1);
             Ok(VirusTotal::new(FIXTURE_KEY)?.with_test_agent(agent.clone()))
         })

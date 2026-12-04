@@ -1193,36 +1193,7 @@ impl AnalysisReader {
                 let iid: i64 = clean_id.parse().map_err(|_| {
                     anyhow::anyhow!("Indicator ID must be an integer, got '{clean_id}'")
                 })?;
-                let ind = self
-                    .conn
-                    .query_row(
-                        "SELECT indicator_id, indicator_kind, indicator_value, node_id, pod_uid,
-                                process_key, host_pid, source_table, source_key, file_path,
-                                recovered_bytes, size_bytes, hash_coverage
-                         FROM indicators WHERE indicator_id = ?1",
-                        [iid],
-                        |r| {
-                            Ok(super::IndicatorView {
-                                indicator_id: r.get(0)?,
-                                indicator_kind: r.get(1)?,
-                                indicator_value: r.get(2)?,
-                                node_id: r.get(3)?,
-                                pod_uid: r.get(4)?,
-                                process_key: r.get(5)?,
-                                host_pid: r.get(6)?,
-                                source_table: r.get(7)?,
-                                source_key: r.get(8)?,
-                                file_path: r.get(9)?,
-                                recovered_bytes: r.get(10)?,
-                                size_bytes: r.get(11)?,
-                                hash_coverage: r.get(12)?,
-                                lookup_target: None,
-                                reputation: None,
-                            })
-                        },
-                    )
-                    .optional()?;
-                let Some(ind) = ind else {
+                let Some(ind) = self.indicator_by_id(iid)? else {
                     bail!("Indicator #{iid} not found");
                 };
                 node_id_out = Some(ind.node_id.clone());

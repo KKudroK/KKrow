@@ -345,6 +345,102 @@ fn show_indicators_reads_saved_reputation_with_original_observations_and_paging(
 }
 
 #[test]
+fn show_reputation_filter_orders_and_pages_the_same_rows_in_both_profiles() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = dir.path().join("analysis.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO indicators(indicator_id,indicator_kind,indicator_value,node_id,source_table,source_key) VALUES
+         (11,'domain','docs.rust-lang.org','node:w1','sessions','a'),
+         (12,'ip','8.8.8.8','node:w1','sockets','b'),
+         (13,'url','https://8.8.8.8/z','node:w1','sessions','c'),
+         (14,'url','https://8.8.8.8/a','node:w1','sessions','d'),
+         (15,'url','https://8.8.8.8/a','node:w1','sessions','e'),
+         (16,'ip','1.1.1.1','node:w1','sockets','f'),
+         (17,'ip','9.9.9.9','node:w1','sockets','g');",
+    ).unwrap();
+    drop(conn);
+    let show = |args: &[&str], profile: Option<(&str, &str)>| -> Value {
+        let mut cmd = Command::new(bin());
+        cmd.env_remove("KKROW_JSON_PROFILE")
+            .env_remove("RRUDROK_JSON_PROFILE");
+        if let Some((key, value)) = profile {
+            cmd.env(key, value);
+        }
+        let out = cmd
+            .args(["show", "--json", "-o"])
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let filtered = ["indicators", "--with-reputation"];
+    let before = fs::read(&db).unwrap();
+    let empty = show(&filtered, None);
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["items"], json!([]));
+    let entity = ["entity", "indicator", "14"];
+    let old = show(&entity, None);
+    assert_eq!(
+        old["item"]["entity"]["lookup_target"],
+        json!({"kind":"ip","value":"8.8.8.8"})
+    );
+    assert!(old["item"]["entity"].get("reputation").is_none());
+    assert_eq!(fs::read(&db).unwrap(), before);
+
+    drop(kkrow_storage::ioc::IocStore::open_for_search(&db).unwrap());
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            r#"INSERT INTO ioc_reputation VALUES
+         ('ip','1.1.1.1','{"malicious":10}',NULL,1),
+         ('ip','8.8.8.8','{"malicious":2,"suspicious":3}',NULL,2),
+         ('domain','docs.rust-lang.org','{"malicious":2}',1,3);"#,
+        )
+        .unwrap();
+    let before = fs::read(&db).unwrap();
+    let page = show(&filtered, None);
+    let rows = page["items"].as_array().unwrap();
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|item| item["indicator_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, [16, 12, 14, 15, 13, 11]);
+    assert_eq!(page["total"], 6);
+    assert_eq!(page["filters"], json!({"with_reputation":true}));
+    assert_eq!(show(&entity, None)["item"]["entity"], rows[2]);
+    let slice = show(
+        &[
+            "indicators",
+            "--with-reputation",
+            "--offset",
+            "2",
+            "--limit",
+            "1",
+        ],
+        None,
+    );
+    assert_eq!(slice["items"], json!([rows[2]]));
+    assert_eq!(slice["total"], 6);
+    assert_eq!(slice["has_more"], true);
+    for profile in [
+        ("KKROW_JSON_PROFILE", "kk-agent"),
+        ("RRUDROK_JSON_PROFILE", "rr-agent"),
+    ] {
+        assert_eq!(show(&filtered, Some(profile)), page["items"]);
+        assert_eq!(show(&entity, Some(profile))["entity"], rows[2]);
+    }
+    assert_eq!(fs::read(&db).unwrap(), before);
+}
+
+#[test]
 fn both_agent_profiles_read_compact_summary_and_pod_rows() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());
@@ -650,7 +746,27 @@ fn capabilities_works_without_output_dir_and_covers_all_51_tables() {
     assert_eq!(v["schema"], "capabilities/v1");
     assert_eq!(v["item"]["schema_version"], 13);
     assert_eq!(v["item"]["total_tables"], 51);
-    assert_eq!(v["item"]["fundamental_verbs"].as_array().unwrap().len(), 9);
+    let verbs =
+        json!(["start", "close", "clone", "open", "exec", "read", "write", "send", "receive"]);
+    assert_eq!(v["item"]["fundamental_verbs"], verbs);
+    let compact = Command::new(bin())
+        .env("KKROW_JSON_PROFILE", "kk-agent")
+        .args(["show", "capabilities", "--json"])
+        .output()
+        .unwrap();
+    assert!(compact.status.success());
+    let catalog: Value = serde_json::from_slice(&compact.stdout).unwrap();
+    assert_eq!(catalog["fundamental_verbs"], verbs);
+    let indicators = catalog["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cmd| cmd["command"] == "indicators")
+        .unwrap();
+    assert!(indicators["command_filters"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--with-reputation")));
     assert_eq!(v["item"]["table_coverage"].as_object().unwrap().len(), 51);
     assert_eq!(v["item"]["optional_tables"]["ioc_reputation"], "indicators");
     assert_eq!(

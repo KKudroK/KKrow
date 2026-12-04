@@ -9,6 +9,13 @@ use ureq::Agent;
 const API_BASE: &str = "https://www.virustotal.com/api/v3";
 const RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 
+pub fn validate_api_key(api_key: &str) -> Result<(), SearchStopReason> {
+    if api_key.is_empty() || !api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(SearchStopReason::InvalidKey);
+    }
+    Ok(())
+}
+
 pub(super) struct VirusTotal {
     agent: Agent,
     api_key: HeaderValue,
@@ -16,9 +23,7 @@ pub(super) struct VirusTotal {
 
 impl VirusTotal {
     pub(super) fn new(api_key: &str) -> Result<Self, SearchStopReason> {
-        if api_key.is_empty() || !api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(SearchStopReason::InvalidKey);
-        }
+        validate_api_key(api_key)?;
         let mut api_key =
             HeaderValue::from_str(api_key).map_err(|_| SearchStopReason::InvalidKey)?;
         api_key.set_sensitive(true);
@@ -59,11 +64,26 @@ impl VirusTotal {
             }
             401 | 403 => Err(SearchStopReason::AuthRejected),
             404 => Ok(None),
-            429 => Err(SearchStopReason::RateLimited),
+            429 => {
+                let seconds = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| retry_after_seconds(v, chrono::Utc::now().timestamp()));
+                Err(SearchStopReason::RateLimited(seconds))
+            }
             408 | 500 | 502 | 503 | 504 => Err(SearchStopReason::TemporaryFailure),
             _ => Err(SearchStopReason::RequestFailed),
         }
     }
+}
+
+fn retry_after_seconds(value: &str, now: i64) -> Option<u64> {
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse().ok();
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(date.timestamp().saturating_sub(now).max(0) as u64)
 }
 
 fn build_agent(https_only: bool, timeout: Duration) -> Agent {
@@ -232,6 +252,23 @@ mod tests {
     }
 
     #[test]
+    fn rate_limit_message_accepts_seconds_or_http_date_and_preserves_the_json_code() {
+        let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        assert_eq!(retry_after_seconds(date, 784111760), Some(17));
+        assert_eq!(retry_after_seconds(date, 784111780), Some(0));
+        assert_eq!(retry_after_seconds("37", 0), Some(37));
+        assert_eq!(retry_after_seconds("fixture-private-header", 0), None);
+        for seconds in [Some(37), None] {
+            let stop = SearchStopReason::RateLimited(seconds);
+            assert_eq!(serde_json::to_value(stop).unwrap(), "rate_limited");
+            assert_eq!(
+                stop.message().contains("Retry-After: 37 seconds"),
+                seconds.is_some()
+            );
+        }
+    }
+
+    #[test]
     fn ioc_worker_http_status_and_header_handling_use_loopback_only() {
         let key = IocKey::Domain("docs.rust-lang.org".into());
         let report = r#"{"data":{"id":"docs.rust-lang.org","type":"domain","attributes":{"last_analysis_stats":{"malicious":0},"last_analysis_date":7}}}"#;
@@ -254,7 +291,7 @@ mod tests {
             (
                 "429 Too Many Requests",
                 "",
-                Err(SearchStopReason::RateLimited),
+                Err(SearchStopReason::RateLimited(Some(37))),
             ),
             (
                 "503 Service Unavailable",
@@ -298,6 +335,8 @@ mod tests {
                     body.len(),
                     if status.starts_with("302") {
                         format!("Location: http://{addr}/unexpected\r\n")
+                    } else if status.starts_with("429") {
+                        "Retry-After: 37\r\n".to_owned()
                     } else {
                         String::new()
                     },

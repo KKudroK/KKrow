@@ -24,6 +24,9 @@ pub(crate) struct IocArgs {
 #[derive(Subcommand)]
 enum IocCommand {
     /// Look up unsaved network indicators in the selected analysis result using VirusTotal
+    ///
+    /// Requests start at least 15 seconds apart. Set KKROW_IOC_REQUEST_INTERVAL_MS
+    /// to a nonnegative number of milliseconds to change this interval.
     Search {
         /// Analysis result directory or analysis.db file
         #[arg(short, long)]

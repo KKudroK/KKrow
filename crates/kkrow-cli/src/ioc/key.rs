@@ -2,7 +2,7 @@ use crate::show::StructuredCliError;
 use anyhow::Result;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use keyring::Entry;
-use kkrow_storage::ioc::SearchStopReason;
+use kkrow_storage::ioc::{validate_api_key, SearchStopReason};
 use std::io::{self, IsTerminal, Read, Write};
 use zeroize::Zeroizing;
 
@@ -155,8 +155,7 @@ fn read_key(mut input: impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
             0x08 | 0x7f => {
                 key.pop();
             }
-            b' '..=b'~' | b'\t' => key.push(byte[0]),
-            _ => return Err(io::ErrorKind::InvalidData.into()),
+            _ => key.push(byte[0]),
         }
     }
 }
@@ -165,10 +164,10 @@ fn save_key(entry: &Entry, input: io::Result<Zeroizing<Vec<u8>>>) -> Result<()> 
     let key = entered_key(input).map_err(|reason| {
         let code = match reason {
             SearchStopReason::KeyCancelled => "ioc_key_cancelled",
-            SearchStopReason::KeyEmpty => "ioc_key_empty",
+            SearchStopReason::InvalidKey => "ioc_key_invalid",
             _ => "ioc_key_input_failed",
         };
-        key_error(code, reason.message())
+        key_error(code, &reason.message())
     })?;
     entry.set_password(&key).map_err(|_| storage_error())
 }
@@ -180,12 +179,8 @@ fn entered_key(
         io::ErrorKind::Interrupted | io::ErrorKind::UnexpectedEof => SearchStopReason::KeyCancelled,
         _ => SearchStopReason::KeyInputFailed,
     })?;
-    let key = std::str::from_utf8(&key)
-        .map_err(|_| SearchStopReason::KeyInputFailed)?
-        .trim();
-    if key.is_empty() {
-        return Err(SearchStopReason::KeyEmpty);
-    }
+    let key = std::str::from_utf8(&key).map_err(|_| SearchStopReason::InvalidKey)?;
+    validate_api_key(key)?;
     Ok(Zeroizing::new(key.to_owned()))
 }
 
@@ -253,8 +248,33 @@ mod tests {
             assert!(save_key(&entry, read_key(input)).is_err());
             assert_eq!(entry.get_password().unwrap(), "fake-first-key");
         }
-        save_key(&entry, read_key(&b" fake-secondX\x7f-key \n"[..])).unwrap();
+        save_key(&entry, read_key(&b"fake-secondX\x7f-key\n"[..])).unwrap();
         assert_eq!(entry.get_password().unwrap(), "fake-second-key");
+    }
+
+    #[test]
+    fn ioc_key_invalid_input_is_redacted_and_preserves_the_stored_key() {
+        let entry = Entry::new_with_credential(Box::new(MockCredential::default()));
+        entry.set_password("existing").unwrap();
+        for input in [
+            &b""[..],
+            b"fixture secret",
+            b"fixture\tsecret",
+            b" fixture",
+            b"fixture ",
+            b"fixture\x01",
+            b"fixture\xff",
+            "fixture한".as_bytes(),
+        ] {
+            let line = [input, b"\n"].concat();
+            let err = save_key(&entry, read_key(&line[..])).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<StructuredCliError>().unwrap().code,
+                "ioc_key_invalid"
+            );
+            assert!(!format!("{err:#}").contains("fixture"));
+            assert_eq!(entry.get_password().unwrap(), "existing");
+        }
     }
 
     #[test]

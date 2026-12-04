@@ -1210,6 +1210,13 @@ pub struct ReplicaDifferenceView {
 // 9. Indicators, Activities, Timeline, Search & Unified Entity Inspector
 // =============================================================================
 
+#[derive(Debug, Default)]
+pub struct IndicatorFilter<'a> {
+    pub kind: Option<&'a str>,
+    pub value: Option<&'a str>,
+    pub with_reputation: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndicatorView {
     pub indicator_id: i64,
