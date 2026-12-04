@@ -396,11 +396,6 @@ def _run(args, resources):
             service = MCPClientService.from_config(args.config)
         else:
             service = Service.from_config(args.config)
-        if not args.offline and hasattr(service.config.model, "ssm"):
-            from mcp_server.aws_tunnel import model_tunnel
-            if not args.json:
-                print("Connecting to the model through AWS…", flush=True)
-            resources.enter_context(model_tunnel(service.config))
         agent = InvestigationAgent(service, offline=args.offline)
         if args.case:
             names = [entry["case_id"] for entry in service.call("list_dumps", {}).get("cases", [])]
@@ -411,10 +406,16 @@ def _run(args, resources):
             res = agent.handle("/use " + run_id)
             if res.get("status") == "error":
                 raise ValueError(res.get("error") or res.get("message") or f"Cannot select run: {args.run}")
+        if not args.offline and hasattr(service.config.model, "ssm"):
+            from mcp_server.aws_tunnel import model_tunnel
+            if not args.json:
+                print("Connecting to the model through AWS…", flush=True)
+            resources.enter_context(model_tunnel(service.config))
     except (OSError, ValueError, ImportError, RuntimeError) as exc:
         if service is not None:
             _close(service)
-        print(f"설정을 읽을 수 없습니다: {exc}", file=sys.stderr)
+        prefix = "입력 오류" if service is not None else "설정을 읽을 수 없습니다"
+        print(f"{prefix}: {exc}", file=sys.stderr)
         return 2
     from mcp_server.memory import MemoryGate
     gate = MemoryGate(service.config)

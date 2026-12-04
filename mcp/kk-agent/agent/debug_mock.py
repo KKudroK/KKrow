@@ -75,6 +75,11 @@ class DebugMockAgent:
                     "and /quit exits.\nUse /case NAME, /use RUN_ID, or /pod NAME to set a display label."
                 ),
             }
+        if question == "/list":
+            return {
+                "status": "ok",
+                "message": "Debug mode is active (no dumps/runs loaded). Use /case NAME or /use RUN_ID to set a label.",
+            }
         if question == "/status":
             return {
                 "status": "ok",
