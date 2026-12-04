@@ -151,6 +151,69 @@ fn empty_report(kernel: Arc<LinuxKernel>) -> KernelAnalysisReport {
     }
 }
 
+#[test]
+fn collector_coverage_survives_the_writer_for_empty_and_incomplete_pipe_scans() {
+    for has_pipe_fields in [true, false] {
+        let dir = TempDir::new("coverage");
+        let (_, isf_path, mut kernel) = build_synthetic_kernel(&dir.path, &[0; 4096]);
+        let mut types = json!({
+            "task_struct": {"fields":{"tasks":{}, "pid":{}, "tgid":{}, "comm":{}, "files":{}, "thread_group":{}}},
+            "file": {"fields":{"private_data":{}}}
+        });
+        if has_pipe_fields {
+            types["pipe_inode_info"] = json!({"fields":{"head":{}, "bufs":{}}});
+        }
+        let isf = json!({"symbols":{"init_task":{"address":0}}, "user_types":types});
+        fs::write(&isf_path, serde_json::to_vec(&isf).unwrap()).unwrap();
+        Arc::get_mut(&mut kernel).unwrap().isf = Arc::new(Isf::load(&isf_path).unwrap());
+        let scan = kkrow_kernel::processes::scan_processes(&kernel, &Default::default()).unwrap();
+        let mut report = empty_report(kernel);
+        report.coverage = scan.coverage;
+        let out_dir = dir.path.join("output");
+        write_analysis_outputs(&WriteParams {
+            out_dir: &out_dir,
+            run_id: "coverage-test",
+            kernel_report: &report,
+            isf_path: &isf_path,
+            pod_manifests: &[],
+            pod_targets: &[],
+            pod_core_dirs: &[],
+            runtime_results: &[],
+            verify_hashes: false,
+            started_at: "2026-11-17T00:00:00Z",
+            finished_at: "2026-11-17T00:00:01Z",
+        })
+        .unwrap();
+        let reader = AnalysisReader::open(&out_dir).unwrap();
+        let filter = QueryFilter::default();
+        let all = reader.coverage(&filter, None, false).unwrap();
+        assert_eq!(all.total, 4);
+        assert_eq!(reader.coverage(&filter, None, true).unwrap().total, 0);
+        for (row, (subsystem, limit)) in all.items.iter().zip([
+            ("kernel_fds", 65536),
+            ("kernel_pipes", 16777216),
+            ("kernel_structures", 8192),
+            ("kernel_threads", 16384),
+        ]) {
+            assert_eq!(row.subsystem, subsystem);
+            assert_eq!(
+                (row.item_count, row.omitted_count, row.limit_value),
+                (0, 0, Some(limit))
+            );
+            if subsystem == "kernel_pipes" && !has_pipe_fields {
+                assert_eq!(row.status, "missing_kernel_field");
+                assert!(row
+                    .note
+                    .as_deref()
+                    .unwrap()
+                    .contains("pipe_inode_info.head"));
+            } else {
+                assert_eq!(row.status, "complete_for_policy");
+            }
+        }
+    }
+}
+
 /// Write a valid ELF64 ET_CORE containing the provided `(vaddr, flags, data)` PT_LOAD segments.
 fn write_synthetic_elf_core(path: &Path, segs: &[(u64, u32, &[u8])]) {
     let hdr_size = 64usize;

@@ -683,6 +683,8 @@ impl AnalysisReader {
             kind,
             value,
             with_reputation,
+            scope,
+            distinct,
         }: IndicatorFilter<'_>,
     ) -> Result<Page<IndicatorView>> {
         let node_ids = self.scope_nodes(filter)?;
@@ -728,27 +730,71 @@ impl AnalysisReader {
             where_sql.push_str(" AND lower(i.indicator_value) LIKE '%' || lower(?) || '%'");
             params.push(SqlVal::from(v.to_string()));
         }
-        let mut sql = format!("{} {where_sql}", indicator_select(has_reputation));
-        let total = if with_reputation {
-            sql.push_str(" AND r.normalized_value IS NOT NULL");
-            self.count_rows(&format!("FROM ({sql})"), &params)?
+        if let Some(scope) = scope {
+            where_sql.push_str(
+                " AND kkrow_ip_scope(i.indicator_kind, i.indicator_value) = ? COLLATE NOCASE",
+            );
+            params.push(scope.to_owned().into());
+        }
+        if with_reputation {
+            where_sql.push_str(" AND r.normalized_value IS NOT NULL");
+        }
+        let matched = format!("{} {where_sql}", indicator_select(has_reputation));
+        let group_keys = "indicator_kind, indicator_value";
+        let count_from = if with_reputation {
+            format!("FROM ({matched})")
         } else {
-            // The optional report is unique per target. Skip the join when counting all observations.
-            self.count_rows(&format!("FROM indicators AS i {where_sql}"), &params)?
+            format!("FROM indicators AS i {where_sql}")
+        };
+        let total = if distinct {
+            self.count_rows(
+                &format!("FROM (SELECT 1 {count_from} GROUP BY {group_keys})"),
+                &params,
+            )?
+        } else {
+            self.count_rows(&count_from, &params)?
+        };
+        let mut sql = if distinct {
+            format!("WITH matched AS ({matched}), groups AS (
+                SELECT MIN(indicator_id) AS first_id, COUNT(*) AS occurrences,
+                    json_group_array(DISTINCT source_table ORDER BY source_table) AS sources,
+                    json_group_array(DISTINCT node_id ORDER BY node_id) AS nodes,
+                    json_group_array(DISTINCT pod_uid ORDER BY pod_uid) FILTER (WHERE pod_uid IS NOT NULL) AS pods
+                FROM matched GROUP BY {group_keys}
+            ) SELECT m.*, g.occurrences, g.sources, g.nodes, g.pods
+              FROM groups g JOIN matched m ON m.indicator_id = g.first_id")
+        } else {
+            format!("SELECT * FROM ({matched})")
         };
         sql.push_str(" ORDER BY ");
         if with_reputation {
             sql.push_str(
-                "COALESCE(json_extract(r.last_analysis_stats, '$.malicious'), 0) DESC,
-                          COALESCE(json_extract(r.last_analysis_stats, '$.suspicious'), 0) DESC, ",
+                "COALESCE(json_extract(last_analysis_stats, '$.malicious'), 0) DESC,
+                          COALESCE(json_extract(last_analysis_stats, '$.suspicious'), 0) DESC, ",
             );
+        } else {
+            sql.push_str("CASE WHEN ip_scope = 'public' THEN 0 ELSE 1 END, ");
         }
-        sql.push_str("i.indicator_kind, i.indicator_value, i.indicator_id");
+        sql.push_str("indicator_kind, indicator_value, indicator_id");
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);
         let mut stmt = self.conn.prepare(&sql)?;
         let items = stmt
-            .query_map(params_from_iter(params), row_to_indicator_view)?
+            .query_map(params_from_iter(params), |r| {
+                let mut item = row_to_indicator_view(r)?;
+                if distinct {
+                    let strings = |col| -> rusqlite::Result<Vec<String>> {
+                        serde_json::from_str(&r.get::<_, String>(col)?).map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(col, Type::Text, Box::new(e))
+                        })
+                    };
+                    item.occurrence_count = Some(r.get(17)?);
+                    item.source_tables = Some(strings(18)?);
+                    item.nodes = Some(strings(19)?);
+                    item.pods = Some(strings(20)?);
+                }
+                Ok(item)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Page::new(items, total, offset, eff_limit))
     }
@@ -779,15 +825,63 @@ impl AnalysisReader {
         with_data_only: bool,
         include_evidence: bool,
     ) -> Result<Page<ActivityView>> {
+        let page = self.ranked_activities(
+            filter,
+            ActivitySelection {
+                verb,
+                subject,
+                object,
+                subject_kind,
+                object_kind,
+                temporal_state,
+                certainty,
+                with_data_only,
+                include_evidence,
+            },
+        )?;
+        Ok(Page::new(
+            page.items
+                .into_iter()
+                .map(|(_, activity)| activity)
+                .collect(),
+            page.total,
+            page.offset,
+            page.limit,
+        ))
+    }
+
+    fn ranked_activities(
+        &self,
+        filter: &QueryFilter,
+        ActivitySelection {
+            verb,
+            subject,
+            object,
+            subject_kind,
+            object_kind,
+            temporal_state,
+            certainty,
+            with_data_only,
+            include_evidence,
+        }: ActivitySelection<'_>,
+    ) -> Result<Page<(u8, ActivityView)>> {
         let node_ids = self.scope_nodes(filter)?;
         let pod_uids = self.scope_pods(filter, node_ids.as_deref())?;
-        let mut where_sql = String::from("FROM activities WHERE 1=1");
+        let rank = format!(
+            "MIN({}, {})",
+            super::pod_scope::priority("src"),
+            super::pod_scope::priority("dst")
+        );
+        let mut where_sql = String::from("FROM activities a
+            LEFT JOIN pods src ON src.node_id=a.node_id AND src.pod_uid=a.subject_pod_uid
+            LEFT JOIN pods dst ON dst.node_id=COALESCE(a.dst_node_id,a.node_id) AND dst.pod_uid=a.object_pod_uid
+            WHERE 1=1");
         let mut params: Vec<SqlVal> = Vec::new();
         if let Some(ref nodes) = node_ids {
             if nodes.is_empty() {
                 where_sql.push_str(" AND 1 = 0");
             } else {
-                where_sql.push_str(" AND (node_id IN (");
+                where_sql.push_str(" AND (a.node_id IN (");
                 for (i, n) in nodes.iter().enumerate() {
                     if i > 0 {
                         where_sql.push_str(", ");
@@ -868,14 +962,21 @@ impl AnalysisReader {
                 " AND (content_sha256 IS NOT NULL OR data_buffer_id IS NOT NULL OR session_id IS NOT NULL OR data_preview IS NOT NULL)",
             );
         }
+        super::pod_scope::apply(
+            filter,
+            &mut where_sql,
+            &mut params,
+            &rank,
+            "src.pod_namespace, dst.pod_namespace",
+        );
         let total = self.count_rows(&where_sql, &params)?;
         let mut sql = format!(
-            "SELECT activity_id, node_id, dst_node_id, subject_kind, subject_id, subject_label,
+            "SELECT activity_id, a.node_id, dst_node_id, subject_kind, subject_id, subject_label,
                     subject_pod_uid, verb, object_kind, object_id, object_label, object_pod_uid,
                     temporal_state, certainty, basis, order_ns, time_basis, data_buffer_id,
-                    session_id, content_sha256, data_bytes, data_preview, detail_json
+                    session_id, content_sha256, data_bytes, data_preview, detail_json, {rank} AS priority
              {where_sql}
-             ORDER BY
+             ORDER BY priority,
                CASE temporal_state WHEN 'in_progress' THEN 0 WHEN 'retained' THEN 1 ELSE 2 END,
                COALESCE(order_ns, 0) DESC,
                activity_id"
@@ -884,11 +985,13 @@ impl AnalysisReader {
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);
         let mut stmt = self.conn.prepare(&sql)?;
         let mut items = stmt
-            .query_map(params_from_iter(params), row_to_activity_view)?
+            .query_map(params_from_iter(params), |r| {
+                Ok((r.get(23)?, row_to_activity_view(r)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         if include_evidence {
-            for item in &mut items {
+            for (_, item) in &mut items {
                 item.evidence = self.evidence_for_activity(item.activity_id)?;
             }
         }
@@ -979,7 +1082,7 @@ impl AnalysisReader {
         temporal_state: Option<&str>,
         include_log: bool,
     ) -> Result<Page<TimelineEntryView>> {
-        let mut entries: Vec<TimelineEntryView> = Vec::new();
+        let mut entries: Vec<(u8, TimelineEntryView)> = Vec::new();
 
         // Capture node window markers.
         let pod_nodes = if filter.pod.is_some() {
@@ -1013,73 +1116,75 @@ impl AnalysisReader {
             {
                 continue;
             }
-            if temporal_state.is_none() || temporal_state == Some("in_progress") {
-                entries.push(TimelineEntryView {
-                    entry_kind: "capture_window".to_string(),
-                    node_id: n.node_id.clone(),
-                    temporal_state: "in_progress".to_string(),
-                    order_ns: n.capture_started_ns,
-                    time_basis: Some("capture_started_ns".to_string()),
-                    timestamp_utc: n.capture_started_at.clone(),
-                    summary: format!(
-                        "Capture node {} ({}) window: {} .. {}",
-                        n.node_name,
-                        n.kernel_release,
-                        n.capture_started_at.as_deref().unwrap_or("?"),
-                        n.capture_ended_at.as_deref().unwrap_or("?")
-                    ),
-                    entity_kind: "node".to_string(),
-                    entity_id: n.node_id,
-                    verb: None,
-                    subject_label: None,
-                    object_label: None,
-                    content_sha256: None,
-                    data_preview: None,
-                });
+            if !filter.target_only
+                && (temporal_state.is_none() || temporal_state == Some("in_progress"))
+            {
+                entries.push((
+                    2,
+                    TimelineEntryView {
+                        entry_kind: "capture_window".to_string(),
+                        node_id: n.node_id.clone(),
+                        temporal_state: "in_progress".to_string(),
+                        order_ns: n.capture_started_ns,
+                        time_basis: Some("capture_started_ns".to_string()),
+                        timestamp_utc: n.capture_started_at.clone(),
+                        summary: format!(
+                            "Capture node {} ({}) window: {} .. {}",
+                            n.node_name,
+                            n.kernel_release,
+                            n.capture_started_at.as_deref().unwrap_or("?"),
+                            n.capture_ended_at.as_deref().unwrap_or("?")
+                        ),
+                        entity_kind: "node".to_string(),
+                        entity_id: n.node_id,
+                        verb: None,
+                        subject_label: None,
+                        object_label: None,
+                        content_sha256: None,
+                        data_preview: None,
+                    },
+                ));
             }
         }
 
         // Activities.
         let acts = self
-            .activities(
+            .ranked_activities(
                 &QueryFilter {
-                    node: filter.node.clone(),
-                    pod: filter.pod.clone(),
                     limit: Some(0),
+                    offset: 0,
+                    ..filter.clone()
+                },
+                ActivitySelection {
+                    temporal_state,
                     ..Default::default()
                 },
-                None,
-                None,
-                None,
-                None,
-                None,
-                temporal_state,
-                None,
-                false,
-                false,
             )?
             .items;
-        for a in acts {
+        for (priority, a) in acts {
             let summary = format!("{} --[{}]--> {}", a.subject_label, a.verb, a.object_label);
-            entries.push(TimelineEntryView {
-                entry_kind: "activity".to_string(),
-                node_id: a.node_id,
-                temporal_state: a.temporal_state,
-                order_ns: a.order_ns,
-                time_basis: a.time_basis,
-                timestamp_utc: None,
-                summary,
-                entity_kind: "activity".to_string(),
-                entity_id: a.activity_id.to_string(),
-                verb: Some(a.verb),
-                subject_label: Some(a.subject_label),
-                object_label: Some(a.object_label),
-                content_sha256: a.content_sha256,
-                data_preview: a.data_preview,
-            });
+            entries.push((
+                priority,
+                TimelineEntryView {
+                    entry_kind: "activity".to_string(),
+                    node_id: a.node_id,
+                    temporal_state: a.temporal_state,
+                    order_ns: a.order_ns,
+                    time_basis: a.time_basis,
+                    timestamp_utc: None,
+                    summary,
+                    entity_kind: "activity".to_string(),
+                    entity_id: a.activity_id.to_string(),
+                    verb: Some(a.verb),
+                    subject_label: Some(a.subject_label),
+                    object_label: Some(a.object_label),
+                    content_sha256: a.content_sha256,
+                    data_preview: a.data_preview,
+                },
+            ));
         }
 
-        if include_log && filter.pod.is_none() {
+        if include_log && filter.pod.is_none() && !filter.target_only {
             let logs = self
                 .kernel_log(
                     &QueryFilter {
@@ -1093,22 +1198,25 @@ impl AnalysisReader {
                 )?
                 .items;
             for l in logs {
-                entries.push(TimelineEntryView {
-                    entry_kind: "kernel_log".to_string(),
-                    node_id: l.node_id,
-                    temporal_state: "retained".to_string(),
-                    order_ns: l.timestamp_ns,
-                    time_basis: Some("printk_ns".to_string()),
-                    timestamp_utc: None,
-                    summary: l.message,
-                    entity_kind: "kernel_log".to_string(),
-                    entity_id: l.seq.to_string(),
-                    verb: None,
-                    subject_label: None,
-                    object_label: None,
-                    content_sha256: None,
-                    data_preview: None,
-                });
+                entries.push((
+                    2,
+                    TimelineEntryView {
+                        entry_kind: "kernel_log".to_string(),
+                        node_id: l.node_id,
+                        temporal_state: "retained".to_string(),
+                        order_ns: l.timestamp_ns,
+                        time_basis: Some("printk_ns".to_string()),
+                        timestamp_utc: None,
+                        summary: l.message,
+                        entity_kind: "kernel_log".to_string(),
+                        entity_id: l.seq.to_string(),
+                        verb: None,
+                        subject_label: None,
+                        object_label: None,
+                        content_sha256: None,
+                        data_preview: None,
+                    },
+                ));
             }
         }
 
@@ -1119,9 +1227,9 @@ impl AnalysisReader {
             "in_progress" => 2,
             _ => 3,
         };
-        entries.sort_by(|a, b| {
-            lane_rank(&a.temporal_state)
-                .cmp(&lane_rank(&b.temporal_state))
+        entries.sort_by(|(ar, a), (br, b)| {
+            ar.cmp(br)
+                .then_with(|| lane_rank(&a.temporal_state).cmp(&lane_rank(&b.temporal_state)))
                 .then_with(|| {
                     a.order_ns
                         .unwrap_or(i64::MAX)
@@ -1133,13 +1241,27 @@ impl AnalysisReader {
         let total = entries.len() as i64;
         let eff_limit = filter.effective_limit(DEFAULT_READER_LIMIT);
         let offset = filter.offset;
-        let page_items: Vec<TimelineEntryView> = if eff_limit == 0 {
-            entries.into_iter().skip(offset).collect()
+        let entries = entries.into_iter().skip(offset).map(|(_, entry)| entry);
+        let page_items = if eff_limit == 0 {
+            entries.collect()
         } else {
-            entries.into_iter().skip(offset).take(eff_limit).collect()
+            entries.take(eff_limit).collect()
         };
         Ok(Page::new(page_items, total, offset, eff_limit))
     }
+}
+
+#[derive(Default)]
+struct ActivitySelection<'a> {
+    verb: Option<&'a str>,
+    subject: Option<&'a str>,
+    object: Option<&'a str>,
+    subject_kind: Option<&'a str>,
+    object_kind: Option<&'a str>,
+    temporal_state: Option<&'a str>,
+    certainty: Option<&'a str>,
+    with_data_only: bool,
+    include_evidence: bool,
 }
 
 const LOOKUP_KIND: &str = "kkrow_ioc_part(i.indicator_kind, i.indicator_value, 0)";
@@ -1159,7 +1281,8 @@ fn indicator_select(has_reputation: bool) -> String {
     format!(
         "SELECT i.indicator_id, i.indicator_kind, i.indicator_value, i.node_id, i.pod_uid,
                     i.process_key, i.host_pid, i.source_table, i.source_key, i.file_path,
-                    i.recovered_bytes, i.size_bytes, i.hash_coverage, {columns}
+                    i.recovered_bytes, i.size_bytes, i.hash_coverage, {columns},
+                    kkrow_ip_scope(i.indicator_kind, i.indicator_value) AS ip_scope
              FROM indicators AS i {join}"
     )
 }
@@ -1200,6 +1323,11 @@ fn row_to_indicator_view(r: &rusqlite::Row<'_>) -> rusqlite::Result<IndicatorVie
         recovered_bytes: r.get(10)?,
         size_bytes: r.get(11)?,
         hash_coverage: r.get(12)?,
+        ip_scope: r.get(16)?,
+        occurrence_count: None,
+        source_tables: None,
+        nodes: None,
+        pods: None,
         lookup_target,
         reputation,
     })

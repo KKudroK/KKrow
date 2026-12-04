@@ -36,6 +36,10 @@ impl<T> Page<T> {
 /// Shared query filter scope passed into `AnalysisReader` queries.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryFilter {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub target_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_namespace: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -718,6 +722,10 @@ pub struct SocketView {
     pub sk_shutdown: Option<i64>,
     pub is_timewait: bool,
     pub has_ktls: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributed_pod_uid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution_basis: Option<String>,
     pub owners: Vec<SocketOwnerView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<SocketFilterView>,
@@ -1211,15 +1219,36 @@ pub struct ReplicaDifferenceView {
 // =============================================================================
 
 #[derive(Debug, Default)]
+pub struct BindingFilter<'a> {
+    pub runtime_family: Option<&'a str>,
+    pub resource_kind: Option<&'a str>,
+    pub object_id: Option<&'a str>,
+    pub object_backed_only: bool,
+    pub comm: Option<&'a str>,
+}
+
+#[derive(Debug, Default)]
 pub struct IndicatorFilter<'a> {
     pub kind: Option<&'a str>,
     pub value: Option<&'a str>,
+    pub scope: Option<&'a str>,
+    pub distinct: bool,
     pub with_reputation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndicatorView {
     pub indicator_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_tables: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pods: Option<Vec<String>>,
     pub indicator_kind: String,
     pub indicator_value: String,
     pub node_id: String,

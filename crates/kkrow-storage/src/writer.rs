@@ -2096,7 +2096,7 @@ pub(crate) fn ingest_node_into_v13(
             "INSERT INTO coverage(
                 node_id, subsystem, scope_kind, item_count, capped, limit_value,
                 omitted_count, status, note
-             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for cov in &p.kernel_report.coverage {
             stmt_cov.execute(params![
@@ -2105,6 +2105,7 @@ pub(crate) fn ingest_node_into_v13(
                 cov.subject,
                 cov.observed_count.max(0),
                 i64::from(cov.skipped_count > 0 || cov.status == "capped"),
+                cov.limit_value,
                 cov.skipped_count.max(0),
                 cov.status,
                 (!cov.reason.is_empty()).then_some(cov.reason.as_str()),

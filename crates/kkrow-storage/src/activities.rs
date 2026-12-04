@@ -101,6 +101,7 @@ struct SockMeta {
     bytes_sent: Option<i64>,
     bytes_received: Option<i64>,
     is_timewait: bool,
+    attributed_pod: Option<(String, Option<String>)>,
     owners: Vec<(String, i64, Option<String>)>, // (process_key, fd, pod_uid)
 }
 
@@ -2034,11 +2035,15 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
     let mut sock_by_5tuple: HashMap<(String, String, i64, String, i64), Vec<usize>> =
         HashMap::new();
     {
-        let mut s = db.prepare(
-            "SELECT node_id, sock_addr_be, protocol, state, netns_inum, src_ip, src_port,
-                    dst_ip, dst_port, unix_path, peer_sk_addr_be, bytes_sent, bytes_received, is_timewait
-             FROM sockets",
-        )?;
+        crate::timewait::register_pod_ip(db)?;
+        let mut s = db.prepare(&format!(
+            "SELECT s.node_id, s.sock_addr_be, protocol, s.state, s.netns_inum, src_ip, src_port,
+                    dst_ip, dst_port, unix_path, peer_sk_addr_be, bytes_sent, bytes_received, is_timewait,
+                    a.pod_uid, p.pod_name
+             FROM sockets s LEFT JOIN ({}) a USING (node_id, sock_addr_be)
+             LEFT JOIN pods p ON p.node_id = a.node_id AND p.pod_uid = a.pod_uid",
+             crate::timewait::ATTRIBUTED_SOCKETS
+        ))?;
         let mut rows = s.query([])?;
         while let Some(r) = rows.next()? {
             let nid: String = r.get(0)?;
@@ -2068,6 +2073,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                         .push(idx);
                 }
             }
+            let pod_name = r.get(15)?;
             sockets.push(SockMeta {
                 node_id: nid,
                 sock_addr: sa,
@@ -2084,6 +2090,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 bytes_sent: r.get(11)?,
                 bytes_received: r.get(12)?,
                 is_timewait: r.get::<_, i64>(13)? != 0,
+                attributed_pod: r.get::<_, Option<String>>(14)?.map(|uid| (uid, pod_name)),
                 owners,
             });
         }
@@ -4654,22 +4661,14 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
     // Pod IP with kernel-confirmed traffic (`IPS_SEEN_REPLY` 0x2 or `IPS_CONFIRMED` 0x8) whose
     // socket already closed before capture (e.g., short-lived curl/wget payload downloads) -> `send`.
     {
-        let mut live_sock_4tuples: HashSet<(String, String, String, i64, String, i64)> =
-            HashSet::new();
-        for sk in &sockets {
-            if let (Some(ref si), Some(sp), Some(ref di), Some(dp)) =
-                (&sk.src_ip, sk.src_port, &sk.dst_ip, sk.dst_port)
-            {
-                live_sock_4tuples.insert((
-                    sk.node_id.clone(),
-                    sk.protocol.to_ascii_lowercase(),
-                    si.clone(),
-                    sp,
-                    di.clone(),
-                    dp,
-                ));
-            }
-        }
+        // Only traffic already represented by an emitted activity suppresses a residual flow.
+        let represented_sockets: HashSet<_> = emitted
+            .iter()
+            .filter(|act| matches!(act.verb, "send" | "receive"))
+            .flat_map(|act| &act.evidence)
+            .filter(|ev| ev.source_table == "sockets")
+            .filter_map(|ev| Some((ev.node_id.clone(), blob_to_addr(ev.address_be.as_deref()?)?)))
+            .collect();
         let mut s = db.prepare(
             "SELECT node_id, ct_addr_be, protocol, orig_src_ip, orig_src_port,
                     orig_dst_ip, orig_dst_port, reply_src_ip, reply_src_port,
@@ -4708,23 +4707,49 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             if dst_port <= 0 || is_loopback_or_unspecified(Some(&dst_ip)) {
                 continue;
             }
-            let Some((pnid, puid, pname)) = pod_by_ip.get(&src_ip) else {
-                continue;
-            };
-            if pnid != &nid {
-                continue;
-            }
             let proto_l = proto.to_ascii_lowercase();
-            if live_sock_4tuples.contains(&(
-                nid.clone(),
+            let tuple = (
                 proto_l.clone(),
                 src_ip.clone(),
                 src_port,
                 dst_ip.clone(),
                 dst_port,
-            )) {
+            );
+            let matching = sock_by_5tuple
+                .get(&tuple)
+                .into_iter()
+                .flatten()
+                .map(|&idx| &sockets[idx])
+                .filter(|sk| sk.node_id == nid);
+            if matching
+                .clone()
+                .any(|sk| represented_sockets.contains(&(nid.clone(), sk.sock_addr)))
+            {
                 continue;
             }
+            let timewait: Vec<_> = matching
+                .filter(|sk| sk.is_timewait && sk.owners.is_empty())
+                .collect();
+            let subject = if let Some(first) = timewait.first() {
+                // Multiple observations of the tuple must agree on the pod.
+                first
+                    .attributed_pod
+                    .as_ref()
+                    .filter(|pod| {
+                        timewait
+                            .iter()
+                            .all(|sk| sk.attributed_pod.as_ref() == Some(pod))
+                    })
+                    .map(|(uid, name)| (uid, name))
+            } else {
+                pod_by_ip
+                    .get(&src_ip)
+                    .filter(|(node, _, _)| node == &nid)
+                    .map(|(_, uid, name)| (uid, name))
+            };
+            let Some((puid, pname)) = subject else {
+                continue;
+            };
             let Some(ct_addr) = blob_to_addr(&ct_be) else {
                 continue;
             };
@@ -4751,7 +4776,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                     ("endpoint", dst_ep.clone(), dst_ep.clone(), None, None)
                 };
             let cap_ns = node_capture_ns.get(&nid).copied().flatten();
-            let ev = vec![EvidenceItem {
+            let mut ev = vec![EvidenceItem {
                 source_table: "conntrack",
                 source_key: format!("{ct_addr:#x}"),
                 node_id: nid.clone(),
@@ -4760,6 +4785,15 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 file_offset: None,
                 byte_length: None,
             }];
+            ev.extend(timewait.iter().map(|sk| EvidenceItem {
+                source_table: "sockets",
+                source_key: format!("{:#x}", sk.sock_addr),
+                node_id: nid.clone(),
+                input_id: Some("lime:primary".into()),
+                address_be: Some(sk.sock_be.clone()),
+                file_offset: None,
+                byte_length: None,
+            }));
             let seen_reply = status_bits.is_some_and(|b| (b & 0x02) != 0);
             let assured = status_bits.is_some_and(|b| (b & 0x04) != 0);
             let mut flags = Vec::new();
@@ -4805,7 +4839,11 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 object_label: olbl,
                 object_pod_uid: opod,
                 temporal_state: "residual",
-                certainty: "observed",
+                certainty: if timewait.is_empty() {
+                    "observed"
+                } else {
+                    "derived"
+                },
                 basis: "residual_conntrack_flow".to_string(),
                 order_ns: cap_ns,
                 time_basis: Some("capture_started_ns"),
@@ -4813,10 +4851,9 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 session_id: None,
                 content_sha256: None,
                 data_bytes: None,
-                data_preview: Some(format!(
-                    "{src_ep} -> {dst_ep} [conntrack: {}]",
-                    flags.join("|")
-                )),
+                data_preview: timewait
+                    .is_empty()
+                    .then(|| format!("{src_ep} -> {dst_ep} [conntrack: {}]", flags.join("|"))),
                 detail_json: Value::Object(d).to_string(),
                 evidence: ev,
             });
@@ -4855,6 +4892,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
         String,
         Option<i64>,
         Option<String>,
+        Option<String>,
     )> = HashSet::new();
     let mut blob_preview_cache: HashMap<Vec<u8>, (Option<String>, Option<i64>)> = HashMap::new();
     let mut count = 0usize;
@@ -4868,6 +4906,10 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             act.basis.clone(),
             act.data_buffer_id,
             act.session_id.clone(),
+            act.evidence
+                .iter()
+                .find(|e| e.source_table == "conntrack")
+                .map(|e| e.source_key.clone()),
         );
         if !seen_act.insert(dedup_key) {
             continue;
@@ -5765,7 +5807,31 @@ mod tests {
         )
         .unwrap();
 
+        db.execute_batch("UPDATE pods SET netns_inum=123 WHERE pod_uid='pod-pay-1';
+            INSERT INTO sockets(node_id,sock_addr_be,family,protocol,state,netns_inum,src_ip,src_port,dst_ip,dst_port,is_timewait)
+            VALUES ('n1',X'0000000000000ABC','AF_INET','TCP','TIME_WAIT',123,'::ffff:10.244.3.4',45142,'45.9.150.36',80,1);
+            INSERT INTO conntrack(node_id,ct_addr_be,protocol,orig_src_ip,orig_src_port,orig_dst_ip,orig_dst_port,reply_src_ip,reply_src_port,reply_dst_ip,reply_dst_port,status_bits)
+            SELECT node_id,X'0000000000000DEF',protocol,orig_src_ip,45150,orig_dst_ip,orig_dst_port,reply_src_ip,reply_src_port,reply_dst_ip,reply_dst_port,status_bits FROM conntrack;").unwrap();
         materialize_activities_v13(&db).unwrap();
+
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM activities WHERE basis='residual_conntrack_flow'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        let evidence: Vec<String> = db.prepare("SELECT e.source_table || ':' || lower(hex(e.address_be))
+            FROM activities a JOIN activity_evidence e USING(activity_id)
+            WHERE a.certainty='derived' AND a.subject_kind='unknown' AND a.subject_id='pod:pod-pay-1'
+              AND a.subject_pod_uid='pod-pay-1' AND a.verb='send' AND a.temporal_state='residual'
+              AND a.data_bytes IS NULL AND a.data_preview IS NULL ORDER BY e.ordinal").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(
+            evidence,
+            ["conntrack:ffff8f180413d800", "sockets:0000000000000abc"]
+        );
 
         let ipv6_lbl: String = db
             .query_row(

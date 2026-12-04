@@ -6,8 +6,8 @@
 
 use super::{
     append_limit_offset, opt_addr_hex, opt_sha_hex, parse_addr_filter, parse_json_or_empty_arr,
-    parse_opt_json, push_in_clause, req_addr_hex, AnalysisReader, CallFlowNodeView, CallFlowView,
-    CodeEdgeView, CodeUnitDetailView, CodeUnitView, GoroutineView, Page, QueryFilter,
+    parse_opt_json, push_in_clause, req_addr_hex, AnalysisReader, BindingFilter, CallFlowNodeView,
+    CallFlowView, CodeEdgeView, CodeUnitDetailView, CodeUnitView, GoroutineView, Page, QueryFilter,
     ResourceBindingView, RuntimeLinkView, RuntimeObjectView, RuntimeRootView, DEFAULT_READER_LIMIT,
 };
 use crate::blob_store::{parse_hex_addr, read_blob_bytes};
@@ -796,11 +796,41 @@ impl AnalysisReader {
         object_id: Option<&str>,
         object_backed_only: bool,
     ) -> Result<Page<ResourceBindingView>> {
+        self.bindings(
+            filter,
+            BindingFilter {
+                runtime_family,
+                resource_kind,
+                object_id,
+                object_backed_only,
+                comm: None,
+            },
+        )
+    }
+
+    pub fn bindings(
+        &self,
+        filter: &QueryFilter,
+        BindingFilter {
+            runtime_family,
+            resource_kind,
+            object_id,
+            object_backed_only,
+            comm,
+        }: BindingFilter<'_>,
+    ) -> Result<Page<ResourceBindingView>> {
         let node_ids = self.scope_nodes(filter)?;
         let pod_uids = self.scope_pods(filter, node_ids.as_deref())?;
-        let mut where_sql = String::from(
+        // Some bindings have only a core target. Resolve it only when the process is unique on this node.
+        let process_key = if comm.is_some() {
+            "COALESCE(b.process_key, (SELECT MIN(c.process_key) FROM processes c
+              WHERE c.node_id=b.node_id AND c.target_id=b.target_id HAVING COUNT(*)=1))"
+        } else {
+            "b.process_key"
+        };
+        let mut where_sql = format!(
             "FROM resource_bindings b
-             LEFT JOIN processes p ON p.node_id = b.node_id AND p.process_key = b.process_key
+             LEFT JOIN processes p ON p.node_id = b.node_id AND p.process_key = {process_key}
              LEFT JOIN runtime_objects o ON o.node_id = b.node_id AND o.target_id = b.target_id
                                         AND o.object_id = b.object_id
              WHERE 1=1",
@@ -834,6 +864,16 @@ impl AnalysisReader {
         if let Some(oid) = object_id {
             where_sql.push_str(" AND b.object_id = ?");
             params.push(SqlVal::from(oid.to_string()));
+        }
+        if let Some(name) = comm {
+            where_sql.push_str(" AND (lower(p.comm) LIKE ? OR kkrow_basename(p.exe_path) LIKE ?
+                OR kkrow_basename(CASE WHEN json_valid(p.argv_json) THEN json_extract(p.argv_json,'$[0]') END) LIKE ?)");
+            let pattern = format!("%{}%", name.to_ascii_lowercase());
+            params.extend([
+                pattern.clone().into(),
+                pattern.clone().into(),
+                pattern.into(),
+            ]);
         }
         let total = self.count_rows(&where_sql, &params)?;
         let mut sql = format!(

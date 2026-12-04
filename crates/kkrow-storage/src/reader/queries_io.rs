@@ -118,8 +118,10 @@ impl AnalysisReader {
         include_extents: bool,
     ) -> Result<Page<FileView>> {
         let node_ids = self.scope_nodes(filter)?;
-        let mut where_sql = String::from("FROM files WHERE 1=1");
-        let mut params: Vec<SqlVal> = Vec::new();
+        let mut params = Vec::new();
+        let scope = super::pod_scope::file_scope(filter, &mut params);
+        let mut where_sql = format!("FROM files {scope} WHERE 1=1");
+        super::pod_scope::file_conditions(filter, &mut where_sql);
         if let Some(ref nodes) = node_ids {
             push_in_clause(&mut where_sql, &mut params, " AND node_id", nodes);
         }
@@ -146,7 +148,7 @@ impl AnalysisReader {
             "SELECT node_id, file_id, path, fs_type, inode_addr_be, inode_number,
                     size_bytes, cached_pages, cached_bytes, unlinked, status, sha256, issues_json
              {where_sql}
-             ORDER BY node_id, cached_bytes DESC, path, file_id"
+             ORDER BY COALESCE(scope.priority, 2), node_id, cached_bytes DESC, path, file_id"
         );
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);
@@ -216,8 +218,10 @@ impl AnalysisReader {
         file_id: Option<&str>,
     ) -> Result<Page<FileExtentView>> {
         let node_ids = self.scope_nodes(filter)?;
-        let mut where_sql = String::from("FROM file_extents WHERE 1=1");
-        let mut params: Vec<SqlVal> = Vec::new();
+        let mut params = Vec::new();
+        let scope = super::pod_scope::file_scope(filter, &mut params);
+        let mut where_sql = format!("FROM file_extents {scope} WHERE 1=1");
+        super::pod_scope::file_conditions(filter, &mut where_sql);
         if let Some(ref nodes) = node_ids {
             push_in_clause(&mut where_sql, &mut params, " AND node_id", nodes);
         }
@@ -230,7 +234,7 @@ impl AnalysisReader {
             "SELECT node_id, file_id, file_offset, phys_addr_be, source_file_offset,
                     byte_length, content_sha256, read_error
              {where_sql}
-             ORDER BY node_id, file_id, file_offset"
+             ORDER BY COALESCE(scope.priority, 2), node_id, file_id, file_offset"
         );
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);
@@ -310,7 +314,10 @@ impl AnalysisReader {
     ) -> Result<Page<SocketView>> {
         let node_ids = self.scope_nodes(filter)?;
         let pod_uids = self.scope_pods(filter, node_ids.as_deref())?;
-        let mut where_sql = String::from("FROM sockets s WHERE 1=1");
+        let mut where_sql = format!(
+            "FROM sockets s LEFT JOIN ({}) a USING (node_id, sock_addr_be) WHERE 1=1",
+            crate::timewait::ATTRIBUTED_SOCKETS
+        );
         let mut params: Vec<SqlVal> = Vec::new();
         if let Some(ref nodes) = node_ids {
             push_in_clause(&mut where_sql, &mut params, " AND s.node_id", nodes);
@@ -320,9 +327,11 @@ impl AnalysisReader {
                 where_sql.push_str(" AND 1 = 0");
             } else {
                 where_sql.push_str(
-                    " AND EXISTS (SELECT 1 FROM socket_owners o WHERE o.node_id = s.node_id AND o.sock_addr_be = s.sock_addr_be",
+                    " AND (EXISTS (SELECT 1 FROM socket_owners o WHERE o.node_id = s.node_id AND o.sock_addr_be = s.sock_addr_be",
                 );
                 push_in_clause(&mut where_sql, &mut params, " AND o.pod_uid", pods);
+                where_sql.push(')');
+                push_in_clause(&mut where_sql, &mut params, " OR a.pod_uid", pods);
                 where_sql.push(')');
             }
         }
@@ -364,7 +373,8 @@ impl AnalysisReader {
                     s.family, s.protocol, s.state, s.src_ip, s.src_port, s.dst_ip, s.dst_port,
                     s.unix_path, s.peer_sk_addr_be, s.snd_nxt, s.rcv_nxt, s.snd_una, s.copied_seq,
                     s.bytes_sent, s.bytes_received, s.segs_in, s.segs_out, s.lsndtime, s.rcv_tstamp,
-                    s.sk_err, s.sk_err_soft, s.sk_shutdown, s.is_timewait, s.has_ktls
+                    s.sk_err, s.sk_err_soft, s.sk_shutdown, s.is_timewait, s.has_ktls,
+                    a.pod_uid, a.basis
              {where_sql}
              ORDER BY s.node_id, s.protocol, s.state, s.sock_addr_be"
         );
@@ -403,6 +413,8 @@ impl AnalysisReader {
                     sk_shutdown: r.get(26)?,
                     is_timewait: r.get::<_, i64>(27)? != 0,
                     has_ktls: r.get::<_, i64>(28)? != 0,
+                    attributed_pod_uid: r.get(29)?,
+                    attribution_basis: r.get(30)?,
                     owners: Vec::new(),
                     filters: Vec::new(),
                 })

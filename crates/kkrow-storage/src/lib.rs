@@ -23,6 +23,7 @@ pub mod pod_inventory;
 pub mod reader;
 pub mod recovery;
 pub(crate) mod sessions;
+mod timewait;
 pub mod writer;
 
 pub use blob_store::{
@@ -42,16 +43,16 @@ pub use code_store::{
 };
 pub use indicators::IndicatorCandidate;
 pub use reader::{
-    build_capabilities_catalog, ActivityEvidenceView, ActivityView, AnalysisReader, BytesReadView,
-    CallFlowNodeView, CallFlowView, CapabilitiesCatalog, CaptureNodeView, CarvedArtifactView,
-    CodeAnomalyView, CodeEdgeView, CodeUnitDetailView, CodeUnitView, ConntrackView,
-    ContentBlobMetaView, CoverageView, DataBufferView, DiagnosticCounts, DiagnosticView,
-    DriftFileView, ElfFileMappingView, ElfNoteView, ElfThreadView, EntityDetailView,
-    FileExtentView, FileView, FindHitView, GoroutineView, HostAccessView, IndicatorFilter,
-    IndicatorLookupTarget, IndicatorView, InputView, KernelFieldReadView, KernelLogView,
-    KernelStructureDetailView, KernelStructureView, KernelTypeLayoutView, MemoryExtentView,
-    MemoryGapView, MemoryRegionView, NamespaceView, NeighborView, OpenFileView, Page,
-    PeerRelationView, PipeView, PodDossierView, PodView, ProcessCandidateView, ProcessView,
+    build_capabilities_catalog, ActivityEvidenceView, ActivityView, AnalysisReader, BindingFilter,
+    BytesReadView, CallFlowNodeView, CallFlowView, CapabilitiesCatalog, CaptureNodeView,
+    CarvedArtifactView, CodeAnomalyView, CodeEdgeView, CodeUnitDetailView, CodeUnitView,
+    ConntrackView, ContentBlobMetaView, CoverageView, DataBufferView, DiagnosticCounts,
+    DiagnosticView, DriftFileView, ElfFileMappingView, ElfNoteView, ElfThreadView,
+    EntityDetailView, FileExtentView, FileView, FindHitView, GoroutineView, HostAccessView,
+    IndicatorFilter, IndicatorLookupTarget, IndicatorView, InputView, KernelFieldReadView,
+    KernelLogView, KernelStructureDetailView, KernelStructureView, KernelTypeLayoutView,
+    MemoryExtentView, MemoryGapView, MemoryRegionView, NamespaceView, NeighborView, OpenFileView,
+    Page, PeerRelationView, PipeView, PodDossierView, PodView, ProcessCandidateView, ProcessView,
     QueryFilter, RelatedBlobRef, ReplicaDifferenceView, ResourceBindingView, RunSummaryView,
     RuntimeLinkView, RuntimeObjectView, RuntimeRootView, SecretSightingView, SecretView,
     SessionView, ShowCommandCapability, SocketFilterView, SocketOwnerView, SocketView,

@@ -6,13 +6,10 @@ pub fn normalize_ip(raw: Option<&str>) -> Option<String> {
     if s.is_empty() || s == "-" || s == "*" {
         return None;
     }
-    let lower = s.to_ascii_lowercase();
-    if let Some(v4) = lower.strip_prefix("::ffff:") {
-        if v4.contains('.') {
-            return Some(v4.to_string());
-        }
+    if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+        return Some(ip.to_canonical().to_string());
     }
-    Some(lower)
+    Some(s.to_ascii_lowercase())
 }
 
 /// Normalize TCP state labels from Linux numeric codes or `TCP_*` variants.

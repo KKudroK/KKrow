@@ -31,6 +31,214 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_kkrow")
 }
 
+fn show_json(dir: &Path, args: &[&str]) -> Value {
+    let out = Command::new(bin())
+        .env_remove("KKROW_JSON_PROFILE")
+        .env_remove("RRUDROK_JSON_PROFILE")
+        .args(["show", "--json", "-o"])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn pod_priority_and_repeatable_namespace_filters_precede_paging_across_views() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    // The target sorts last by PID, path and time within its original query.
+    db.execute_batch("UPDATE pods SET target_count=1;
+        INSERT INTO pods(node_id,pod_uid,pod_namespace,state,confidence) VALUES
+          ('node:w1','sys','kube-system','running','high'),('node:w1','infra','kube-flannel','running','high'),
+          ('node:w1','app','default','running','high');
+        INSERT INTO processes(node_id,process_key,lifecycle,host_pid,comm,pod_uid) VALUES
+          ('node:w1','sys','exited_slab',1,'sys','sys'),('node:w1','infra','exited_slab',2,'infra','infra'),
+          ('node:w1','app','exited_slab',3,'app','app'),('node:w1','host','exited_slab',4,'host',NULL);
+        INSERT INTO files(node_id,file_id,path,fs_type,inode_addr_be,unlinked,status) VALUES
+          ('node:w1','target','/z','tmpfs',X'0000000000000030',1,'complete'),
+          ('node:w1','app','/b','tmpfs',X'0000000000000020',1,'complete'),
+          ('node:w1','sys','/a','tmpfs',X'0000000000000010',1,'complete'),
+          ('node:w1','infra','/c','tmpfs',X'0000000000000040',1,'complete'),
+          ('node:w1','host','/d','tmpfs',NULL,1,'complete');
+        INSERT INTO open_files(node_id,process_key,fd,kind,path,inode_addr_be)
+          SELECT node_id,CASE file_id WHEN 'target' THEN '10:1' ELSE file_id END,4,'file',path,inode_addr_be FROM files;
+        UPDATE processes SET exe_inode_addr_be=X'0000000000000030' WHERE host_pid=10;
+        INSERT INTO activities(node_id,subject_kind,subject_id,subject_label,subject_pod_uid,verb,object_kind,object_id,object_label,temporal_state,certainty,basis)
+          SELECT node_id,'process',process_key,comm,pod_uid,'read','file','/x','/x','residual','observed','test'
+          FROM processes WHERE host_pid<10;
+        INSERT INTO process_candidates(node_id,target_id,candidate_key,host_pid,kernel_process_key,candidate_status,basis)
+          VALUES ('node:w1','tgt:10','p',10,'10:1','matched','test');").unwrap();
+    for (base, key, target, app) in [
+        (
+            &["processes", "--lifecycle", "exited_slab"][..],
+            "comm",
+            "helper",
+            "app",
+        ),
+        (
+            &["files", "--unlinked-only"][..],
+            "file_id",
+            "target",
+            "app",
+        ),
+        (
+            &["activities", "--state", "residual"][..],
+            "subject_label",
+            "web (pid=10)",
+            "app",
+        ),
+        (
+            &["timeline", "--state", "residual"][..],
+            "subject_label",
+            "web (pid=10)",
+            "app",
+        ),
+    ] {
+        let query = |more: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(more);
+            show_json(dir.path(), &args)
+        };
+        let page = query(&["--limit", "2"]);
+        assert_eq!(page["total"], 5, "{base:?}");
+        assert_eq!(page["items"][0][key], target);
+        assert_eq!(page["items"][1][key], app);
+        let target_page = query(&["--target-only"]);
+        assert_eq!(target_page["total"], 1);
+        assert_eq!(target_page["items"][0][key], target);
+        assert_eq!(target_page["filters"]["target_only"], true);
+        let reduced = query(&[
+            "--exclude-namespace",
+            "kube-system",
+            "--exclude-namespace",
+            "kube-flannel",
+            "--offset",
+            "2",
+            "--limit",
+            "1",
+        ]);
+        assert_eq!(reduced["total"], 3);
+        assert_eq!(reduced["items"][0][key], "host");
+        assert_eq!(
+            reduced["filters"]["exclude_namespace"],
+            json!(["kube-system", "kube-flannel"])
+        );
+        assert_eq!(
+            query(&["--target-only", "--exclude-namespace", "prod"])["total"],
+            0
+        );
+    }
+    assert_eq!(
+        show_json(dir.path(), &["timeline", "--target-only", "--include-log"])["total"],
+        1
+    );
+    assert_eq!(
+        show_json(dir.path(), &["processes", "--candidates", "--target-only"])["total"],
+        1
+    );
+}
+
+#[test]
+fn bindings_comm_matches_only_process_names_and_basenames() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    db.execute_batch(r#"UPDATE processes SET exe_path='/ignored-directory/Worker-Bin (deleted)',
+        argv_json='["/usr/local/Worker-Arg","ignore-this-argument"]' WHERE host_pid=10;
+        INSERT INTO resource_bindings(node_id,target_id,process_key,runtime_family,object_id,handle_type,binding_kind,resource_kind,resource_key,basis) VALUES
+        ('node:w1','tgt:10','10:1','go','1','fd','file','file','a','fixture'),
+        ('node:w1','tgt:10',NULL,'go','2','fd','file','file','b','fixture'),
+        ('node:w1','tgt:99',NULL,'go','3','fd','file','file','c','fixture');"#).unwrap();
+    for name in ["WeB", "ker-bi", "WORKER-ARG"] {
+        let page = show_json(
+            dir.path(),
+            &[
+                "bindings", "--comm", name, "--pid", "10", "--limit", "1", "--offset", "1",
+            ],
+        );
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["items"][0]["host_pid"], 10);
+        assert_eq!(page["filters"]["comm"], name);
+    }
+    for name in ["directory", "ignore-this-argument"] {
+        assert_eq!(
+            show_json(dir.path(), &["bindings", "--comm", name])["total"],
+            0
+        );
+    }
+}
+
+#[test]
+fn timewait_pod_filters_use_unique_node_evidence_and_never_create_owners() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    db.execute_batch("UPDATE pods SET netns_inum=101;
+        INSERT INTO pods(node_id,pod_uid,pod_ip,netns_inum,state,confidence) VALUES
+          ('node:w1','other','10.1.2.3',102,'running','high'),
+          ('node:w1','duplicate','10.1.2.3',103,'running','high'),
+          ('node:w1','shared','10.1.2.4',103,'running','high');
+        INSERT INTO processes(node_id,process_key,lifecycle,host_pid,comm,netns_inum)
+          VALUES ('node:w1','init','live',1,'init',999);
+        INSERT INTO sockets(node_id,sock_addr_be,family,protocol,state,src_ip,netns_inum,is_timewait) VALUES
+          ('node:w1',X'0000000000000001','AF_INET','TCP','TIME_WAIT','10.244.0.5',101,1),
+          ('node:w1',X'0000000000000002','AF_INET6','TCP','TIME_WAIT','::ffff:af4:5',NULL,1),
+          ('node:w1',X'0000000000000003','AF_INET','TCP','TIME_WAIT','10.244.0.5',999,1),
+          ('node:w1',X'0000000000000004','AF_INET','TCP','TIME_WAIT','10.244.0.5',102,1),
+          ('node:w1',X'0000000000000005','AF_INET','TCP','TIME_WAIT','10.1.2.3',101,1),
+          ('node:w1',X'0000000000000006','AF_INET','TCP','TIME_WAIT','10.244.0.5',103,1),
+          ('node:w1',X'0000000000000007','AF_INET','TCP','TIME_WAIT','10.244.0.5',101,1);
+        INSERT INTO socket_owners(node_id,sock_addr_be,process_key,host_pid,fd,pod_uid)
+          VALUES ('node:w1',X'0000000000000007','10:1',10,4,'other');").unwrap();
+    let view = |flags: &[&str]| {
+        let mut args = vec!["sockets", "--timewait-only"];
+        args.extend_from_slice(flags);
+        show_json(dir.path(), &args)
+    };
+    let page = view(&["--pod", "web-0", "--limit", "1", "--offset", "1"]);
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["items"][0]["attribution_basis"], "timewait_local_ip");
+    assert_eq!(page["items"][0]["owners"], json!([]));
+    let rows = view(&[]);
+    assert_eq!(rows["items"][0]["attribution_basis"], "timewait_netns");
+    for row in &rows["items"].as_array().unwrap()[2..] {
+        assert!(row.get("attributed_pod_uid").is_none());
+    }
+    assert_eq!(view(&["--pod", "web-0", "--pid", "10"])["total"], 0);
+    assert_eq!(view(&["--pod", "other", "--pid", "10"])["total"], 1);
+}
+
+#[test]
+fn coverage_exposes_complete_zero_count_collectors_without_marking_them_capped() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    for (subsystem, scope, limit) in [
+        ("kernel_fds", "live_processes", 65536),
+        ("kernel_threads", "live_processes", 16384),
+        ("kernel_pipes", "pipe_ring_buffers", 16777216),
+        ("kernel_structures", "isf_structs", 8192),
+    ] {
+        db.execute("INSERT INTO coverage(node_id,subsystem,scope_kind,item_count,capped,limit_value,omitted_count,status)
+                    VALUES ('node:w1',?1,?2,0,0,?3,0,'complete_for_policy')", params![subsystem,scope,limit]).unwrap();
+        let page = show_json(dir.path(), &["coverage", "--subsystem", subsystem]);
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"][0]["limit_value"], limit);
+        assert_eq!(page["items"][0]["status"], "complete_for_policy");
+    }
+    assert_eq!(
+        show_json(dir.path(), &["coverage", "--capped-only"])["total"],
+        0
+    );
+}
+
 #[test]
 fn ioc_key_rejects_visible_values_and_conflicting_commands() {
     let dir = TempDir::new().unwrap();
@@ -322,12 +530,15 @@ fn show_indicators_reads_saved_reputation_with_original_observations_and_paging(
 
     let ips = page(&moved, &["--kind", "ip"]);
     assert_eq!(ips["total"], 2);
-    assert!(ips["items"][0].get("reputation").is_none());
-    assert_eq!(ips["items"][1]["lookup_target"]["value"], "2606:4700::1111");
+    assert!(ips["items"][1].get("reputation").is_none());
+    assert_eq!(ips["items"][0]["lookup_target"]["value"], "2606:4700::1111");
     assert_eq!(
-        ips["items"][1]["reputation"]["last_analysis_stats"]["malicious"],
+        ips["items"][0]["reputation"]["last_analysis_stats"]["malicious"],
         2
     );
+    assert_eq!(ips["items"][0]["ip_scope"], "public");
+    assert_eq!(ips["items"][1]["ip_scope"], "private");
+    assert!(ips["items"][0].get("occurrence_count").is_none());
     assert_eq!(page(&moved, &["--kind", "url"])["total"], 4);
 
     let text = show(&moved, &scoped_args, false);
@@ -407,6 +618,37 @@ fn show_reputation_filter_orders_and_pages_the_same_rows_in_both_profiles() {
         .unwrap();
     let before = fs::read(&db).unwrap();
     let page = show(&filtered, None);
+    let groups = show(
+        &[
+            "indicators",
+            "--with-reputation",
+            "--scope",
+            "PUBLIC",
+            "--distinct",
+            "--limit",
+            "1",
+            "--offset",
+            "2",
+        ],
+        None,
+    );
+    assert_eq!(
+        groups["filters"],
+        json!({"with_reputation": true, "scope":"public", "distinct":true})
+    );
+    assert_eq!(groups["total"], 4);
+    let grouped = &groups["items"][0];
+    assert_eq!(grouped["indicator_id"], 14);
+    assert_eq!(grouped["occurrence_count"], 2);
+    assert_eq!(grouped["source_tables"], json!(["sessions"]));
+    assert_eq!(grouped["nodes"], json!(["node:w1"]));
+    assert_eq!(grouped["pods"], json!([]));
+    assert!(!Command::new(bin())
+        .args(["show", "indicators", "--scope", "bogus"])
+        .output()
+        .unwrap()
+        .status
+        .success());
     let rows = page["items"].as_array().unwrap();
     let ids: Vec<_> = rows
         .iter()

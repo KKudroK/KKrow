@@ -2,7 +2,7 @@
 //! (with optional fallback to an explicit `--kernel-dump` when an extent was not captured inline).
 
 use crate::blob_store::{blob_to_addr, read_blob_bytes};
-use crate::reader::AnalysisReader;
+use crate::reader::{pod_scope, AnalysisReader, QueryFilter};
 use anyhow::{bail, ensure, Context, Result};
 use kkrow_core::capture::DumpCase;
 use kkrow_core::elf_core::{normalize_file_byte_ranges, subtract_file_byte_ranges, FileByteRange};
@@ -149,7 +149,27 @@ impl AnalysisReader {
         dest_dir: &Path,
         max_bytes: Option<u64>,
     ) -> Result<SaveFileResult> {
-        let nodes = node.map(|name| self.resolve_node_ids(name)).transpose()?;
+        self.export_filtered_file(
+            &QueryFilter {
+                node: node.map(str::to_owned),
+                ..Default::default()
+            },
+            file_id,
+            path_query,
+            dest_dir,
+            max_bytes,
+        )
+    }
+
+    pub fn export_filtered_file(
+        &self,
+        filter: &QueryFilter,
+        file_id: Option<&str>,
+        path_query: Option<&str>,
+        dest_dir: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<SaveFileResult> {
+        let nodes = self.scope_nodes(filter)?;
         export_cached_file(
             self.connection(),
             file_id,
@@ -157,7 +177,7 @@ impl AnalysisReader {
             dest_dir,
             None,
             max_bytes,
-            nodes.as_deref(),
+            Some((filter, nodes.as_deref())),
         )
     }
 }
@@ -169,28 +189,39 @@ fn export_cached_file(
     dest_dir: &Path,
     kernel_dump_override: Option<&Path>,
     max_bytes: Option<u64>,
-    node_ids: Option<&[String]>,
+    scope: Option<(&QueryFilter, Option<&[String]>)>,
 ) -> Result<SaveFileResult> {
-    let mut matches: Vec<(String, String, String, i64)> = if let Some(fid) = file_id {
-        let mut stmt = conn.prepare(
-            "SELECT node_id, file_id, path, size_bytes FROM files WHERE file_id = ?1 ORDER BY node_id, file_id",
-        )?;
-        let rows = stmt
-            .query_map([fid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
+    let mut params = Vec::new();
+    let mut sql = String::from("SELECT node_id, file_id, path, size_bytes FROM files ");
+    let pod_filter = scope
+        .map(|(filter, _)| filter)
+        .filter(|f| f.target_only || !f.exclude_namespace.is_empty());
+    if let Some(filter) = pod_filter {
+        sql.push_str(&pod_scope::file_scope(filter, &mut params));
+    }
+    if let Some(fid) = file_id {
+        sql.push_str(" WHERE file_id = ?");
+        params.push(fid.to_owned().into());
     } else {
-        let pq = path_query.context("Provide --file-id or --path to select a cached file")?;
-        let mut stmt = conn.prepare(
-            "SELECT node_id, file_id, path, size_bytes FROM files WHERE path = ?1 ORDER BY node_id, file_id",
-        )?;
-        let rows = stmt
-            .query_map([pq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
-
-    if let Some(nodes) = node_ids {
+        sql.push_str(" WHERE path = ?");
+        params.push(
+            path_query
+                .context("Provide --file-id or --path to select a cached file")?
+                .to_owned()
+                .into(),
+        );
+    }
+    if let Some(filter) = pod_filter {
+        pod_scope::file_conditions(filter, &mut sql);
+    }
+    sql.push_str(" ORDER BY node_id, file_id");
+    let mut matches: Vec<(String, String, String, i64)> = conn
+        .prepare(&sql)?
+        .query_map(rusqlite::params_from_iter(params), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if let Some((_, Some(nodes))) = scope {
         matches.retain(|(node, _, _, _)| nodes.contains(node));
     }
     if matches.is_empty() {

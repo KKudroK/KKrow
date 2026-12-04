@@ -532,6 +532,21 @@ fn object_backed_bindings_require_the_same_target_before_paging() {
     assert_eq!(backed.total, 1);
     assert!(backed.items[0].object_backed);
     assert_eq!(backed.items[0].target_id, "tgt:100");
+    for (name, total) in [("sErVeR", 1), ("worker", 0), ("port=8080", 0)] {
+        let matching = reader
+            .bindings(
+                &filter,
+                kkrow_storage::BindingFilter {
+                    comm: Some(name),
+                    resource_kind: Some("socket"),
+                    object_id: Some("obj:req1"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(matching.total, total);
+        assert!(matching.items.iter().all(|b| b.target_id == "tgt:100"));
+    }
 }
 
 #[test]
