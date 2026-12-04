@@ -49,7 +49,7 @@ THEME = Style.from_dict({
     "busy": "#334155", "placeholder": "#526580", "footer": "#5B6E87",
 })
 
-# The same ANSI cells as rrudrok_mascot_compact.json, including background-only spaces.
+# The same ANSI cells as kkrow_mascot_compact.json, including background-only spaces.
 _PIXELS = {
     "a": "\x1b[38;2;15;58;122;48;2;20;77;158m▀", "b": "\x1b[38;2;136;201;255;48;2;28;108;214m▀",
     "c": "\x1b[38;2;136;201;255;48;2;59;158;255m▀", "d": "\x1b[38;2;136;201;255;48;2;214;228;245m▀",

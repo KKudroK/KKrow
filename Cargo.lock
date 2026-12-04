@@ -1130,6 +1130,113 @@ dependencies = [
 ]
 
 [[package]]
+name = "kkrow-cli"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "crossterm",
+ "hex",
+ "keyring",
+ "kkrow-core",
+ "kkrow-kernel",
+ "kkrow-runtime",
+ "kkrow-storage",
+ "rayon",
+ "rusqlite",
+ "secret-service",
+ "security-framework 3.7.0",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "terminal_size",
+ "toml",
+ "unicode-width",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "kkrow-core"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "cpp_demangle",
+ "goblin",
+ "hex",
+ "httlib-hpack",
+ "lru",
+ "lzma-rs",
+ "memmap2",
+ "prost",
+ "rustc-demangle",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "kkrow-kernel"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "hex",
+ "kkrow-core",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "kkrow-runtime"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "cpp_demangle",
+ "goblin",
+ "hex",
+ "iced-x86",
+ "kkrow-core",
+ "rayon",
+ "regex",
+ "rustc-demangle",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "kkrow-storage"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "hex",
+ "idna",
+ "kkrow-core",
+ "kkrow-kernel",
+ "kkrow-runtime",
+ "memmap2",
+ "psl",
+ "rayon",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "ureq",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1611,113 +1718,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rrudrok-cli"
-version = "1.0.1"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "crossterm",
- "hex",
- "keyring",
- "rayon",
- "rrudrok-core",
- "rrudrok-kernel",
- "rrudrok-runtime",
- "rrudrok-storage",
- "rusqlite",
- "secret-service",
- "security-framework 3.7.0",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "terminal_size",
- "toml",
- "unicode-width",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "rrudrok-core"
-version = "1.0.1"
-dependencies = [
- "anyhow",
- "cpp_demangle",
- "goblin",
- "hex",
- "httlib-hpack",
- "lru",
- "lzma-rs",
- "memmap2",
- "prost",
- "rustc-demangle",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "rrudrok-kernel"
-version = "1.0.1"
-dependencies = [
- "anyhow",
- "hex",
- "rayon",
- "regex",
- "rrudrok-core",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "rrudrok-runtime"
-version = "1.0.1"
-dependencies = [
- "anyhow",
- "cpp_demangle",
- "goblin",
- "hex",
- "iced-x86",
- "rayon",
- "regex",
- "rrudrok-core",
- "rustc-demangle",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
-name = "rrudrok-storage"
-version = "1.0.1"
-dependencies = [
- "anyhow",
- "chrono",
- "hex",
- "idna",
- "memmap2",
- "psl",
- "rayon",
- "rrudrok-core",
- "rrudrok-kernel",
- "rrudrok-runtime",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "ureq",
- "url",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

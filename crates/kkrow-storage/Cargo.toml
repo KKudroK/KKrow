@@ -1,0 +1,29 @@
+[package]
+name = "kkrow-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+hex.workspace = true
+idna = "1.1"
+psl = "2.1"
+rayon.workspace = true
+kkrow-core = { path = "../kkrow-core" }
+kkrow-kernel = { path = "../kkrow-kernel" }
+kkrow-runtime = { path = "../kkrow-runtime" }
+rusqlite = { workspace = true, features = ["backup", "collation", "functions"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+url = "2.5"
+
+memmap2.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus"] }
+

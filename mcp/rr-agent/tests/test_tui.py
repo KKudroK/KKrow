@@ -42,7 +42,7 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(tui.wrap_display_lines("\x1b[31mABCD\x1b[0m", 2), ["AB", "CD"])
 
     def test_mascot_matches_every_ansi_cell_of_rust_asset(self):
-        path = Path(__file__).resolve().parents[3] / "crates/rrudrok-cli/assets/rrudrok_mascot_compact.json"
+        path = Path(__file__).resolve().parents[3] / "crates/kkrow-cli/assets/kkrow_mascot_compact.json"
         asset = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(list(tui.FALLBACK_MASCOT), asset)
         hero = tui.welcome_lines(100, debug=True)
