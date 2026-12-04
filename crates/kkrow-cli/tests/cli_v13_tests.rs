@@ -49,6 +49,46 @@ fn show_json(dir: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn timewait_pod_filters_use_unique_node_evidence_and_never_create_owners() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    db.execute_batch("UPDATE pods SET netns_inum=101;
+        INSERT INTO pods(node_id,pod_uid,pod_ip,netns_inum,state,confidence) VALUES
+          ('node:w1','other','10.1.2.3',102,'running','high'),
+          ('node:w1','duplicate','10.1.2.3',103,'running','high'),
+          ('node:w1','shared','10.1.2.4',103,'running','high');
+        INSERT INTO processes(node_id,process_key,lifecycle,host_pid,comm,netns_inum)
+          VALUES ('node:w1','init','live',1,'init',999);
+        INSERT INTO sockets(node_id,sock_addr_be,family,protocol,state,src_ip,netns_inum,is_timewait) VALUES
+          ('node:w1',X'0000000000000001','AF_INET','TCP','TIME_WAIT','10.244.0.5',101,1),
+          ('node:w1',X'0000000000000002','AF_INET6','TCP','TIME_WAIT','::ffff:af4:5',NULL,1),
+          ('node:w1',X'0000000000000003','AF_INET','TCP','TIME_WAIT','10.244.0.5',999,1),
+          ('node:w1',X'0000000000000004','AF_INET','TCP','TIME_WAIT','10.244.0.5',102,1),
+          ('node:w1',X'0000000000000005','AF_INET','TCP','TIME_WAIT','10.1.2.3',101,1),
+          ('node:w1',X'0000000000000006','AF_INET','TCP','TIME_WAIT','10.244.0.5',103,1),
+          ('node:w1',X'0000000000000007','AF_INET','TCP','TIME_WAIT','10.244.0.5',101,1);
+        INSERT INTO socket_owners(node_id,sock_addr_be,process_key,host_pid,fd,pod_uid)
+          VALUES ('node:w1',X'0000000000000007','10:1',10,4,'other');").unwrap();
+    let view = |flags: &[&str]| {
+        let mut args = vec!["sockets", "--timewait-only"];
+        args.extend_from_slice(flags);
+        show_json(dir.path(), &args)
+    };
+    let page = view(&["--pod", "web-0", "--limit", "1", "--offset", "1"]);
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["items"][0]["attribution_basis"], "timewait_local_ip");
+    assert_eq!(page["items"][0]["owners"], json!([]));
+    let rows = view(&[]);
+    assert_eq!(rows["items"][0]["attribution_basis"], "timewait_netns");
+    for row in &rows["items"].as_array().unwrap()[2..] {
+        assert!(row.get("attributed_pod_uid").is_none());
+    }
+    assert_eq!(view(&["--pod", "web-0", "--pid", "10"])["total"], 0);
+    assert_eq!(view(&["--pod", "other", "--pid", "10"])["total"], 1);
+}
+
+#[test]
 fn coverage_exposes_complete_zero_count_collectors_without_marking_them_capped() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());

@@ -99,6 +99,7 @@ impl AnalysisReader {
         conn.execute_batch("PRAGMA query_only = ON;")?;
         validate_completed_catalog(&conn, &db_path)?;
         crate::ioc::register_lookup_function(&conn)?;
+        crate::timewait::register_pod_ip(&conn)?;
 
         Ok(Self {
             conn,

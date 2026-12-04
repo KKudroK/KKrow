@@ -23,6 +23,7 @@ pub mod pod_inventory;
 pub mod reader;
 pub mod recovery;
 pub(crate) mod sessions;
+mod timewait;
 pub mod writer;
 
 pub use blob_store::{

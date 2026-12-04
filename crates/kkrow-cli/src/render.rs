@@ -700,7 +700,7 @@ pub fn render_sockets(page: &Page<SocketView>, col: Colorizer) {
             .collect::<Vec<_>>()
             .join(",");
         terminal::line(format_args!(
-            "  [{}] {}  {}  {}  {}  tw={} ktls={}  owners=[{}]  filters={}",
+            "  [{}] {}  {}  {}  {}  tw={} ktls={}  owners=[{}]{}  filters={}",
             s.node_id,
             s.sock_addr,
             s.protocol,
@@ -709,6 +709,10 @@ pub fn render_sockets(page: &Page<SocketView>, col: Colorizer) {
             s.is_timewait,
             s.has_ktls,
             owners,
+            s.attributed_pod_uid
+                .as_ref()
+                .map(|uid| format!("  attributed_pod={uid}"))
+                .unwrap_or_default(),
             s.filters.len()
         ));
     }

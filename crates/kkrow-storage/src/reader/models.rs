@@ -718,6 +718,10 @@ pub struct SocketView {
     pub sk_shutdown: Option<i64>,
     pub is_timewait: bool,
     pub has_ktls: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributed_pod_uid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution_basis: Option<String>,
     pub owners: Vec<SocketOwnerView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<SocketFilterView>,
