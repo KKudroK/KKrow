@@ -108,24 +108,32 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ModelError("Ollama redirects are disabled")
 
 
+def _validated_loopback_host(host: str) -> str:
+    cleaned = host.rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if (
+        parsed.scheme not in ("http", "https")
+        or parsed.hostname not in ("localhost", "127.0.0.1", "::1")
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("Ollama host must be a loopback address")
+    return cleaned
+
+
 class OllamaClient:
     def __init__(self, config):
         self.config = config
         self.timeout_s = getattr(config, "timeout_s", 90)
         if type(self.timeout_s) is not int or not 1 <= self.timeout_s <= 300:
             raise ValueError("Ollama timeout_s must be an integer from 1 to 300 seconds")
-        host = getattr(config, "host", "http://127.0.0.1:11434").rstrip("/")
-        parsed = urllib.parse.urlsplit(host)
-        if parsed.scheme not in ("http", "https") or parsed.hostname not in ("localhost", "127.0.0.1", "::1") or parsed.username is not None or parsed.password is not None:
-            raise ValueError("Ollama host must be a loopback address")
-        self.url = host + "/api/chat"
+        _validated_loopback_host(getattr(config, "host", "http://127.0.0.1:11434"))
         # GPT-OSS can emit its built-in Harmony `python` recipient even when
         # the application requests JSON rather than native tools. In Ollama
         # 0.40.18 that goes through a tool-argument JSON parser and can fail
         # before the application receives any content. Raw generation skips
         # that parser; the app supplies only a final-channel text continuation.
         self.raw_harmony = config.name.split(":", 1)[0] == "gpt-oss"
-        self.generate_url = host + "/api/generate"
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         self.last_stats = None
         self.memory_gate = None
@@ -136,6 +144,14 @@ class OllamaClient:
         self.keep_alive = getattr(config, "keep_alive", -1)
         if type(self.keep_alive) is not int and not (isinstance(self.keep_alive, str) and re.fullmatch(r"-?\d+[smh]?", self.keep_alive)):
             raise ValueError("Ollama keep_alive must be an integer (seconds, -1 = keep loaded) or a duration such as 30m")
+
+    @property
+    def url(self) -> str:
+        return _validated_loopback_host(getattr(self.config, "host", "http://127.0.0.1:11434")) + "/api/chat"
+
+    @property
+    def generate_url(self) -> str:
+        return _validated_loopback_host(getattr(self.config, "host", "http://127.0.0.1:11434")) + "/api/generate"
 
     def _options(self, **extra):
         options = {"temperature": self.config.temperature, "num_ctx": self.config.num_ctx, **extra}

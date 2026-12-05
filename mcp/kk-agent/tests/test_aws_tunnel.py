@@ -45,3 +45,20 @@ class SessionManagerTests(unittest.TestCase):
             with self.assertRaises(ValueError), aws_tunnel.model_tunnel(self.config):
                 self.fail("unexpected session")
             session.assert_not_called()
+
+    def test_ollama_client_picks_up_model_tunnel_host(self):
+        from agent.router import OllamaClient
+
+        self.config.model.name = "gpt-oss:20b"
+        client = OllamaClient(self.config.model)
+        self.assertEqual(client.url, "http://127.0.0.1:11434/api/chat")
+
+        @contextmanager
+        def session(_command, _settings):
+            yield "http://127.0.0.1:53421"
+
+        with patch.object(aws_tunnel, "_session", session):
+            with aws_tunnel.model_tunnel(self.config):
+                self.assertEqual(client.url, "http://127.0.0.1:53421/api/chat")
+                self.assertEqual(client.generate_url, "http://127.0.0.1:53421/api/generate")
+        self.assertEqual(client.url, "http://127.0.0.1:11434/api/chat")
