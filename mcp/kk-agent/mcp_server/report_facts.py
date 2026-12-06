@@ -192,7 +192,7 @@ def collect(evidence: list[dict]) -> dict:
                 pid_match = _PID.search(subject) if row.get("subject_kind") == "process" else None
                 pid = int(pid_match.group(1)) if pid_match else None
                 temporal = _text(row.get("temporal_state"), 20)
-                live = temporal in ("live", "active", "current")
+                live = temporal == "in_progress"
                 pod = pod_names.get(row.get("subject_pod_uid") or "", "")
                 link(("act", f"{ip}:{port}", pid, subject if pid is None else None), {
                     "endpoint": f"{ip}:{port}", "ip": ip, "port": port, "use": port_use(ip, port),

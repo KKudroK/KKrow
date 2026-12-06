@@ -114,7 +114,7 @@ python cli.py --config ./config.toml --offline --run previous-w1 --once "전체 
 | 고정 조회 | PDF의 10개 유형, 추가 세부 조회, 페이지 제한, 근거 ID, 원본 결과 해시, 비밀값 가리기 |
 | CodeAct | Docker 격리, stdout/stdin 도구 중계, 현재 run에 한정한 읽기, 코드와 결과 해시 기록 |
 | IOC | 관측한 IP·도메인·URL·해시와 DB에 저장된 평판을 `show indicators --json`으로 조회 |
-| 보고서 | 저장된 근거로 PDF와 HTML 생성, 근거 검증, 한국어, 파일 해시와 감사 기록 |
+| 보고서 | 저장된 근거로 PDF와 HTML 생성. 핵심 발견 한 줄, 연결 흐름(파드 → 프로세스 → 클러스터 밖 주소), 외부 주소 표, 세션의 질문과 답, 0건이었던 조회와 주의점, 근거 원문·해시·감사 기록 순서. 보고서를 만들 때 모델은 부르지 않는다(`mcp_server/report_facts.py`의 고정 코드) |
 
 `--mcp`는 실제 Python MCP SDK의 stdio 서버에 연결한다. 기본 모드는 동일한 서비스 구현을 프로세스 안에서 호출한다. 두 모드의 승인과 조회 정책은 같다. MCP 서버는 외부 HTTP 포트를 열지 않는다.
 
