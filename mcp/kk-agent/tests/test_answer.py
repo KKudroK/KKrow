@@ -225,6 +225,24 @@ class AnswerNodeTests(unittest.TestCase):
         self.assertEqual(report_calls, [("build_report", {"run_id": "drive-1", "format": "html", "summary_text": ""})])
         self.assertEqual(len(self.model.messages), 1)
 
+    def test_answered_lookups_are_kept_for_the_report(self):
+        class Turns:
+            def __init__(self):
+                self.saved = []
+
+            def save_turn(self, *values):
+                self.saved.append(values)
+
+        service = FakeService()
+        service.audit = Turns()
+        agent = InvestigationAgent(service, offline=True)
+        agent.handle("/use drive-1")
+        agent.handle("세션 보여 줘")
+        self.assertEqual(service.audit.saved, [("drive-1", "세션 보여 줘", "", ["E-0123456789abcdef"])])
+        service.errors["get_result"] = "rrudrok exited with status 3"
+        agent.handle("세션 다시 보여 줘")
+        self.assertEqual(len(service.audit.saved), 1)  # errors are not part of the record
+
     def test_offline_never_uses_model_and_errors_show_reason(self):
         service = FakeService()
         service.errors["list_dumps"] = "rrudrok exited with status 3"

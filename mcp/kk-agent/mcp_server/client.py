@@ -58,6 +58,12 @@ class _RemoteAudit:
         if response.get("status") != "ok":
             raise RuntimeError("Unable to store generated code audit")
 
+    def save_turn(self, run_id, question, answer, evidence_ids):
+        response = self._client._trusted_call("_app_record_turn", {"run_id": run_id, "question": question,
+                                                                   "answer": answer or "", "evidence_ids": list(evidence_ids or ())})
+        if response.get("status") != "ok":
+            raise RuntimeError("Unable to store the question record")
+
 
 class MCPClientService:
     """Own one child server and preserve pending approvals across calls.
@@ -170,7 +176,7 @@ class MCPClientService:
         return self._submit(name, arguments)
 
     def _trusted_call(self, name: str, arguments: dict):
-        if name not in {"_app_approve", "_app_record_code", "_app_select_case_file", "_app_select_run_dir"}:
+        if name not in {"_app_approve", "_app_record_code", "_app_record_turn", "_app_select_case_file", "_app_select_run_dir"}:
             raise ValueError("Unknown app operation")
         return self._submit(name, {**arguments, "capability": self._capability})
 

@@ -168,6 +168,19 @@ def create_server(service: Service, *, capability: str | None = None):
         service.audit.record(tool, arguments, result, status=status, code=code)
         return {"status": "ok"}
 
+    @server.tool()
+    def _app_record_turn(run_id: str, question: str, answer: str = "", evidence_ids: list[str] | None = None, capability: str = "") -> dict:
+        """Private application channel for the report's question record; never expose to a model."""
+        if not trusted(capability):
+            return {"status": "error", "error": "Application capability required"}
+        if len(question.encode("utf-8")) > 8192 or len(answer.encode("utf-8")) > 65536 or len(evidence_ids or ()) > 200:
+            return {"status": "error", "error": "Invalid question record"}
+        try:
+            service.audit.save_turn(run_id, question, answer, evidence_ids or [])
+        except ValueError:
+            return {"status": "error", "error": "Invalid question record"}
+        return {"status": "ok"}
+
     return server
 
 

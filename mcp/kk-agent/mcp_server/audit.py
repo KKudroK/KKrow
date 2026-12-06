@@ -18,6 +18,7 @@ class AuditStore:
             CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at REAL, run_id TEXT, tool TEXT, arguments TEXT, result_hash TEXT, status TEXT, code TEXT);
             CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS iocs(run_id TEXT PRIMARY KEY, record TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS turns(id INTEGER PRIMARY KEY, at REAL, run_id TEXT NOT NULL, question TEXT NOT NULL, answer TEXT, evidence_ids TEXT NOT NULL);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(audit)")}
             if "elapsed_ms" not in columns:  # databases created before durations were kept
@@ -54,6 +55,21 @@ class AuditStore:
             db.row_factory = sqlite3.Row
             rows = db.execute("SELECT * FROM audit WHERE (? IS NULL OR run_id=?) ORDER BY id DESC LIMIT ?",(run_id,run_id,limit)).fetchall()
             return [dict(r) for r in rows]
+
+    def save_turn(self, run_id: str, question: str, answer: str | None, evidence_ids):
+        """One analyst question, the answer shown for it, and the evidence it cited (for reports)."""
+        if not isinstance(run_id, str) or not run_id or not isinstance(question, str) or not question.strip():
+            raise ValueError("A turn needs a run and a question")
+        ids = [i for i in evidence_ids or () if isinstance(i, str) and len(i) <= 128][:50]
+        text = redact(answer[:4000], self.roots) if isinstance(answer, str) and answer.strip() else None
+        with self.connect() as db:
+            db.execute("INSERT INTO turns(at,run_id,question,answer,evidence_ids) VALUES(?,?,?,?,?)",
+                       (time.time(), run_id, redact(question.strip()[:1000], self.roots), text, json.dumps(ids)))
+
+    def turns(self, run_id: str, limit: int = 200):
+        with self.connect() as db:
+            rows = db.execute("SELECT question, answer, evidence_ids, at FROM turns WHERE run_id=? ORDER BY id LIMIT ?", (run_id, limit)).fetchall()
+        return [{"question": q, "answer": a or "", "evidence_ids": json.loads(e), "at": at} for q, a, e, at in rows]
 
     def save_iocs(self,run_id,record):
         with self.connect() as db:

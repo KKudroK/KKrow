@@ -445,10 +445,11 @@ class InvestigationAgent:
         """Run the answer node once and record which path wrote the text."""
         result = self.answer.assess(result)
         message, source = self.answer.compose(question, result)
+        lead = getattr(self.answer, "lead", None)
         if result.get("status") == "clarification" and isinstance(result.get("message"), str):
             # The question the app asked back, without the model's words around it (memo.asked).
             return dict(result, message=message, answer_node=source, asked_back=result["message"])
-        return dict(result, message=message, answer_node=source)
+        return dict(result, message=message, answer_node=source, answer_lead=lead if isinstance(lead, str) else None)
 
     def _finish(self, question, result, same_turn=False):
         job_status = result.get("status")
@@ -484,7 +485,28 @@ class InvestigationAgent:
         memo.note_result(self.state, result)
         memo.update(self.state, question, self._decision, result, message, result.get("answer_node"),
                     same_turn=same_turn, screens=(self.query_plan or {}).get("screens"))
+        self._record_turn(question, result)
         return dict(result, message=message)
+
+    def _record_turn(self, question, result):
+        """Keep the question, its answer sentences and cited evidence for the report.
+
+        Only lookups that came back with evidence are kept; commands, questions
+        asked back and errors are not part of the investigation record. A failure
+        here never fails the question."""
+        run_id = self.state.get("run_id")
+        if not run_id or result.get("command") or result.get("status") not in ("ok", "limited"):
+            return
+        ids = sorted(self._evidence_ids(result))
+        if not ids:
+            return
+        save = getattr(getattr(self.service, "audit", None), "save_turn", None)
+        if save is None:
+            return
+        try:
+            save(run_id, str(question), result.get("answer_lead") or "", ids)
+        except Exception:  # noqa: BLE001 - the record is for the report only
+            pass
 
     def warm_up(self):
         """Load the model and read the fixed prompt prefix before the first question (CLI start)."""

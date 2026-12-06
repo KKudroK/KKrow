@@ -1256,7 +1256,15 @@ class Service:
         evidence=self.audit.evidence(run_id)
         if not evidence:raise ValueError("Query evidence before creating a report")
         builder=ReportBuilder(self.config.paths.reports)
-        return {"status":"ok",**builder.build(run_id,evidence,summary_text,format,audit=self.audit.list(run_id),iocs=self.audit.iocs(run_id))}
+        overview=None
+        try:
+            # The run's own summary heads the report (status, scale, analyzer version).
+            summary=self.cli.show(self._run(run_id),"summary")
+            overview=summary if isinstance(summary,dict) else None
+        except (CLIError,ValueError,OSError):
+            pass
+        return {"status":"ok",**builder.build(run_id,evidence,summary_text,format,audit=self.audit.list(run_id),iocs=self.audit.iocs(run_id),
+                                              turns=self.audit.turns(run_id),overview=overview)}
 
     def list_reports(self,run_id):
         identifier(run_id)

@@ -668,11 +668,14 @@ class AnswerNode:
 
         Every question gets the model's answer. Code writes the text only for
         CLI commands, after a model error, or when the model gives nothing usable."""
+        # The answer sentences alone (no result screen), kept for the report's question record.
+        self.lead = None
         body, source, leadable = self._body(result)
         if not result.get("command") and not result.get("error_code"):
             answered = self._model_answer(question, result, body)
             if answered:
                 answer, extra = answered
+                self.lead = answer
                 return answer + "\n\n" + body + (f"\n\n{extra}" if extra else ""), "grounded"
         if leadable:
             # The model gave nothing usable: code writes counts and the first row.
@@ -681,6 +684,7 @@ class AnswerNode:
             lead = first_line(question, plan, result) or (
                 lead_answer(question, plan, result) if looked_up and not result.get("answer_findings") else None)
             if lead:
+                self.lead = lead
                 return lead + "\n\n" + body, source
         return body, source
 
