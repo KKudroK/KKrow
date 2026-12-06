@@ -13,7 +13,8 @@ html,body{margin:0}
 body{background:var(--bg);color:var(--ink);font:16.5px/1.7 "Noto Serif KR","Nanum Myeongjo","AppleMyungjo","Batang",serif;overflow-x:clip}
 .band{padding-block:clamp(26px,3.6vw,52px);padding-inline:max(5vw,16px)}
 .wrap{max-width:1180px;margin:0 auto}
-h1,h2,h3,p,li,td,dd,.q{word-break:keep-all}
+h1,h2,h3,p,li,th,td,dd,.q{word-break:keep-all}
+.node .ev{white-space:nowrap;font-size:12.5px}
 h1,h2,h3{font-weight:800;letter-spacing:-.02em;line-height:1.2;margin:0}
 h2{font-size:clamp(22px,2.4vw,28px);margin-bottom:6px}
 .sub{color:var(--mid);margin:0 0 22px;max-width:70ch}
@@ -132,7 +133,7 @@ pre{background:var(--tint);padding:14px 16px;font:13px/1.6 "D2Coding","Cascadia 
       {% elif b.subject %}<div class="node gone" style="grid-row:{{ r }};grid-column:3"><span class="lbl">주체</span><b>{{ b.subject }}</b><span>프로세스는 기록에 없음</span></div>
       {% else %}<div class="node gone" style="grid-row:{{ r }};grid-column:3"><span class="lbl">주체 프로세스</span><b>남아 있지 않음</b><span>연결이 끝나 소유자가 없음</span></div>{% endif %}
       <div class="edge{% if b.dashed %} dash{% endif %}" style="grid-row:{{ r }};grid-column:4">{{ b.edge2 }}</div>
-      <div class="node ext{% if b.dashed %} gone{% endif %}" style="grid-row:{{ r }};grid-column:5"><span class="lbl">{% if b.where == "metadata" %}클라우드 메타데이터 주소{% else %}외부 주소{% if b.use %} · {{ b.use }}에 흔히 쓰는 포트{% endif %}{% endif %}</span><b class="mono">{{ b.endpoint }}</b><span class="mono">{% if b.state %}{{ b.state }} · {% endif %}[{{ b.ids|join(", ") }}]</span></div>
+      <div class="node ext{% if b.dashed %} gone{% endif %}" style="grid-row:{{ r }};grid-column:5"><span class="lbl">{% if b.where == "metadata" %}클라우드 메타데이터 주소{% else %}외부 주소{% if b.use %} · {{ b.use }}에 흔히 쓰는 포트{% endif %}{% endif %}</span><b class="mono">{{ b.endpoint }}</b>{% if b.state %}<span>{{ b.state }}</span>{% endif %}<span class="ev">[{{ b.ids|join(", ") }}]</span></div>
       {% endfor %}
     </div>
     {% endfor %}

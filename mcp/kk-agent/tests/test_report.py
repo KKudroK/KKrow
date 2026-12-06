@@ -164,6 +164,32 @@ class ReadableReportTests(unittest.TestCase):
         for value in ("연결 흐름", "123.245.9.147:6667", "조사 기록", "조회했지만 나오지 않은 것", "kkrow 근거"):
             self.assertIn(value, text)
 
+    def test_rows_as_kkrow_returns_them_in_a_real_session(self):
+        """Send rows label endpoints as tcp:IP:PORT and are usually retained; clone rows carry parentage."""
+        uid = "e24c4d10-addb-4918-a49b-c487b5cb34bb"
+        clone = {"id": "E-5000000000000005", "run_id": RUN, "view": "activities", "sha256": "5" * 64, "selector": {"kind": "clone"},
+                 "data": [{"verb": "clone", "subject_kind": "process", "object_kind": "process", "temporal_state": "retained",
+                           "subject_label": "payment-dispatc (pid=2458, pod=payment-dispatcher-668cc8974f-9zms9)",
+                           "object_label": "compute-worker (pid=8409, pod=payment-dispatcher-668cc8974f-9zms9)",
+                           "detail_json": {"child_exe_path": "/tmp/compute-worker"}}]}
+        send = {"id": "E-6000000000000006", "run_id": RUN, "view": "activities", "sha256": "6" * 64, "selector": {"kind": "send"},
+                "data": [{"verb": "send", "subject_kind": "process", "object_kind": "endpoint", "temporal_state": "retained",
+                          "subject_label": "compute-worker (pid=8409, pod=payment-dispatcher-668cc8974f-9zms9)", "subject_pod_uid": uid,
+                          "object_label": "tcp:198.51.100.77:3333"},
+                         {"verb": "send", "subject_kind": "process", "object_kind": "endpoint", "temporal_state": "residual",
+                          "subject_label": "storefront-gate (pid=2303, pod=storefront-gateway-6dc6bf7df8-mpbfp)",
+                          "object_label": "tcp:45.9.150.36:80", "basis": "conntrack"},
+                         {"verb": "send", "subject_kind": "process", "object_kind": "endpoint", "temporal_state": "retained",
+                          "subject_label": "event-collector (pid=2605, pod=event-collector-6c5474cb96-4rdrw)",
+                          "object_label": "tcp:10.110.190.138:5432"}]}
+        result = self.builder.build(RUN, [clone, send], format="html")
+        text = Path(result["path"]).read_text(encoding="utf-8")
+        self.assertIn("payment-dispatcher-668cc8974f-9zms9 파드에서 /tmp 실행 파일 1개가 외부 주소 198.51.100.77:3333에 연결돼 있었습니다", text)
+        self.assertIn("pid 2458", text)  # the parent comes from the clone row
+        self.assertIn("수집 시점에 남아 있음", text)
+        self.assertIn("끝난 뒤 남은 흔적 · conntrack", text)
+        self.assertNotIn("10.110.190.138", text.split("<h2>kkrow 근거</h2>")[0])
+
     def test_audit_store_keeps_question_records(self):
         from mcp_server.audit import AuditStore
         store = AuditStore(Path(self.directory.name) / "audit.db")

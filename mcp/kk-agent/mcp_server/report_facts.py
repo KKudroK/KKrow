@@ -30,6 +30,10 @@ VIEW_NAMES = {
 
 _ENDPOINT = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})(?!\d)")
 _PID = re.compile(r"\b(?:pid[ =:]?)(\d{1,7})\b", re.I)
+_POD_IN_LABEL = re.compile(r"\bpod=([^,)\s]+)")
+# kkrow temporal_state: in_progress (going on at capture), retained (its process or
+# socket still existed at capture), residual (left over after it ended).
+TEMPORAL_WORDS = {"in_progress": "진행 중", "retained": "수집 시점에 남아 있음", "residual": "끝난 뒤 남은 흔적"}
 _TEMP_DIRS = ("/tmp/", "/dev/shm/", "/var/tmp/")
 _HIDDEN_SELECTOR_KEYS = {"offset", "limit", "fields", "page"}
 
@@ -149,6 +153,14 @@ def collect(evidence: list[dict]) -> dict:
                 processes.note(row.get("host_pid"), comm=row.get("comm"), exe=row.get("exe_path"),
                                ppid=_int(row.get("ppid")), parent_comm=row.get("parent_comm"),
                                pod=row.get("pod_name"))
+            if row.get("verb") == "clone" and row.get("object_kind") == "process":
+                parent, child = _PID.search(str(row.get("subject_label", ""))), _PID.search(str(row.get("object_label", "")))
+                detail = row.get("detail_json") if isinstance(row.get("detail_json"), dict) else {}
+                pod = _POD_IN_LABEL.search(str(row.get("object_label", "")))
+                if parent and child:
+                    processes.note(int(parent.group(1)), comm=str(row.get("subject_label", "")).split(" (")[0])
+                    processes.note(int(child.group(1)), exe=detail.get("child_exe_path"), ppid=int(parent.group(1)),
+                                   comm=str(row.get("object_label", "")).split(" (")[0], pod=pod.group(1) if pod else None)
             for holder in [row, *[o for o in row.get("owners") or [] if isinstance(o, dict)]]:
                 if isinstance(holder.get("pod_uid"), str) and isinstance(holder.get("pod_name"), str):
                     pod_names.setdefault(holder["pod_uid"], holder["pod_name"])
@@ -188,16 +200,21 @@ def collect(evidence: list[dict]) -> dict:
                 if not found:
                     continue
                 ip, port = found[-1]
-                subject = _text(row.get("subject_label"), 60)
-                pid_match = _PID.search(subject) if row.get("subject_kind") == "process" else None
+                label = str(row.get("subject_label") or "")
+                subject = _text(label, 60)
+                pid_match = _PID.search(label) if row.get("subject_kind") == "process" else None
                 pid = int(pid_match.group(1)) if pid_match else None
                 temporal = _text(row.get("temporal_state"), 20)
-                live = temporal == "in_progress"
-                pod = pod_names.get(row.get("subject_pod_uid") or "", "")
+                live = temporal in ("in_progress", "retained")
+                pod_match = _POD_IN_LABEL.search(label)
+                pod = pod_names.get(row.get("subject_pod_uid") or "", "") or (pod_match.group(1) if pod_match else "")
+                if pid is not None:
+                    processes.note(pid, comm=label.split(" (")[0], pod=pod)
                 link(("act", f"{ip}:{port}", pid, subject if pid is None else None), {
                     "endpoint": f"{ip}:{port}", "ip": ip, "port": port, "use": port_use(ip, port),
                     "where": outside(ip), "pid": pid, "pod": pod, "pod_ip": "", "local": "",
-                    "state": _text(row.get("basis"), 40) or temporal, "live": False, "ended": not live,
+                    "state": TEMPORAL_WORDS.get(temporal, temporal) + (f" · {_text(row.get('basis'), 30)}" if row.get("basis") else ""),
+                    "live": live, "ended": not live,
                     "verb": row.get("verb"), "source": "activities", "subject": subject, "ids": [evidence_id]})
 
     # A socket and an activity for the same process and address are one link; the socket wins.
