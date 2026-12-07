@@ -11,8 +11,8 @@ use kkrow_core::{
     isf::{Isf, IsfField},
     linux::LinuxKernel,
 };
-use kkrow_kernel::processes::is_kvaddr;
 use kkrow_kernel::KernelAnalysisReport;
+use kkrow_kernel::{network::interfaces::host_interfaces, processes::is_kvaddr};
 use rayon::prelude::*;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -627,6 +627,33 @@ pub(crate) fn save_kernel_structures_v13(
     for c in &report.network.conntrack {
         add("nf_conn", &c.ct_address, "conntrack", c.ct_address.clone());
     }
+    // Save interface identities even when their address lists are empty. They
+    // take priority over bulk FD/socket objects in the shared inventory budget.
+    let mut interface_objects = Vec::new();
+    for interface in host_interfaces(kernel) {
+        add(
+            "net_device",
+            &format!("{:#x}", interface.kernel_address),
+            "host_interface",
+            serde_json::to_string(&(interface.netns_inum, &interface.name))?,
+        );
+        interface_objects.push(("net_device", interface.kernel_address));
+        for (ip, address) in interface.addresses {
+            let kind = if ip.is_ipv4() {
+                "in_ifaddr"
+            } else {
+                "inet6_ifaddr"
+            };
+            add(
+                kind,
+                &format!("{address:#x}"),
+                "host_interface_address",
+                serde_json::to_string(&(interface.netns_inum, &interface.name, ip))?,
+            );
+            interface_objects.push((kind, address));
+        }
+    }
+    let mut interface_objects = interface_objects.into_iter();
 
     let mut seen_layouts: BTreeSet<&'static str> = BTreeSet::new();
     let mut seen_structs: BTreeSet<(&'static str, u64)> = BTreeSet::new();
@@ -657,7 +684,7 @@ pub(crate) fn save_kernel_structures_v13(
     let mut saved_count = 0usize;
     let mut omitted_count = 0usize;
 
-    while let Some((name, address)) = pending.pop_first() {
+    while let Some((name, address)) = interface_objects.next().or_else(|| pending.pop_first()) {
         if !seen_structs.insert((name, address)) {
             continue;
         }
