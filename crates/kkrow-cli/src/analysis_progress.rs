@@ -52,45 +52,122 @@ fn geometry() -> (usize, usize) {
     (crate::terminal::width().min(w).max(4), h.max(8))
 }
 
+fn row_height(line: &str, width: usize) -> usize {
+    crate::render::visible_width(line)
+        .max(1)
+        .div_ceil(width.max(1))
+}
+
+fn total_rows(lines: &[String], width: usize) -> usize {
+    lines.iter().map(|s| row_height(s, width)).sum()
+}
+
+/// Start index of the longest suffix of `lines` that fits inside `max_rows`.
+fn viewport_tail_start(lines: &[String], width: usize, max_rows: usize) -> usize {
+    let mut used = 0usize;
+    let mut start = lines.len();
+    for (idx, line) in lines.iter().enumerate().rev() {
+        let h = row_height(line, width);
+        if used + h > max_rows && start < lines.len() {
+            break;
+        }
+        used += h;
+        start = idx;
+        if used >= max_rows {
+            break;
+        }
+    }
+    start
+}
+
 /// Cursor stays immediately below the panel. No alternate screen or hidden cursor
 /// is left behind when the process is interrupted.
+///
+/// When the full tree is taller than the terminal viewport (`height - 1`), the
+/// whole tree is printed once without rotating pages; subsequent live ticks
+/// update only the reachable bottom viewport rows in-place to prevent scrollback
+/// duplication, and `final_full` emits the complete finalized tree once.
 fn draw(
     out: &mut impl Write,
     previous: &mut Vec<String>,
     lines: &[String],
     width: usize,
     height: usize,
+    final_full: bool,
 ) -> std::io::Result<()> {
-    if previous == lines {
+    let max_rows = height.saturating_sub(1).max(1);
+    let prev_rows = total_rows(previous, width);
+
+    if prev_rows <= max_rows {
+        if previous == lines {
+            return Ok(());
+        }
+        let mut buffer = Vec::new();
+        write!(buffer, "\r")?;
+        if prev_rows > 0 {
+            write!(buffer, "\x1b[{prev_rows}A")?;
+        }
+        let curr_rows = total_rows(lines, width);
+        let skip_equal =
+            curr_rows <= max_rows && prev_rows == previous.len() && curr_rows == lines.len();
+        for (i, line) in lines.iter().enumerate() {
+            if skip_equal && previous.get(i) == Some(line) {
+                write!(buffer, "\r\n")?;
+            } else {
+                write!(buffer, "\r\x1b[2K{line}\r\n")?;
+            }
+        }
+        if prev_rows > curr_rows {
+            write!(buffer, "\r\x1b[J")?;
+        }
+        out.write_all(&buffer)?;
+        out.flush()?;
+        *previous = lines.to_vec();
         return Ok(());
     }
-    let mut buffer = Vec::new();
-    let old_rows: usize = previous
-        .iter()
-        .map(|s| {
-            crate::render::visible_width(s)
-                .max(1)
-                .div_ceil(width.max(1))
-        })
-        .sum();
-    let old_rows = old_rows.min(height.saturating_sub(1));
-    write!(buffer, "\r")?;
-    if old_rows > 0 {
-        write!(buffer, "\x1b[{old_rows}A")?;
+
+    let prev_start = viewport_tail_start(previous, width, max_rows);
+    let old_vis = &previous[prev_start..];
+    let old_vis_rows = total_rows(old_vis, width).min(max_rows);
+
+    if final_full {
+        let mut buffer = Vec::new();
+        write!(buffer, "\r")?;
+        if old_vis_rows > 0 {
+            write!(buffer, "\x1b[{old_vis_rows}A")?;
+        }
+        write!(buffer, "\x1b[J")?;
+        for line in lines {
+            write!(buffer, "\r{line}\r\n")?;
+        }
+        out.write_all(&buffer)?;
+        out.flush()?;
+        *previous = lines.to_vec();
+        return Ok(());
     }
-    for i in 0..old_rows.max(lines.len()) {
-        if previous.get(i) == lines.get(i) && i < lines.len() {
+
+    let curr_start = viewport_tail_start(lines, width, max_rows);
+    let new_vis = &lines[curr_start..];
+    if old_vis == new_vis {
+        return Ok(());
+    }
+
+    let new_vis_rows = total_rows(new_vis, width);
+    let mut buffer = Vec::new();
+    write!(buffer, "\r")?;
+    if old_vis_rows > 0 {
+        write!(buffer, "\x1b[{old_vis_rows}A")?;
+    }
+    let skip_equal = old_vis_rows == old_vis.len() && new_vis_rows == new_vis.len();
+    for (i, line) in new_vis.iter().enumerate() {
+        if skip_equal && old_vis.get(i) == Some(line) {
             write!(buffer, "\r\n")?;
         } else {
-            write!(
-                buffer,
-                "\r\x1b[2K{}\r\n",
-                lines.get(i).map(String::as_str).unwrap_or("")
-            )?;
+            write!(buffer, "\r\x1b[2K{line}\r\n")?;
         }
     }
-    if old_rows > lines.len() {
-        write!(buffer, "\x1b[{}A", old_rows - lines.len())?;
+    if old_vis_rows > new_vis_rows {
+        write!(buffer, "\r\x1b[J")?;
     }
     out.write_all(&buffer)?;
     out.flush()?;
@@ -136,14 +213,17 @@ impl AnalysisProgress {
                     let model = view.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let seconds = started.elapsed().as_secs_f64();
                     let (width, height) = geometry();
-                    let lines = frame(
-                        &model.render(seconds * 1000.0, color),
+                    let lines = frame(&model.render(seconds * 1000.0, color), width);
+                    if draw(
+                        &mut stderr.lock(),
+                        &mut previous,
+                        &lines,
                         width,
                         height,
-                        seconds,
                         ended,
-                    );
-                    if draw(&mut stderr.lock(), &mut previous, &lines, width, height).is_err() {
+                    )
+                    .is_err()
+                    {
                         break;
                     }
                     if ended {
@@ -211,13 +291,10 @@ impl AnalysisProgress {
             let _ = thread.join();
         } else if self.enabled {
             let model = self.dashboard.lock().unwrap_or_else(|e| e.into_inner());
-            let (width, height) = geometry();
+            let (width, _) = geometry();
             let lines = frame(
                 &model.render(self.started.elapsed().as_secs_f64() * 1000.0, self.color),
                 width,
-                height,
-                0.0,
-                true,
             );
             let stderr = std::io::stderr();
             let mut out = stderr.lock();
@@ -287,6 +364,7 @@ mod tests {
             &["Kernel RUNNING".into(), "PID 1 Go RUNNING".into()],
             80,
             24,
+            false,
         )
         .unwrap();
         draw(
@@ -295,6 +373,7 @@ mod tests {
             &["Kernel FINISHED".into()],
             80,
             24,
+            false,
         )
         .unwrap();
         let text = String::from_utf8(bytes).unwrap();
@@ -314,6 +393,7 @@ mod tests {
             &["Node a".into(), "Kernel FINISHED".into()],
             80,
             24,
+            false,
         )
         .unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
@@ -321,7 +401,46 @@ mod tests {
         assert_eq!(text.matches("\x1b[2K").count(), 1);
         bytes.clear();
         let same = previous.clone();
-        draw(&mut bytes, &mut previous, &same, 80, 24).unwrap();
+        draw(&mut bytes, &mut previous, &same, 80, 24, false).unwrap();
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn tall_tree_updates_visible_tail_without_duplicating_and_finalizes_full_tree() {
+        let mut bytes = Vec::new();
+        let mut previous = Vec::new();
+        let mut lines: Vec<String> = (0..20).map(|i| format!("row-{i:02} WAITING")).collect();
+
+        // First draw prints the full 20-line tree even in a 10-row terminal.
+        draw(&mut bytes, &mut previous, &lines, 80, 10, false).unwrap();
+        let first = String::from_utf8(bytes.clone()).unwrap();
+        assert!(first.contains("row-00 WAITING"));
+        assert!(first.contains("row-19 WAITING"));
+        bytes.clear();
+
+        // Updating a line scrolled above the 9-row viewport writes nothing (no scrollback spam).
+        lines[2] = "row-02 FINISHED".into();
+        draw(&mut bytes, &mut previous, &lines, 80, 10, false).unwrap();
+        assert!(bytes.is_empty());
+
+        // Updating a line inside the bottom 9-row viewport updates only that row in-place.
+        lines[15] = "row-15 RUNNING".into();
+        draw(&mut bytes, &mut previous, &lines, 80, 10, false).unwrap();
+        let live = String::from_utf8(bytes.clone()).unwrap();
+        assert!(live.contains("\x1b[9A"));
+        assert!(live.contains("\r\x1b[2Krow-15 RUNNING"));
+        assert_eq!(live.matches("\x1b[2K").count(), 1);
+        assert!(!live.contains("row-00"));
+        bytes.clear();
+
+        // Finalization clears the live viewport and prints all 20 finalized rows once.
+        lines[15] = "row-15 FINISHED".into();
+        draw(&mut bytes, &mut previous, &lines, 80, 10, true).unwrap();
+        let done = String::from_utf8(bytes).unwrap();
+        assert!(done.contains("\x1b[9A\x1b[J"));
+        assert!(done.contains("row-00 WAITING"));
+        assert!(done.contains("row-02 FINISHED"));
+        assert!(done.contains("row-15 FINISHED"));
+        assert!(done.contains("row-19 WAITING"));
     }
 }
