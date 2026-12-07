@@ -27,6 +27,24 @@ pub struct AnalysisProgress {
     finished: bool,
 }
 
+#[cfg(windows)]
+fn enable_stderr_vt() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+    };
+    let output = std::io::stderr();
+    let handle = output.as_raw_handle();
+    let mut mode = 0;
+    // SAFETY: stderr owns this handle, and mode is a writable DWORD.
+    unsafe {
+        if GetConsoleMode(handle, &mut mode) != 0 && mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0
+        {
+            SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+    }
+}
+
 fn geometry() -> (usize, usize) {
     let (w, h) = terminal_size::terminal_size()
         .map(|(w, h)| (usize::from(w.0), usize::from(h.0)))
@@ -100,6 +118,10 @@ impl AnalysisProgress {
         let live = enabled
             && std::io::stderr().is_terminal()
             && std::env::var("TERM").as_deref() != Ok("dumb");
+        #[cfg(windows)]
+        if enabled && std::io::stderr().is_terminal() {
+            enable_stderr_vt();
+        }
         let (stop, thread) = if live {
             let (tx, rx) = mpsc::channel();
             let view = dashboard.clone();

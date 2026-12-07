@@ -20,7 +20,6 @@ struct Work {
     status: String,
     started: Option<f64>,
     ended: Option<f64>,
-    active: BTreeMap<u64, String>,
     issue: bool,
 }
 
@@ -33,9 +32,7 @@ impl Work {
             self.started.get_or_insert(now);
             self.ended = None;
             self.status = "running".into();
-            self.active.insert(event.id, event.stage.clone());
         } else {
-            self.active.remove(&event.id);
             self.issue |= !matches!(event.status.as_str(), "complete" | "available");
             if terminal || event.status == "aborted" {
                 self.status = if self.issue && event.status == "complete" {
@@ -62,13 +59,6 @@ impl Work {
         } else {
             &self.status
         }
-    }
-
-    fn detail(&self) -> String {
-        self.active
-            .last_key_value()
-            .map(|(_, stage)| safe_label(stage))
-            .unwrap_or_default()
     }
 }
 
@@ -176,18 +166,18 @@ impl Dashboard {
     }
 
     pub fn render(&self, now: f64, color: bool) -> Vec<String> {
-        let paint = |code, text: &str| {
-            if color {
+        let paint = |code: &str, text: &str| {
+            if color && !code.is_empty() {
                 format!("\x1b[{code}m{text}\x1b[0m")
             } else {
                 text.into()
             }
         };
-        let row = |indent: &str, label: &str, work: &Work, details: bool| {
+        let row = |indent: &str, label: &str, work: &Work| {
             let status = work.status(self.finished);
             let (symbol, label_status, code) = match status {
                 "complete" | "available" => ("[+]", "FINISHED", "32"),
-                "running" => ("[*]", "RUNNING", "36"),
+                "running" => ("[*]", "RUNNING", ""),
                 "partial" => ("[!]", "PARTIAL", "33"),
                 "unsupported" => ("[-]", "UNSUPPORTED", "33"),
                 "unavailable" => ("[!]", "UNAVAILABLE", "33"),
@@ -199,18 +189,8 @@ impl Dashboard {
             } else {
                 String::new()
             };
-            let detail = if details && status == "running" {
-                let d = work.detail();
-                if d.is_empty() {
-                    d
-                } else {
-                    format!("  - {d}")
-                }
-            } else {
-                String::new()
-            };
             format!(
-                "{indent}{} {label}  {}{duration}{detail}",
+                "{indent}{} {label}  {}{duration}",
                 paint(code, symbol),
                 paint(code, label_status)
             )
@@ -237,7 +217,7 @@ impl Dashboard {
                 paint("1;36", concat!("KKROW v", env!("CARGO_PKG_VERSION")))
             ),
             String::new(),
-            row("", "Step 1/4: Validating inputs", &self.validation, false),
+            row("", "Step 1/4: Validating inputs", &self.validation),
             format!(
                 "    {} nodes · {} Pods · {} processes · SHA-256 {}",
                 self.nodes.len(),
@@ -246,24 +226,14 @@ impl Dashboard {
                 if self.verify_hashes { "ON" } else { "OFF" }
             ),
             String::new(),
-            row(
-                "",
-                "Step 2/4: Analyzing nodes",
-                &self.analysis_work(),
-                false,
-            ),
+            row("", "Step 2/4: Analyzing nodes", &self.analysis_work()),
         ];
         for (name, node) in &self.nodes {
-            let preparing = if node.input.status == "running" {
-                format!("  - {}", node.input.detail())
-            } else {
-                String::new()
-            };
             lines.push(format!(
-                "    {}{preparing}",
+                "    {}",
                 paint("1;36", &format!("Node {}", safe_label(name)))
             ));
-            lines.push(row("      ", "Kernel", &node.kernel, true));
+            lines.push(row("      ", "Kernel", &node.kernel));
             let mut groups: BTreeMap<&str, Vec<&Process>> = BTreeMap::new();
             for process in node.processes.values() {
                 groups
@@ -310,23 +280,18 @@ impl Dashboard {
                         safe_label(scope.process.as_deref().unwrap_or("unknown")),
                         safe_label(family)
                     );
-                    lines.push(row("        ", &label, &process.work, true));
+                    lines.push(row("        ", &label, &process.work));
                 }
             }
-            lines.push(row("      ", "Save node results", &node.storage, true));
+            lines.push(row("      ", "Save node results", &node.storage));
         }
         lines.push(String::new());
         if self.nodes.len() == 1 && self.analysis_work().ended.is_some() {
             lines.push("[-] Step 3/4: Linking nodes  NOT NEEDED (single node)".into());
         } else {
-            lines.push(row("", "Step 3/4: Linking nodes", &self.linking, true));
+            lines.push(row("", "Step 3/4: Linking nodes", &self.linking));
         }
-        lines.push(row(
-            "",
-            "Step 4/4: Finalizing results",
-            &self.finalizing,
-            true,
-        ));
+        lines.push(row("", "Step 4/4: Finalizing results", &self.finalizing));
         lines
     }
 }
@@ -499,5 +464,175 @@ mod tests {
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\n'));
         assert!(text.contains("\\u001b"));
+    }
+
+    #[test]
+    fn running_rows_stay_neutral_and_omit_transient_substage_details() {
+        let mut d = Dashboard::default();
+        let make =
+            |id: u64, node: Option<&str>, engine: &str, stage: &str, status: &str| ProgressEvent {
+                id,
+                scope: Scope {
+                    node: node.map(str::to_string),
+                    ..Default::default()
+                },
+                engine: engine.into(),
+                stage: stage.into(),
+                status: status.into(),
+                elapsed_ms: 100.0,
+            };
+        d.receive(
+            &make(
+                1,
+                Some("cm-prod-node-a"),
+                "input",
+                "PodDump manifest: C:\\BoB\\Project\\KKudroK\\final\\dumps\\rs01_s3\\cm-prod-node-a\\pod\\manifest.json",
+                "running",
+            ),
+            10.0,
+        );
+        d.receive(
+            &event(2, "cm-prod-node-a", None, "kernel analysis", "running"),
+            20.0,
+        );
+        d.receive(
+            &event(
+                3,
+                "cm-prod-node-a",
+                None,
+                "processes / FDs / threads / memory maps",
+                "running",
+            ),
+            30.0,
+        );
+        d.receive(
+            &event(4, "cm-prod-node-a", Some("42:1"), "go analysis", "running"),
+            40.0,
+        );
+        d.receive(
+            &event(
+                5,
+                "cm-prod-node-a",
+                Some("42:1"),
+                "functions / disassembly / pseudocode",
+                "running",
+            ),
+            50.0,
+        );
+        d.receive(
+            &make(
+                6,
+                Some("cm-prod-node-a"),
+                "storage",
+                "write node results / correlate evidence",
+                "running",
+            ),
+            60.0,
+        );
+        d.receive(
+            &make(
+                7,
+                Some("cm-prod-node-a"),
+                "storage",
+                "symmetric AEAD decryption",
+                "running",
+            ),
+            70.0,
+        );
+        d.receive(
+            &make(
+                8,
+                None,
+                "cluster",
+                "4-tier cross-node correlation / finalization",
+                "running",
+            ),
+            80.0,
+        );
+        d.receive(
+            &make(9, None, "finalize", "save case / timing records", "running"),
+            90.0,
+        );
+
+        let running_lines = d.render(1000.0, true);
+        let running_text = running_lines.join("\n");
+        for forbidden in [
+            "PodDump manifest:",
+            "processes / FDs",
+            "functions / disassembly",
+            "symmetric AEAD",
+            "4-tier cross-node",
+            "save case / timing",
+        ] {
+            assert!(
+                !running_text.contains(forbidden),
+                "unexpected transient detail {forbidden:?} in:\n{running_text}"
+            );
+        }
+        for line in &running_lines {
+            if line.contains("RUNNING") {
+                assert!(
+                    !line.contains("\x1b[36m"),
+                    "running row should not switch to cyan: {line:?}"
+                );
+                assert!(
+                    line.contains("[*]"),
+                    "running row should keep neutral marker: {line:?}"
+                );
+            }
+        }
+        let framed_running = frame(&running_lines, 80, 30, 0.0, false);
+        assert_eq!(framed_running.len(), running_lines.len());
+        assert!(framed_running
+            .iter()
+            .all(|line| crate::render::visible_width(line) < 80));
+
+        d.receive(
+            &make(1, Some("cm-prod-node-a"), "input", "done", "complete"),
+            200.0,
+        );
+        d.receive(
+            &event(2, "cm-prod-node-a", None, "kernel analysis", "complete"),
+            300.0,
+        );
+        d.receive(
+            &event(4, "cm-prod-node-a", Some("42:1"), "go analysis", "complete"),
+            400.0,
+        );
+        d.receive(
+            &make(
+                6,
+                Some("cm-prod-node-a"),
+                "storage",
+                "write node results / correlate evidence",
+                "complete",
+            ),
+            500.0,
+        );
+        d.receive(
+            &make(
+                8,
+                None,
+                "cluster",
+                "4-tier cross-node correlation / finalization",
+                "complete",
+            ),
+            600.0,
+        );
+        d.receive(
+            &make(
+                9,
+                None,
+                "finalize",
+                "save case / timing records",
+                "complete",
+            ),
+            700.0,
+        );
+        d.finished = true;
+
+        let done_lines = d.render(1000.0, true);
+        assert_eq!(done_lines.len(), running_lines.len());
+        assert!(done_lines.join("\n").contains("\x1b[32mFINISHED\x1b[0m"));
     }
 }
