@@ -362,6 +362,8 @@ class InvestigationAgent:
             result = {"status": "clarification", "message": decision.ask_back or "어떤 대상과 결과를 볼까요?"}
             if candidate == "":
                 result["clarification_kind"] = "code_unit"
+            elif decision.action == "explain_code":
+                result["clarification_kind"] = "code_followup"
             return decision, result
         if decision.route == "report" and not re.search(r"보고서|리포트|\breport\b(?!-api)|pdf|html", question, re.I):
             return decision, {"status": "clarification", "message": "보고서 생성이 필요하면 PDF 또는 HTML 보고서를 요청해 주세요."}
