@@ -296,53 +296,11 @@ impl Dashboard {
     }
 }
 
-/// Wrap without losing labels, and retain node/Pod context when a small terminal pages.
-pub fn frame(lines: &[String], width: usize, height: usize, tick: f64, full: bool) -> Vec<String> {
-    let wrapped: Vec<String> = lines
+/// Wrap lines to terminal width without splitting the tree into rotating pages.
+pub fn frame(lines: &[String], width: usize) -> Vec<String> {
+    lines
         .iter()
         .flat_map(|line| crate::terminal::wrap(line, width.saturating_sub(1).max(2)))
-        .collect();
-    let budget = height.saturating_sub(2).max(6);
-    if full || wrapped.len() <= budget {
-        return wrapped;
-    }
-    let page_size = budget.saturating_sub(5).max(1);
-    let pages = wrapped.len().div_ceil(page_size);
-    let page = ((tick / 8.0) as usize) % pages;
-    let start = page * page_size;
-    let mut result = Vec::new();
-    // Repeated context makes a process on a later page unambiguous.
-    let mut node = None;
-    let mut pod = None;
-    for line in &wrapped[..start] {
-        let plain = crate::render::strip_ansi(line);
-        if plain.trim_start().starts_with("Node ") {
-            node = Some(line.clone());
-            pod = None;
-        }
-        if plain.trim_start().starts_with("Pod ") {
-            pod = Some(line.clone());
-        }
-    }
-    if let Some(node) = node {
-        result.push(node);
-    }
-    if let Some(pod) = pod {
-        result.push(pod);
-    }
-    result.extend_from_slice(&wrapped[start..(start + page_size).min(wrapped.len())]);
-    result.push(format!(
-        "  View {}/{} · auto · full tree remains after completion",
-        page + 1,
-        pages
-    ));
-    // The footer itself must also respect narrow terminal geometry.
-    result
-        .into_iter()
-        .map(|line| {
-            let parts = crate::terminal::wrap(&line, width.saturating_sub(1).max(2));
-            parts.first().cloned().unwrap_or_default()
-        })
         .collect()
 }
 
@@ -443,20 +401,18 @@ mod tests {
         assert!(done.contains("Step 2/4: Analyzing nodes  FINISHED"));
     }
     #[test]
-    fn small_viewport_is_bounded_and_final_tree_keeps_every_process() {
+    fn frame_wraps_every_line_without_paging_or_dropping_processes() {
         let lines: Vec<_> = (0..100)
             .map(|n| format!("PID {n} 한글 process · Go"))
             .collect();
         for width in [40, 80, 120] {
-            for height in [12, 24, 40] {
-                let display = frame(&lines, width, height, 7.0, false);
-                assert!(display.len() <= height - 2);
-                assert!(display
-                    .iter()
-                    .all(|s| crate::render::visible_width(s) < width));
-            }
+            let display = frame(&lines, width);
+            assert_eq!(display.len(), 100);
+            assert!(display
+                .iter()
+                .all(|s| crate::render::visible_width(s) < width));
+            assert!(!display.join("\n").contains("View "));
         }
-        assert_eq!(frame(&lines, 80, 24, 7.0, true).len(), 100);
     }
     #[test]
     fn labels_cannot_inject_terminal_controls() {
@@ -581,7 +537,7 @@ mod tests {
                 );
             }
         }
-        let framed_running = frame(&running_lines, 80, 30, 0.0, false);
+        let framed_running = frame(&running_lines, 80);
         assert_eq!(framed_running.len(), running_lines.len());
         assert!(framed_running
             .iter()
