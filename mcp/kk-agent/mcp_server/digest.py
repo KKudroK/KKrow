@@ -313,6 +313,33 @@ def summarize(view: str, data, selector: dict | None = None) -> dict:
     return {}
 
 
+def pod_counts(rows):
+    """Count identities in a complete legacy list, using the native pod criteria."""
+    uids, active, targets = set(), set(), set()
+    for row in rows:
+        uid = row.get("pod_uid") if isinstance(row, dict) else None
+        if not isinstance(uid, str) or not uid.strip():
+            continue
+        uids.add(uid)
+        if row.get("state") == "active" or type(row.get("live_proc_count")) is int and row["live_proc_count"] > 0:
+            active.add(uid)
+        if row.get("state") == "target" or (pod_dump_count(row) or 0) > 0:
+            targets.add(uid)
+    return {"observations": len(rows), "unique_uids": len(uids), "active_uids": len(active),
+            "target_uids": len(targets)}
+
+
+def native_pod_counts(page):
+    counts = page.get("pod_counts")
+    fields = ("observations", "unique_uids", "active_uids", "target_uids")
+    if not isinstance(counts, dict) or any(type(counts.get(key)) is not int or counts[key] < 0 for key in fields):
+        return None
+    if (counts["observations"] != page["total"] or counts["unique_uids"] > counts["observations"]
+            or max(counts["active_uids"], counts["target_uids"]) > counts["unique_uids"]):
+        return None
+    return {key: counts[key] for key in fields}
+
+
 def _list(view, rows):
     out = {"total": len(rows)}
     groups = {}
@@ -323,6 +350,7 @@ def _list(view, rows):
     if groups:
         out["groups"] = groups
     if view == "pods":
+        out["pod_counts"] = pod_counts(rows)
         node_counts = {}
         for row in rows:
             if not isinstance(row, dict):

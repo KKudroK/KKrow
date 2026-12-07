@@ -12,15 +12,16 @@ use kkrow_storage::{
     FileExtentView, FileView, FindHitView, GoroutineView, HostAccessView, IndicatorView, InputView,
     KernelFieldReadView, KernelLogView, KernelStructureDetailView, KernelStructureView,
     KernelTypeLayoutView, MemoryExtentView, MemoryGapView, MemoryRegionView, NamespaceView,
-    NeighborView, OpenFileView, Page, PeerRelationView, PipeView, PodDossierView, PodView,
-    ProcessCandidateView, ProcessView, ReplicaDifferenceView, ResourceBindingView, RunSummaryView,
-    RuntimeLinkView, RuntimeObjectView, RuntimeRootView, SaveFileResult, SecretSightingView,
-    SecretView, SessionView, SingleNodeWriteSummary, SocketFilterView, SocketView, ThreadView,
-    TimelineEntryView, VmaView,
+    NeighborView, OpenFileView, Page, PeerRelationView, PipeView, PodCounts, PodDossierView,
+    PodView, ProcessCandidateView, ProcessView, ReplicaDifferenceView, ResourceBindingView,
+    RunSummaryView, RuntimeLinkView, RuntimeObjectView, RuntimeRootView, SaveFileResult,
+    SecretSightingView, SecretView, SessionView, SingleNodeWriteSummary, SocketFilterView,
+    SocketView, ThreadView, TimelineEntryView, VmaView,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::IsTerminal;
+use std::net::{IpAddr, SocketAddr};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Copy)]
@@ -119,16 +120,74 @@ pub fn visible_width(input: &str) -> usize {
         .sum()
 }
 
+fn endpoint_scope(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    let value = value
+        .split_once(':')
+        .filter(|(protocol, _)| matches!(*protocol, "tcp" | "udp" | "sctp"))
+        .map_or(value, |(_, endpoint)| endpoint);
+    let address = value
+        .parse::<IpAddr>()
+        .or_else(|_| value.parse::<SocketAddr>().map(|endpoint| endpoint.ip()))
+        .ok()?;
+    kkrow_storage::ioc::classify_ip_scope(&address.to_string())
+}
+
+fn endpoint_fields(schema: &str) -> &[&str] {
+    match schema {
+        "sockets/v1" => &["src_ip", "dst_ip"],
+        "conntrack/v1" => &["orig_src_ip", "orig_dst_ip", "reply_src_ip", "reply_dst_ip"],
+        "sessions/v1" => &["local_endpoint", "remote_endpoint"],
+        "activities/v1" => &["object_id", "object_label"],
+        _ => &[],
+    }
+}
+
+fn add_endpoint_scopes(schema: &str, items: &mut Value) {
+    let fields = endpoint_fields(schema);
+    if fields.is_empty() {
+        return;
+    }
+    for row in items.as_array_mut().into_iter().flatten() {
+        if schema == "activities/v1" && row["object_kind"].as_str() != Some("endpoint") {
+            continue;
+        }
+        let scopes = fields
+            .iter()
+            .filter_map(|&key| {
+                let scope = endpoint_scope(row[key].as_str()?)?;
+                Some((key.to_owned(), json!(scope)))
+            })
+            .collect::<serde_json::Map<String, Value>>();
+        if !scopes.is_empty() {
+            row["endpoint_scopes"] = Value::Object(scopes);
+        }
+    }
+}
+
 pub fn emit_list_json<T: Serialize>(
     schema: &str,
     page: &Page<T>,
     filters: Value,
 ) -> anyhow::Result<()> {
     if crate::agent_json::enabled() {
-        println!("{}", serde_json::to_string(&page.items)?);
+        if endpoint_fields(schema).is_empty() {
+            println!("{}", serde_json::to_string(&page.items)?);
+        } else {
+            let mut items = serde_json::to_value(&page.items)?;
+            add_endpoint_scopes(schema, &mut items);
+            println!("{}", serde_json::to_string(&items)?);
+        }
         return Ok(());
     }
-    let envelope = json!({
+    let mut envelope = list_json(schema, page, filters);
+    add_endpoint_scopes(schema, &mut envelope["items"]);
+    println!("{}", serde_json::to_string_pretty(&envelope)?);
+    Ok(())
+}
+
+fn list_json<T: Serialize>(schema: &str, page: &Page<T>, filters: Value) -> Value {
+    json!({
         "schema": schema,
         "items": page.items,
         "total": page.total,
@@ -136,7 +195,16 @@ pub fn emit_list_json<T: Serialize>(
         "limit": page.limit,
         "has_more": page.has_more,
         "filters": filters,
-    });
+    })
+}
+
+pub fn emit_pod_list_json(
+    page: &Page<PodView>,
+    counts: &PodCounts,
+    filters: Value,
+) -> anyhow::Result<()> {
+    let mut envelope = list_json("pods/v1", page, filters);
+    envelope["pod_counts"] = serde_json::to_value(counts)?;
     println!("{}", serde_json::to_string_pretty(&envelope)?);
     Ok(())
 }
@@ -423,8 +491,12 @@ pub fn render_diagnostics(page: &Page<DiagnosticView>, col: Colorizer) {
     }
 }
 
-pub fn render_pods(page: &Page<PodView>, col: Colorizer) {
+pub fn render_pods(page: &Page<PodView>, counts: &PodCounts, col: Colorizer) {
     page_header("PODS", page, col);
+    terminal::line(format_args!(
+        "  observations={}  unique_uids={}  active_uids={}  target_uids={}",
+        counts.observations, counts.unique_uids, counts.active_uids, counts.target_uids
+    ));
     for p in &page.items {
         terminal::line(format_args!(
             "  [{}] {}/{}  uid={}  ip={}  state={}  procs={}+{}  socks={}  secrets={}  drift={}  acts={}",

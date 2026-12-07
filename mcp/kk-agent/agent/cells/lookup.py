@@ -29,6 +29,9 @@ _POD_SOURCE = re.compile(_POD_SOURCE_WORDS + r"\s*$", re.I)
 _EMBEDDED_POD_SOURCE = re.compile(_POD_SOURCE_WORDS + r"(?=[\s,]|$)", re.I)
 _ENGLISH_POD_SOURCE = re.compile(r"\bfrom\s+(?:the\s+)?pod\s+([a-z0-9][a-z0-9/.-]*)\s+to\s*$", re.I)
 _OUTBOUND = ["outbound", "request", "client", "send", "write"]
+_MEMORY_PEER_SCOPE = re.compile(r"(?:그|해당|직전|방금)\s*(?:연결|소켓)|"
+                               r"(?:보낸|받은|송신한|수신한)\s*(?:데이터|내용|바이트)|"
+                               r"\b(?:inbound|outbound)\b", re.I)
 
 
 def _one(view, **selectors):
@@ -107,6 +110,104 @@ def _previous_process(agent, run_id):
         if isinstance(node, str) and node and type(pid) is int and pid > 0 and isinstance(key, str) and key:
             identities.add((node, pid, key))
     return identities.pop() if len(identities) == 1 else None
+
+
+def process_memory_target(agent, plan, question):
+    """Bind a planned fragment read to a literal subject or a same-run anchor."""
+    from .query import _AMBIGUOUS, _literal_name, _ports
+    from .query_fixed import explicit_pids
+
+    if plan.get("intent") != "process_memory":
+        return None
+    run_id = agent.state["run_id"]
+    target = {"run_id": run_id, "preview": plan.get("memory_output") == "preview"}
+    if (any(_ip_value(match[1]) for match in _IP_TOKEN.finditer(question)) or _ports(question)
+            or _MEMORY_PEER_SCOPE.search(question)):
+        return {**target, "needs_peer_scope": True}
+    pids = explicit_pids(question)
+    if len(pids) > 1 or _AMBIGUOUS.search(question):
+        return target
+    if pid := plan.get("process_pid"):
+        if pids and pid not in pids:
+            return target
+        if pids or re.search(rf"(?<![\w.:/]){pid}(?![0-9.:/])", question):
+            target["pid"] = pid
+    elif pids:
+        target["pid"] = next(iter(pids))
+    names = {name for name in [plan.get("process_name"), *(screen.get("process_comm") for screen in plan["screens"])]
+             if name and _literal_name(name, question.lower())}
+    if len(names) > 1:
+        return {"run_id": run_id, "preview": target["preview"]}
+    if names:
+        target["process_name"] = names.pop()
+    if "pid" in target or "process_name" in target:
+        return target
+    if plan.get("basis") == "previous":
+        if previous := memo.last_process_memory(agent.state):
+            return {**previous, **target}
+        if identity := _previous_process(agent, run_id):
+            node, pid, key = identity
+            return {**target, "node": node, "pid": pid, "process_key": key}
+    return target
+
+
+def process_memory(agent, target):
+    """Return validated fragment counts and an optional separate analyst display."""
+    from ..resolve import pod_scope
+
+    if target.get("needs_peer_scope"):
+        return {"status": "clarification",
+                "message": "특정 연결의 내용을 보려면 상대 IP와 어느 방향의 송수신인지 지정해 주세요."}
+    if not any(target.get(key) is not None for key in ("pid", "process_name", "process_key")):
+        return {"status": "clarification", "message": "복원 조각을 볼 프로세스 이름이나 PID를 지정해 주세요."}
+    run_id = target["run_id"]
+    pod, _ = pod_scope(agent, "processes", run_id=run_id)
+    if "pod" in target:
+        if pod and pod != target["pod"]:
+            return {"status": "clarification", "message": "직전 프로세스와 현재 파드 선택이 다릅니다. 조회할 대상을 지정해 주세요."}
+        pod = target["pod"]
+    scope = {key: target[key] for key in ("pid", "process_name", "node", "process_key") if target.get(key) is not None}
+    if pod:
+        scope["pod"] = pod
+    raw = agent.call("process_session_fragments", {"run_id": run_id, **scope, "preview": target["preview"]})
+    status = raw.get("status")
+    if status == "error":
+        return raw
+    if status == "ambiguous_process":
+        return {"status": "clarification", "message": "프로세스가 여러 개입니다. 파드나 노드를 좁혀서 지정해 주세요."}
+    if status != "ok":
+        message = {
+            "not_ready": "선택한 run에 완료된 분석 결과가 없습니다.",
+            "unsupported_schema": "이 기능은 Schema v13 분석 결과에서 조회할 수 있습니다.",
+            "process_not_found": "지정한 프로세스 식별자를 확인하지 못했습니다.",
+        }.get(status, "복원 조각 조회를 완료하지 못했습니다. 전체 건수는 미확인입니다.")
+        return {"status": "limited", "grounded_conclusion": message, "answer_mode": "scoped_memory"}
+
+    owners = raw["owners"]
+    count, bound = raw["fragments"], raw["socket_bound_fragments"]
+    name = safe_text(scope["process_name"]) if "process_name" in scope else f"PID {scope.get('pid', owners[0]['host_pid'])}"
+    lead = f"{name} 프로세스 {len(owners)}개에 귀속된 복원 메모리 조각 {count}건을 확인했습니다."
+    if count:
+        lead += (f" 소켓에 귀속된 조각은 {bound}건입니다. "
+                 "특정 연결에서 오간 본문을 확인하려면 본문 범위까지 이어지는 근거가 필요합니다.")
+    env = raw["evidence"]
+    lines = [f"■ 메모리 조각 근거 [{env['id']}]",
+             f"저장 조각 {raw['stored_fragments']}건 · 기록된 조각 길이보다 짧게 저장된 조각 {raw['shorter_fragments']}건"]
+    for item in raw["sources"]:
+        labels = " · ".join(safe_text(item[key]) for key in ("source_kind", "protocol", "direction", "temporal_state"))
+        lines.append(f"- {labels} · {item['count']}건")
+    preview_lines = []
+    if target["preview"]:
+        preview_lines.append("■ 저장된 조각의 구조화 미리보기 · 원문 값 가림")
+        for item in raw["analyst_previews"]:
+            preview_lines.append(f"- {safe_text(item['session_id'])} · {safe_text(item['protocol'])} · {item['excerpt']}")
+        if len(preview_lines) == 1:
+            preview_lines.append("표시할 수 있는 구조화된 텍스트를 찾지 못했습니다.")
+    remembered = {"run_id": run_id, **scope, "pod": pod}
+    if len(owners) == 1:
+        remembered.update(node=owners[0]["node_id"], process_key=owners[0]["process_key"], pid=owners[0]["host_pid"])
+    return {"status": "ok", "answer_mode": "scoped_memory", "grounded_conclusion": lead, "message": "\n".join(lines),
+            "evidence": env, "process_memory_target": remembered, "analyst_previews": "\n".join(preview_lines)}
 
 
 def _source_address(value):

@@ -945,8 +945,8 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
         }
         ShowView::Pods { namespace, state } => {
             validate_global_filters(cmd, "pods", &["--node", "--pod"])?;
-            let page = reader.pods(&filter, namespace.as_deref(), state.as_deref())?;
             if json_out && crate::agent_json::enabled() {
+                let page = reader.pods(&filter, namespace.as_deref(), state.as_deref())?;
                 let names = crate::agent_json::node_names(&reader)?;
                 let rows = page
                     .items
@@ -954,14 +954,18 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                     .map(|pod| crate::agent_json::pod(pod, &names))
                     .collect::<Result<Vec<_>>>()?;
                 render::emit_item_json("pods/v1", &rows)?;
-            } else if json_out {
-                render::emit_list_json(
-                    "pods/v1",
-                    &page,
-                    active_filters_json(cmd, json!({"namespace": namespace, "state": state})),
-                )?;
             } else {
-                render::render_pods(&page, col);
+                let (page, counts) =
+                    reader.pods_with_counts(&filter, namespace.as_deref(), state.as_deref())?;
+                if json_out {
+                    render::emit_pod_list_json(
+                        &page,
+                        &counts,
+                        active_filters_json(cmd, json!({"namespace": namespace, "state": state})),
+                    )?;
+                } else {
+                    render::render_pods(&page, &counts, col);
+                }
             }
         }
         ShowView::Pod { selector } => {

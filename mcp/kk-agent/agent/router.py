@@ -449,13 +449,20 @@ def check_selection(kind: str, value: str) -> str:
     return value
 
 
+GROUNDING_GUIDE = (
+    "intent: 직전 근거=provenance(basis=previous,screens=[]), 역할=process_purpose, "
+    "공격 평가=incident_assessment, 지표 출처=indicator_inventory. "
+    "대상은 질문의 process_pid/process_name 또는 basis=previous/#번호. 여러 후보면 되묻는다. "
+    "역할은 processes,sessions,activities,indicators에서 근거를 고른다. 공격 평가는 관측 화면 최대 3개. "
+    "복원 조각=process_memory(screens=[] 가능), memory_output은 내용 preview, 개수/유무 count."
+)
+
 _PLAN_GUIDE = (
     "[조회 계획] query만 plan을 쓴다. 나머지 칸은 action을 고르고 plan을 쓰지 않는다.\n"
     "- screens에는 필요한 화면 1~3개. 화면 하나에서 함께 볼 수 있는 값은 한 번에 읽는다. "
     "소켓의 프로세스·파드 소유자도 sockets에 있다. 직전 #번호의 항목을 조회할 때는 그 항목의 화면을 고른다.\n"
-    "- kind·option은 질문의 뜻에 맞으면 넣는다. 질문의 말이 [화면]의 뜻풀이와 달라도 뜻이 같으면 넣는다 "
-    "(예: 권한을 몰래 바꾼 프로세스 → processes option=[\"cred\"], TIME_WAIT로 남은 연결 → sockets option=[\"timewait\"]). "
-    "이번 질문과 관계없는 이전 질문의 조건은 넣지 않는다.\n"
+    "- kind·option은 질문의 뜻에 맞게 고른다. 권한을 바꾼 프로세스는 processes option=cred, "
+    "TIME_WAIT 연결은 sockets option=timewait. 관계없는 이전 조건은 넣지 않는다.\n"
     "- query에는 질문이나 [직전 화면]에 나온 값(IP·이름·경로·포트·함수)만 그대로 쓴다. 값을 지어내지 않는다. "
     "소켓·conntrack의 query는 IP 또는 질문이 말한 포트 번호.\n"
     "- need=show는 목록·건수·있는지·상세·원문. explain은 확보한 근거로 설명·비교·판단. "
@@ -472,6 +479,7 @@ _PLAN_GUIDE = (
     "- 어떤 주소에 접속·연결한 프로세스를 물으면 sockets(query=그 주소)와 activities(kind 없이 query=그 주소)를 "
     "함께 쓴다. 연결만 있고 데이터가 없으면 sockets에만 남는다.\n"
     + "- " + CODE_REQUEST_GUIDE + "\n"
+    + "- " + GROUNDING_GUIDE + "\n"
     "- 조회 근거나 대상이 모호하면 ask_back을 쓰거나, 맞는 화면을 확정하기 어려우면 plan=null로 둔다.\n"
     + PLAN_SCREENS + "\n"
     "pod section: " + ",".join(POD_SECTIONS) + ". 예: 통신=net, 프로세스=tree.\n"
@@ -535,6 +543,10 @@ _EXAMPLES = (
      _answer("직전 worker 함수의 대입과 호출 설명", "project", "query", action="explain_code",
              plan={"screens": [{"view": "code"}], "need": "explain",
                    "code_request": {"kind": "operations", "facets": ["assignment", "call"]}})),
+    ("무슨 자료를 보고 그렇게 설명한 거야?",
+     "[직전 확인 근거] 프로세스 worker · PID 42 · 부모 startup [E-aaaaaaaaaaaaaaaa]",
+     _answer("직전 설명에 쓰인 메모리 근거 확인", "project", "query",
+             plan={"screens": [], "need": "explain", "intent": "provenance", "basis": "previous"})),
     ("192.0.2.17로 자료가 유출된 근거가 있어?", None,
      _answer("같은 목적지의 연결, HTTP 요청, 전송 확인", "project", "query",
              plan={"screens": [{"view": "conntrack", "query": "192.0.2.17"}, {"view": "sessions"},

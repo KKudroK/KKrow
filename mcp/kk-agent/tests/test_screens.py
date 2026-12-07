@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from agent import memo, screens
 from agent.cells.analyze import read_coverage
@@ -119,12 +120,13 @@ class ScreenTests(unittest.TestCase):
         self.assertTrue(self.cli.calls[-1][1]["all"])
         digest = result["evidence"]["digest"]
         self.assertEqual(digest["total"], 27)
+        self.assertEqual(digest["pod_counts"], {"observations": 27, "unique_uids": 27, "active_uids": 2, "target_uids": 1})
         self.assertEqual(digest["groups"]["state"], {"dead": 25, "active": 1, "target": 1})
         self.assertEqual(digest["same_name"], {"attack-lab/t1190-helper": 2, "attack-lab/t1190-victim": 2})
         text = render_result(result)
-        self.assertIn("파드 27개", text)
-        self.assertIn("상태: dead 25 · active 1 · target 1", text)
-        self.assertIn("Pod 덤프 있는 파드 1 · 살아 있는 프로세스가 있는 파드 2 · 이름 없는 파드 3", text)
+        self.assertIn("파드 관측 27건 · 고유 파드 27개 · 활성 고유 파드 2개 · 덤프 대상 고유 파드 1개", text)
+        self.assertIn("관측 상태: dead 25 · active 1 · target 1", text)
+        self.assertIn("이름 없는 파드 관측 3건", text)
         self.assertIn("1. attack-lab/t1190-victim · target · Pod 덤프 3 · 살아 있는 프로세스 2", text)
         self.assertIn("2. attack-lab/t1190-helper · active", text)
         self.assertIn("전체 27건 중 10건 표시", text)
@@ -134,6 +136,33 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(items[0]["target"]["pod_uid"], "uid-victim")
         self.assertEqual(items[1]["label"], "attack-lab/t1190-helper")
         self.assertEqual(items[1]["target"]["pod_uid"], "uid-helper")
+
+    def test_pod_uid_counts_deduplicate_observations_across_nodes(self):
+        self.cli.pods = [
+            dict(pod("a", "active", "a"), node_name="node-a"),
+            dict(pod("a", "target", "a", dumps=2, live=1), node_name="node-b"),
+            dict(pod("b", "dead", "b"), node_name="node-a"),
+            dict(pod("unknown", "active", ""), node_name="node-a"),
+        ]
+        result = self.get("pods", limit=1)
+        self.assertEqual(result["evidence"]["digest"]["pod_counts"],
+                         {"observations": 4, "unique_uids": 2, "active_uids": 1, "target_uids": 1})
+        self.assertIn("파드 관측 4건 · 고유 파드 2개", screens.pod_counts_lead(result))
+
+    def test_pod_native_aggregates_are_independent_of_the_page_and_optional_for_older_binaries(self):
+        page = {"items": PODS[:2], "total": 99, "offset": 0, "has_more": True}
+        counts = {"observations": 99, "unique_uids": 43, "active_uids": 33, "target_uids": 7}
+        for metadata in (None, {**counts, "unique_uids": 100}, counts):
+            native = {**page, **({"pod_counts": metadata} if metadata is not None else {})}
+            with self.subTest(metadata=metadata), patch.object(self.service, "_native_page", return_value=native):
+                result = self.get("pods", limit=2, query="attack-lab")
+                self.assertEqual(result["evidence"]["digest"]["total"], 99)
+                lead = screens.pod_counts_lead(result)
+                if metadata == counts:
+                    self.assertIn("파드 관측 99건 · 고유 파드 43개", lead)
+                    self.assertIn("고유 파드 수는 조회 전체 기준", render_result(result))
+                else:
+                    self.assertEqual(lead, "파드 관측 99건 · 고유 파드 수 미확인")
 
     def test_list_pods_gives_every_pod_with_its_uid(self):
         pods = self.service.call("list_pods", {"run_id": "r1"})["pods"]

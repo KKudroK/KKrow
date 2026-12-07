@@ -11,7 +11,7 @@ import secrets
 import sys
 from typing import Any
 
-from .service import Service, TOOL_ARGUMENTS
+from .service import APP_READ_ARGUMENTS, Service, TOOL_ARGUMENTS
 
 
 def _load_fastmcp():
@@ -97,6 +97,17 @@ def create_server(service: Service, *, capability: str | None = None):
     def get_audit(run_id: str | None = None, limit: int = 100) -> dict:
         """Read redacted tool audit records for a run."""
         return invoke("get_audit", {"run_id": run_id, "limit": limit})
+
+    @server.tool()
+    def _app_process_session_fragments(run_id: str, capability: str = "", pid: int | None = None,
+                                       process_name: str | None = None, node: str | None = None,
+                                       process_key: str | None = None, pod: str | None = None, preview: bool = False) -> dict:
+        """Read process-owned memory fragments through the trusted analyst interface."""
+        if not trusted(capability):
+            return {"status": "denied"}
+        arguments = {key: value for key, value in locals().items()
+                     if key in APP_READ_ARGUMENTS["process_session_fragments"] and value is not None}
+        return invoke("process_session_fragments", arguments)
 
     @server.tool()
     def cleanup(target: str, dry_run: bool = True) -> dict:

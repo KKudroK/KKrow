@@ -125,10 +125,14 @@ def screen_items(result: dict, message: str = "", source: str | None = None) -> 
         if "digest" in env:
             # The numbered rows of the screen, in the same order (screens.py).
             from .screens import display_rows, line, row_target
+            flat_rows = env.get("data")
+            paths = {id(row): f"/{index}" for index, row in enumerate(flat_rows)} if isinstance(flat_rows, list) else {}
             for list_name, row in display_rows(env):
                 target = {"evidence_id": eid} if eid else {}
                 target.update(row_target(env.get("view"), list_name, row))
                 run_id = env.get("run_id")
+                if isinstance(run_id, str) and eid and id(row) in paths:
+                    target.update(evidence_path=paths[id(row)], evidence_run=run_id)
                 process = target.get("process")
                 if isinstance(process, dict) and isinstance(run_id, str) and run_id:
                     target["process"] = {**process, "run_id": run_id}
@@ -220,6 +224,13 @@ def update(state: dict, question: str, decision, result: dict, message: str, sou
                     "view": shown, "action": getattr(decision, "action", None),
                     "status": status if isinstance(status, str) else None,
                     "screens": _plan_screens(screens) if getattr(decision, "route", None) == "query" else []}
+    from .grounded import remember
+    remember(memo, state.get("run_id"), result)
+    memory_target = result.get("process_memory_target")
+    if isinstance(memory_target, dict) and status in ("ok", "limited"):
+        memo["last_process_memory"] = {**memory_target, "run_id": state.get("run_id")}
+    elif status not in ("clarification", "error", "approval_required"):
+        memo.pop("last_process_memory", None)
     asked = result.get("asked_back") if isinstance(result.get("asked_back"), str) else message
     memo["asked"] = ({"question": clean(asked, 160), "route": decision.route, "action": decision.action}
                      if status == "clarification" and decision is not None and decision.route != "none" else None)
@@ -237,12 +248,21 @@ def reset_screen(state: dict) -> None:
     memo["items"] = []
     memo.pop("last_pod", None)
     memo.pop("last_code", None)
+    memo.pop("last_process_memory", None)
+    memo.pop("last_receipt", None)
 
 
 def last_code(state: dict) -> dict | None:
     code = (state.get("memo") or {}).get("last_code")
     if isinstance(code, dict) and state.get("run_id") and code.get("run_id") == state["run_id"]:
         return code
+    return None
+
+
+def last_process_memory(state: dict) -> dict | None:
+    memory = (state.get("memo") or {}).get("last_process_memory")
+    if isinstance(memory, dict) and state.get("run_id") and memory.get("run_id") == state["run_id"]:
+        return memory
     return None
 
 
@@ -324,6 +344,14 @@ def build(state: dict) -> str:
         if code["node"]:
             identity.append(clean(code["node"], 100))
         add(1, f"[직전 의사코드] {' · '.join(identity)} [{code['evidence_id']}]")
+    from .grounded import previous_receipt
+    if receipt := previous_receipt(state):
+        add(1, "[직전 확인 근거] " + " / ".join(
+            clean(claim["label"], 95) + f" [{claim['evidence_id']}]" for claim in receipt[:3]))
+    if memory := last_process_memory(state):
+        subject = memory.get("process_name") or memory.get("name") or memory.get("comm") or memory.get("pid")
+        if subject:
+            add(1, "[직전 프로세스 통신 조회] " + clean(subject, 72))
     last_pod = memo.get("last_pod") or {}
     if last_pod.get("run_id") == run_id and last_pod.get("uid") != focus.get("pod") and last_pod.get("label"):
         add(2, "[직전 파드 참조] " + clean(last_pod["label"], NAME_LIMIT))
