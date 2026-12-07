@@ -523,21 +523,28 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.pipe.send_text("\x1b[<0;96;2M")
         await self.until(lambda: view.top == 0 and track().startswith("┃") and "Scrolled up" in self.screen())
         row = 8
-        expected = round((row - 2) * view.last_top / (view.height - 1))
-        self.pipe.send_text(f"\x1b[<0;96;{row}M")
+        thumb = max(1, view.height ** 2 // (view.height + view.last_top))
+        track_span = max(1, view.height - thumb)
+        expected = round(view.last_top * min(max(0, (row - 2) - thumb // 2), track_span) / track_span)
+        self.pipe.send_text(f"\x1b[<0;96;{row}M\x1b[<0;96;{row}m")
         await self.until(lambda: view.top == expected and track().startswith("│") and track().endswith("│"))
-        self.pipe.send_text(f"\x1b[<0;96;{1 + view.height}M")
+        self.pipe.send_text(f"\x1b[<0;96;{1 + view.height}M\x1b[<0;96;{1 + view.height}m")
         await self.until(lambda: view.top is None and track().endswith("┃") and "row 79" in self.screen())
-        # Drag the scrollbar thumb up (including dragging slightly off-rail horizontally) and release.
-        self.pipe.send_text("\x1b[<0;96;20M")
+        # Grab directly on the bottom thumb: must NOT snap-jump on press, and dragging smoothly tracks cursor.
+        thumb_bot = max(1, view.height ** 2 // (view.height + view.last_top))
+        grab_row = 1 + view.height - max(1, thumb_bot // 2)
+        self.pipe.send_text(f"\x1b[<0;96;{grab_row}M")
         await self.until(lambda: self.ui.scrollbar.dragging)
+        self.assertIsNone(view.top)
+        # Same-row horizontal wobble should return NotImplemented (no redraw storm).
+        self.pipe.send_text(f"\x1b[<32;70;{grab_row}M")
+        # Drag up to the top (off-rail horizontally) and release.
         self.pipe.send_text("\x1b[<32;70;2M")
         await self.until(lambda: view.top == 0 and track().startswith("┃"))
-        mid_row = 10
-        expected_mid = round((mid_row - 2) * view.last_top / (view.height - 1))
-        self.pipe.send_text(f"\x1b[<32;96;{mid_row}M")
-        await self.until(lambda: view.top == expected_mid)
-        self.pipe.send_text(f"\x1b[<0;96;{mid_row}m")
+        # Drag straight down onto the composer row (y=24) — must NOT be swallowed by BufferControl!
+        self.pipe.send_text("\x1b[<32;40;24M")
+        await self.until(lambda: view.top is None and track().endswith("┃"))
+        self.pipe.send_text("\x1b[<0;40;24m")
         await self.until(lambda: not self.ui.scrollbar.dragging)
         self.terminal.size = Size(rows=130, columns=96)
         self.ui.app.invalidate()
@@ -799,6 +806,55 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(self.task, 3), 0)
         self.assertIsNone(agent.progress)
 
+    async def test_drag_select_copies_question_and_answer_without_gutters(self):
+        copied = []
+        agent = DebugMockAgent()
+        long_url = "https://example.invalid/" + "a" * 80 + "/payload"
+        agent.handle = lambda _: {"status": "ok", "message": f"첫 줄 한글 응답\n{long_url}\n셋째 줄 끝"}
+        with patch.object(tui, "copy_to_clipboard", side_effect=lambda text, output=None: copied.append(text) or "clipboard"):
+            await self.start(agent)
+            await self.send_turn("질문 텍스트 확인")
+            await self.until(lambda: "셋째 줄 끝" in self.screen())
+            lines = self.screen().splitlines()
+            q_y = next(i for i, row in enumerate(lines) if "질문 텍스트 확인" in row) + 1
+            a1_y = next(i for i, row in enumerate(lines) if "첫 줄 한글 응답" in row) + 1
+            a3_y = next(i for i, row in enumerate(lines) if "셋째 줄 끝" in row) + 1
+
+            # Drag across the question (including over the left prompt bar and right clock area).
+            self.pipe.send_text(f"\x1b[<0;1;{q_y}M\x1b[<32;90;{q_y}M\x1b[<0;90;{q_y}m")
+            await self.until(lambda: len(copied) == 1 and "Copied" in self.screen().splitlines()[-1])
+            self.assertEqual(copied[-1], "질문 텍스트 확인")
+            self.assertTrue(self.ui.transcript.has_selection)
+
+            # Ctrl+C while selection is active copies again and clears selection without exiting.
+            self.pipe.send_bytes(b"\x03")
+            await self.until(lambda: len(copied) == 2 and not self.ui.transcript.has_selection)
+            self.assertEqual(copied[-1], "질문 텍스트 확인")
+            self.assertFalse(self.task.done())
+
+            # Drag across multi-line answer including soft-wrapped URL: strips "  │ " and rejoins wrapped URL!
+            self.pipe.send_text(f"\x1b[<0;2;{a1_y}M\x1b[<32;40;{a3_y}M\x1b[<0;40;{a3_y}m")
+            await self.until(lambda: len(copied) == 3)
+            self.assertEqual(copied[-1], f"첫 줄 한글 응답\n{long_url}\n셋째 줄 끝")
+
+            # Escape clears selection; simple click does not overwrite clipboard.
+            self.pipe.send_bytes(b"\x1b")
+            await self.until(lambda: not self.ui.transcript.has_selection)
+            self.pipe.send_text(f"\x1b[<0;10;{a1_y}M\x1b[<0;10;{a1_y}m")
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(copied), 3)
+
+    async def test_drag_select_continues_over_composer_and_auto_scrolls(self):
+        copied = []
+        with patch.object(tui, "copy_to_clipboard", side_effect=lambda text, output=None: copied.append(text) or "clipboard"):
+            view = await self.start_scrollable()
+            self.pipe.send_text("\x1b[H")
+            await self.until(lambda: view.top == 0)
+            # Start dragging near bottom of viewport and drag past bottom edge onto composer (row 24).
+            self.pipe.send_text("\x1b[<0;5;18M\x1b[<32;25;24M\x1b[<0;25;24m")
+            await self.until(lambda: len(copied) == 1 and view.top is not None and view.top >= 1)
+            self.assertTrue(copied[0])
+
     async def test_cancelling_a_memory_wait_prevents_model_dispatch(self):
         agent = DebugMockAgent()
         entered = threading.Event()
@@ -824,6 +880,48 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.pipe.send_bytes(b"\x04")
         await self.task
         self.assertIs(agent.model.memory_gate, gate)
+
+
+class ClipboardTests(unittest.TestCase):
+    def test_macos_uses_pbcopy(self):
+        run = Mock(return_value=SimpleNamespace(returncode=0))
+        with patch.object(tui.sys, "platform", "darwin"), \
+             patch.object(tui.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name == "pbcopy" else None), \
+             patch.object(tui.subprocess, "run", run):
+            self.assertEqual(tui.copy_to_clipboard("한글 복사"), "clipboard")
+        self.assertEqual(run.call_args.args[0], ["pbcopy"])
+        self.assertEqual(run.call_args.kwargs["input"], "한글 복사".encode("utf-8"))
+
+    def test_linux_prefers_wayland_then_x11_then_osc52(self):
+        run = Mock(return_value=SimpleNamespace(returncode=0))
+        with patch.object(tui.sys, "platform", "linux"), \
+             patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}, clear=False), \
+             patch.object(tui.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("wl-copy", "xclip") else None), \
+             patch.object(tui.subprocess, "run", run):
+            self.assertEqual(tui.copy_to_clipboard("hello"), "clipboard")
+        self.assertEqual(run.call_args.args[0], ["wl-copy"])
+
+        out = Mock()
+        with patch.object(tui.sys, "platform", "linux"), \
+             patch.object(tui.shutil, "which", return_value=None):
+            self.assertEqual(tui.copy_to_clipboard("ssh 한글", output=out), "osc52")
+        out.write_raw.assert_called_once()
+        written = out.write_raw.call_args.args[0]
+        self.assertTrue(written.startswith("\x1b]52;c;") and written.endswith("\x07"))
+        out.flush.assert_called_once()
+
+    def test_windows_uses_win32_or_osc52_fallback(self):
+        out = Mock()
+        with patch.object(tui.sys, "platform", "win32"), \
+             patch.object(tui, "_copy_windows_clipboard", return_value=True) as win_copy:
+            self.assertEqual(tui.copy_to_clipboard("윈도우", output=out), "clipboard")
+        win_copy.assert_called_once_with("윈도우")
+        out.write_raw.assert_not_called()
+
+        with patch.object(tui.sys, "platform", "win32"), \
+             patch.object(tui, "_copy_windows_clipboard", return_value=False):
+            self.assertEqual(tui.copy_to_clipboard("폴백", output=out), "osc52")
+        out.write_raw.assert_called_once()
 
 
 if __name__ == "__main__":
