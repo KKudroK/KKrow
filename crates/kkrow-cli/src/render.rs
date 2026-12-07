@@ -210,12 +210,14 @@ fn trunc(s: &str, max_chars: usize) -> String {
 
 pub fn render_single_analyze(sum: &SingleNodeWriteSummary, elapsed_ms: u128, col: Colorizer) {
     terminal::line(format_args!(
-        "{}  run={}  node={}  kernel={}  status={}",
+        "{}  run={}  status={}",
         col.green("ANALYZE COMPLETE"),
         sum.run_id,
-        sum.node_name,
-        sum.kernel_release,
         sum.overall_status
+    ));
+    terminal::line(format_args!(
+        "  node={}  kernel={}",
+        sum.node_name, sum.kernel_release
     ));
     terminal::line(format_args!(
         "  output={}  records={}  warnings={}  errors={}  elapsed={}ms",
@@ -229,16 +231,19 @@ pub fn render_single_analyze(sum: &SingleNodeWriteSummary, elapsed_ms: u128, col
 
 pub fn render_cluster_analyze(sum: &ClusterWriteSummary, elapsed_ms: u128, col: Colorizer) {
     terminal::line(format_args!(
-        "{}  run={}  nodes={}  pods={}  pod observations={}  relations={} (cross={}, intra={})  status={}",
+        "{}  run={}  status={}",
         col.green("CLUSTER ANALYZE COMPLETE"),
         sum.run_id,
+        sum.overall_status
+    ));
+    terminal::line(format_args!(
+        "  nodes={}  pods={}  pod observations={}  relations={} (cross={}, intra={})",
         sum.node_count,
         sum.unique_pods,
         sum.pod_observations,
         sum.relation_count,
         sum.cross_node_relation_count,
-        sum.intra_node_relation_count,
-        sum.overall_status
+        sum.intra_node_relation_count
     ));
     terminal::line(format_args!(
         "  output={}  elapsed={}ms",

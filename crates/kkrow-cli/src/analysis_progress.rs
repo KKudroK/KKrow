@@ -108,17 +108,23 @@ fn draw(
             write!(buffer, "\x1b[{prev_rows}A")?;
         }
         let curr_rows = total_rows(lines, width);
-        let skip_equal =
-            curr_rows <= max_rows && prev_rows == previous.len() && curr_rows == lines.len();
-        for (i, line) in lines.iter().enumerate() {
-            if skip_equal && previous.get(i) == Some(line) {
-                write!(buffer, "\r\n")?;
-            } else {
-                write!(buffer, "\r\x1b[2K{line}\r\n")?;
+        if curr_rows > max_rows {
+            write!(buffer, "\x1b[J")?;
+            for line in lines {
+                write!(buffer, "\r{line}\r\n")?;
             }
-        }
-        if prev_rows > curr_rows {
-            write!(buffer, "\r\x1b[J")?;
+        } else {
+            let skip_equal = prev_rows == previous.len() && curr_rows == lines.len();
+            for (i, line) in lines.iter().enumerate() {
+                if skip_equal && previous.get(i) == Some(line) {
+                    write!(buffer, "\r\n")?;
+                } else {
+                    write!(buffer, "\r\x1b[2K{line}\r\n")?;
+                }
+            }
+            if prev_rows > curr_rows {
+                write!(buffer, "\r\x1b[J")?;
+            }
         }
         out.write_all(&buffer)?;
         out.flush()?;
@@ -213,7 +219,8 @@ impl AnalysisProgress {
                     let model = view.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let seconds = started.elapsed().as_secs_f64();
                     let (width, height) = geometry();
-                    let lines = frame(&model.render(seconds * 1000.0, color), width);
+                    let lines =
+                        model.render_for_viewport(seconds * 1000.0, color, width, height, ended);
                     if draw(
                         &mut stderr.lock(),
                         &mut previous,
@@ -442,5 +449,25 @@ mod tests {
         assert!(done.contains("row-02 FINISHED"));
         assert!(done.contains("row-15 FINISHED"));
         assert!(done.contains("row-19 WAITING"));
+    }
+
+    #[test]
+    fn compact_live_panel_expands_cleanly_into_tall_final_tree_without_duplication() {
+        let mut bytes = Vec::new();
+        let mut previous = Vec::new();
+        let compact: Vec<String> = (0..12).map(|i| format!("compact-{i:02}")).collect();
+        let full: Vec<String> = (0..55).map(|i| format!("full-{i:02}")).collect();
+
+        // Live 12-line compact panel fits cleanly in a 30-row terminal.
+        draw(&mut bytes, &mut previous, &compact, 90, 30, false).unwrap();
+        bytes.clear();
+
+        // On completion, cursor climbs 12 rows, erases compact panel, and writes full 55-line tree once.
+        draw(&mut bytes, &mut previous, &full, 90, 30, true).unwrap();
+        let expanded = String::from_utf8(bytes).unwrap();
+        assert!(expanded.starts_with("\r\x1b[12A\x1b[J"));
+        assert!(expanded.contains("full-00"));
+        assert!(expanded.contains("full-54"));
+        assert_eq!(expanded.matches("full-00").count(), 1);
     }
 }

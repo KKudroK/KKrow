@@ -4,20 +4,26 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use unicode_width::UnicodeWidthChar;
 
-static WIDTH: AtomicUsize = AtomicUsize::new(120);
+static EXPLICIT_WIDTH: AtomicUsize = AtomicUsize::new(0);
 
 pub fn configure(width: Option<u16>) {
-    let width = width
-        .map(usize::from)
-        .or_else(|| std::env::var("COLUMNS").ok()?.parse().ok())
-        .or_else(|| terminal_size::terminal_size().map(|(w, _)| usize::from(w.0)))
-        .unwrap_or(120)
-        .clamp(40, 500);
-    WIDTH.store(width, Ordering::Relaxed);
+    EXPLICIT_WIDTH.store(
+        width.map(|w| usize::from(w).clamp(40, 500)).unwrap_or(0),
+        Ordering::Relaxed,
+    );
 }
 
 pub fn width() -> usize {
-    WIDTH.load(Ordering::Relaxed)
+    let explicit = EXPLICIT_WIDTH.load(Ordering::Relaxed);
+    if explicit > 0 {
+        return explicit;
+    }
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .or_else(|| terminal_size::terminal_size().map(|(w, _)| usize::from(w.0)))
+        .unwrap_or(120)
+        .clamp(40, 500)
 }
 
 pub fn display_safe(text: &str) -> String {
@@ -60,13 +66,16 @@ pub fn display_safe(text: &str) -> String {
     out
 }
 
-/// Preserve every character while wrapping Unicode and generated ANSI colors.
+/// Preserve every character while wrapping Unicode and generated ANSI colors,
+/// preferring whitespace boundaries so short tokens are not split mid-word.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let limit = width.max(2);
     let safe = display_safe(text);
     let mut lines = vec![String::new()];
-    let mut used = 0;
+    let mut used = 0usize;
     let mut chars = safe.chars();
     let mut style = String::new();
+    let mut last_break: Option<(usize, usize, String)> = None;
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
             let mut sgr = String::from(ch);
@@ -85,18 +94,47 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
             continue;
         }
         let w = ch.width().unwrap_or(0);
-        if ch == '\n' || used + w > width.max(2) {
+        if ch == '\n' {
             if !style.is_empty() {
                 lines.last_mut().unwrap().push_str("\x1b[0m");
             }
             lines.push(style.clone());
             used = 0;
-            if ch == '\n' {
-                continue;
-            }
+            last_break = None;
+            continue;
         }
-        lines.last_mut().unwrap().push(ch);
+        if used + w > limit {
+            if !ch.is_whitespace() {
+                if let Some((byte_idx, break_width, break_style)) = last_break.take() {
+                    let tail_width = used - break_width;
+                    if tail_width + w <= limit {
+                        let current = lines.last_mut().unwrap();
+                        let tail = current.split_off(byte_idx);
+                        if !break_style.is_empty() {
+                            current.push_str("\x1b[0m");
+                        }
+                        let mut next_line = break_style;
+                        next_line.push_str(&tail);
+                        next_line.push(ch);
+                        lines.push(next_line);
+                        used = tail_width + w;
+                        continue;
+                    }
+                }
+            }
+            if !style.is_empty() {
+                lines.last_mut().unwrap().push_str("\x1b[0m");
+            }
+            lines.push(style.clone());
+            used = 0;
+            last_break = None;
+        }
+        let current = lines.last_mut().unwrap();
+        current.push(ch);
         used += w;
+        if ch == ' ' {
+            last_break = Some((current.len(), used, style.clone()));
+        }
     }
     if !style.is_empty() {
         lines.last_mut().unwrap().push_str("\x1b[0m");
@@ -144,5 +182,13 @@ mod tests {
         assert!(!output.contains('\x1b'));
         assert!(!output.contains('\r'));
         assert!(output.contains("secret\\u0007\\r\\u202e"));
+    }
+    #[test]
+    fn wraps_at_word_boundary_instead_of_splitting_status_word() {
+        let lines = wrap("CLUSTER ANALYZE COMPLETE  status=complete", 40);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|s| crate::render::visible_width(s) <= 40));
+        assert_eq!(lines[1], "status=complete");
+        assert_eq!(lines.concat(), "CLUSTER ANALYZE COMPLETE  status=complete");
     }
 }
