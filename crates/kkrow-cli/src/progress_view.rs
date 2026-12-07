@@ -76,6 +76,108 @@ struct Node {
     processes: BTreeMap<String, Process>,
 }
 
+impl Node {
+    fn summary_work(&self) -> Work {
+        let mut work = Work::default();
+        let done = self.storage.ended.is_some();
+        for child in [&self.input, &self.kernel, &self.storage]
+            .into_iter()
+            .chain(self.processes.values().map(|p| &p.work))
+        {
+            if let Some(start) = child.started {
+                work.started = Some(work.started.map_or(start, |s| s.min(start)));
+            }
+            work.issue |= child.issue;
+        }
+        if done {
+            work.ended = self.storage.ended;
+        }
+        let failed = matches!(self.kernel.status.as_str(), "aborted" | "failed")
+            || matches!(self.storage.status.as_str(), "aborted" | "failed");
+        work.status = if done {
+            if work.issue {
+                "partial"
+            } else {
+                "complete"
+            }
+        } else if failed {
+            "failed"
+        } else if work.started.is_some() {
+            "running"
+        } else {
+            "pending"
+        }
+        .into();
+        work
+    }
+
+    fn compact_note(&self, stopped: bool) -> String {
+        let total = self.processes.len();
+        let done = self
+            .processes
+            .values()
+            .filter(|p| p.work.ended.is_some())
+            .count();
+        if self.summary_work().status(stopped) == "running" {
+            if self.storage.status == "running" {
+                if total > 0 {
+                    format!("  ({done}/{total} procs · saving)")
+                } else {
+                    "  (saving)".into()
+                }
+            } else if self.kernel.ended.is_none() {
+                "  (kernel)".into()
+            } else if total > 0 {
+                format!("  ({done}/{total} procs)")
+            } else {
+                String::new()
+            }
+        } else if total > 0 {
+            format!("  ({done}/{total} procs)")
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn paint(color: bool, code: &str, text: &str) -> String {
+    if color && !code.is_empty() {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.into()
+    }
+}
+
+fn format_row(
+    color: bool,
+    finished: bool,
+    now: f64,
+    indent: &str,
+    label: &str,
+    work: &Work,
+) -> String {
+    let status = work.status(finished);
+    let (symbol, label_status, code) = match status {
+        "complete" | "available" => ("[+]", "FINISHED", "32"),
+        "running" => ("[*]", "RUNNING", ""),
+        "partial" => ("[!]", "PARTIAL", "33"),
+        "unsupported" => ("[-]", "UNSUPPORTED", "33"),
+        "unavailable" => ("[!]", "UNAVAILABLE", "33"),
+        "aborted" | "failed" => ("[!]", "FAILED", "31"),
+        _ => ("[ ]", "WAITING", "90"),
+    };
+    let duration = if work.started.is_some() {
+        format!("  {:.1}s", work.elapsed(now))
+    } else {
+        String::new()
+    };
+    format!(
+        "{indent}{} {label}  {}{duration}",
+        paint(color, code, symbol),
+        paint(color, code, label_status)
+    )
+}
+
 #[derive(Clone, Default)]
 pub struct Dashboard {
     validation: Work,
@@ -165,36 +267,7 @@ impl Dashboard {
         work
     }
 
-    pub fn render(&self, now: f64, color: bool) -> Vec<String> {
-        let paint = |code: &str, text: &str| {
-            if color && !code.is_empty() {
-                format!("\x1b[{code}m{text}\x1b[0m")
-            } else {
-                text.into()
-            }
-        };
-        let row = |indent: &str, label: &str, work: &Work| {
-            let status = work.status(self.finished);
-            let (symbol, label_status, code) = match status {
-                "complete" | "available" => ("[+]", "FINISHED", "32"),
-                "running" => ("[*]", "RUNNING", ""),
-                "partial" => ("[!]", "PARTIAL", "33"),
-                "unsupported" => ("[-]", "UNSUPPORTED", "33"),
-                "unavailable" => ("[!]", "UNAVAILABLE", "33"),
-                "aborted" | "failed" => ("[!]", "FAILED", "31"),
-                _ => ("[ ]", "WAITING", "90"),
-            };
-            let duration = if work.started.is_some() {
-                format!("  {:.1}s", work.elapsed(now))
-            } else {
-                String::new()
-            };
-            format!(
-                "{indent}{} {label}  {}{duration}",
-                paint(code, symbol),
-                paint(code, label_status)
-            )
-        };
+    fn header_lines(&self, now: f64, color: bool) -> Vec<String> {
         let mut pods = std::collections::BTreeSet::new();
         let mut process_count = 0;
         for (name, node) in &self.nodes {
@@ -211,13 +284,20 @@ impl Dashboard {
                 process_count += 1;
             }
         }
-        let mut lines = vec![
+        vec![
             format!(
                 "{}  ·  Kubernetes Memory Forensics",
-                paint("1;36", concat!("KKROW v", env!("CARGO_PKG_VERSION")))
+                paint(color, "1;36", concat!("KKROW v", env!("CARGO_PKG_VERSION")))
             ),
             String::new(),
-            row("", "Step 1/4: Validating inputs", &self.validation),
+            format_row(
+                color,
+                self.finished,
+                now,
+                "",
+                "Step 1/4: Validating inputs",
+                &self.validation,
+            ),
             format!(
                 "    {} nodes · {} Pods · {} processes · SHA-256 {}",
                 self.nodes.len(),
@@ -226,14 +306,58 @@ impl Dashboard {
                 if self.verify_hashes { "ON" } else { "OFF" }
             ),
             String::new(),
-            row("", "Step 2/4: Analyzing nodes", &self.analysis_work()),
-        ];
+        ]
+    }
+
+    fn footer_lines(&self, now: f64, color: bool) -> Vec<String> {
+        let step3 = if self.nodes.len() == 1 && self.analysis_work().ended.is_some() {
+            "[-] Step 3/4: Linking nodes  NOT NEEDED (single node)".into()
+        } else {
+            format_row(
+                color,
+                self.finished,
+                now,
+                "",
+                "Step 3/4: Linking nodes",
+                &self.linking,
+            )
+        };
+        vec![
+            step3,
+            format_row(
+                color,
+                self.finished,
+                now,
+                "",
+                "Step 4/4: Finalizing results",
+                &self.finalizing,
+            ),
+        ]
+    }
+
+    pub fn render(&self, now: f64, color: bool) -> Vec<String> {
+        let mut lines = self.header_lines(now, color);
+        lines.push(format_row(
+            color,
+            self.finished,
+            now,
+            "",
+            "Step 2/4: Analyzing nodes",
+            &self.analysis_work(),
+        ));
         for (name, node) in &self.nodes {
             lines.push(format!(
                 "    {}",
-                paint("1;36", &format!("Node {}", safe_label(name)))
+                paint(color, "1;36", &format!("Node {}", safe_label(name)))
             ));
-            lines.push(row("      ", "Kernel", &node.kernel));
+            lines.push(format_row(
+                color,
+                self.finished,
+                now,
+                "      ",
+                "Kernel",
+                &node.kernel,
+            ));
             let mut groups: BTreeMap<&str, Vec<&Process>> = BTreeMap::new();
             for process in node.processes.values() {
                 groups
@@ -280,19 +404,112 @@ impl Dashboard {
                         safe_label(scope.process.as_deref().unwrap_or("unknown")),
                         safe_label(family)
                     );
-                    lines.push(row("        ", &label, &process.work));
+                    lines.push(format_row(
+                        color,
+                        self.finished,
+                        now,
+                        "        ",
+                        &label,
+                        &process.work,
+                    ));
                 }
             }
-            lines.push(row("      ", "Save node results", &node.storage));
+            lines.push(format_row(
+                color,
+                self.finished,
+                now,
+                "      ",
+                "Save node results",
+                &node.storage,
+            ));
         }
         lines.push(String::new());
-        if self.nodes.len() == 1 && self.analysis_work().ended.is_some() {
-            lines.push("[-] Step 3/4: Linking nodes  NOT NEEDED (single node)".into());
-        } else {
-            lines.push(row("", "Step 3/4: Linking nodes", &self.linking));
-        }
-        lines.push(row("", "Step 4/4: Finalizing results", &self.finalizing));
+        lines.extend(self.footer_lines(now, color));
         lines
+    }
+
+    /// Compact one-row-per-node view used while running when the full tree is
+    /// taller than the terminal, avoiding both rotating pages and scrollback corruption.
+    pub fn render_compact(&self, now: f64, color: bool) -> Vec<String> {
+        let mut lines = self.header_lines(now, color);
+        lines.push(format_row(
+            color,
+            self.finished,
+            now,
+            "",
+            "Step 2/4: Analyzing nodes",
+            &self.analysis_work(),
+        ));
+        for (name, node) in &self.nodes {
+            let work = node.summary_work();
+            let node_label = paint(color, "1;36", &format!("Node {}", safe_label(name)));
+            lines.push(format!(
+                "{}{}",
+                format_row(color, self.finished, now, "    ", &node_label, &work),
+                node.compact_note(self.finished)
+            ));
+        }
+        lines.push(String::new());
+        lines.extend(self.footer_lines(now, color));
+        lines
+    }
+
+    /// Minimal four-step fallback when even the one-row-per-node view exceeds terminal height.
+    pub fn render_summary(&self, now: f64, color: bool) -> Vec<String> {
+        let mut lines = self.header_lines(now, color);
+        let total_nodes = self.nodes.len();
+        let done_nodes = self
+            .nodes
+            .values()
+            .filter(|n| n.storage.ended.is_some())
+            .count();
+        let total_procs: usize = self.nodes.values().map(|n| n.processes.len()).sum();
+        let done_procs: usize = self
+            .nodes
+            .values()
+            .flat_map(|n| n.processes.values())
+            .filter(|p| p.work.ended.is_some())
+            .count();
+        let counts = if total_nodes > 0 {
+            format!("  ({done_nodes}/{total_nodes} nodes · {done_procs}/{total_procs} procs)")
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "{}{counts}",
+            format_row(
+                color,
+                self.finished,
+                now,
+                "",
+                "Step 2/4: Analyzing nodes",
+                &self.analysis_work(),
+            )
+        ));
+        lines.extend(self.footer_lines(now, color));
+        lines
+    }
+
+    /// Pick the most detailed non-paging layout that fits inside the live viewport,
+    /// and always emit the full tree once analysis completes.
+    pub fn render_for_viewport(
+        &self,
+        now: f64,
+        color: bool,
+        width: usize,
+        height: usize,
+        full: bool,
+    ) -> Vec<String> {
+        let full_lines = frame(&self.render(now, color), width);
+        let max_live_rows = height.saturating_sub(2).max(6);
+        if full || full_lines.len() <= max_live_rows {
+            return full_lines;
+        }
+        let compact = frame(&self.render_compact(now, color), width);
+        if compact.len() <= max_live_rows {
+            return compact;
+        }
+        frame(&self.render_summary(now, color), width)
     }
 }
 
@@ -590,5 +807,51 @@ mod tests {
         let done_lines = d.render(1000.0, true);
         assert_eq!(done_lines.len(), running_lines.len());
         assert!(done_lines.join("\n").contains("\x1b[32mFINISHED\x1b[0m"));
+    }
+
+    #[test]
+    fn viewport_uses_compact_live_view_when_tall_and_expands_full_tree_on_finish() {
+        let mut d = Dashboard::default();
+        for n in 0..4 {
+            let node = format!("cm-prod-node-{n}");
+            d.receive(&event(1, &node, None, "kernel analysis", "complete"), 100.0);
+            for p in 0..8 {
+                let tid = format!("{}:{}", 1000 + p, n);
+                d.receive(
+                    &event(
+                        (n * 10 + p + 2) as u64,
+                        &node,
+                        Some(&tid),
+                        "go analysis",
+                        if p < 4 { "complete" } else { "running" },
+                    ),
+                    200.0,
+                );
+            }
+        }
+        // Full tree is > 40 lines; in a 30-row terminal live view collapses to compact
+        // node-per-row (12 lines) with Step 1-4 and all 4 nodes visible at once.
+        let full_count = d.render(500.0, false).len();
+        assert!(full_count > 40);
+        let live = d.render_for_viewport(500.0, true, 90, 30, false);
+        assert!(live.len() <= 28);
+        let live_plain = crate::render::strip_ansi(&live.join("\n"));
+        assert!(live_plain.contains("Step 1/4: Validating inputs"));
+        assert!(live_plain.contains("Step 2/4: Analyzing nodes"));
+        assert!(live_plain.contains("Node cm-prod-node-0"));
+        assert!(live_plain.contains("Node cm-prod-node-3"));
+        assert!(live_plain.contains("(4/8 procs)"));
+        assert!(live_plain.contains("Step 3/4: Linking nodes"));
+        assert!(live_plain.contains("Step 4/4: Finalizing results"));
+        assert!(!live_plain.contains("View "));
+
+        // Tiny 10-row terminal falls back to the 8-line 4-step summary.
+        let tiny = d.render_for_viewport(500.0, false, 90, 10, false);
+        assert!(tiny.len() <= 8);
+        assert!(tiny.join("\n").contains("0/4 nodes · 16/32 procs"));
+
+        // On completion, full=true always emits the complete tree regardless of height.
+        let final_tree = d.render_for_viewport(500.0, false, 90, 30, true);
+        assert_eq!(final_tree.len(), full_count);
     }
 }
