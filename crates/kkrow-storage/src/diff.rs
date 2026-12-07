@@ -6,7 +6,8 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::net::{normalize_ip, normalize_pod_uid, parse_pod_path};
+use crate::blob_store::blob_to_hex;
+use crate::net::{is_loopback_or_unspecified, normalize_ip, normalize_pod_uid, parse_pod_path};
 
 /// Strip Kubernetes ReplicaSet/Deployment or StatefulSet suffixes to group replicas.
 pub fn derive_workload_stem(pod_name: &str) -> Option<String> {
@@ -205,11 +206,57 @@ struct PodProfile {
     anomaly_score: usize,
     procs: Vec<ProcSig>,
     drifts: Vec<DriftSig>,
-    net_sigs: BTreeMap<(String, String), String>,
+    net_sigs: NetworkObservations,
     go_objs: GoObjectGroupMap,
     goroutine_count: usize,
     goroutine_funcs: BTreeSet<String>,
     secrets: BTreeMap<String, SecretSig>,
+}
+
+type NetworkObservations = BTreeMap<(String, String), NetworkObservation>;
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+struct NetworkPeer {
+    node_id: String,
+    pod_uid: String,
+    pod_name: Option<String>,
+}
+
+struct ServiceConnection {
+    relation_id: String,
+    protocol: String,
+    service_endpoint: String,
+    backend_endpoint: String,
+    peer: NetworkPeer,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct InternalConnection {
+    peer: NetworkPeer,
+    service_endpoint: Option<String>,
+    sockets: BTreeMap<String, Value>,
+}
+
+#[derive(Clone)]
+struct NetworkObservation {
+    summary: String,
+    internal: Option<InternalConnection>,
+}
+
+impl NetworkObservation {
+    fn detail(&self, side: &str, kind: &str, key: &str) -> String {
+        let mut detail = json!({
+            "side": side,
+            "kind": kind,
+            "key": key,
+            "summary": self.summary,
+        });
+        if let Some(internal) = &self.internal {
+            detail["scope"] = json!("cluster");
+            detail["internal"] = json!(internal);
+        }
+        detail.to_string()
+    }
 }
 
 #[derive(Clone)]
@@ -248,13 +295,18 @@ struct SecretSig {
 pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usize> {
     db.execute("DELETE FROM replica_differences", [])?;
 
-    let mut known_pod_ips: BTreeSet<String> = BTreeSet::new();
+    // Keep ambiguous, historical and host-network IPs in the inventory for the existing
+    // external comparison, but require a unique live Pod before attributing a direct peer.
+    let mut pod_ips: BTreeMap<String, Option<NetworkPeer>> = BTreeMap::new();
     let mut live_pods: Vec<(String, String, String, String, String)> = Vec::new();
     {
         let mut s = db.prepare(
-            "SELECT node_id, pod_uid, pod_name, pod_namespace, pod_ip, state
-             FROM pods
-             ORDER BY node_id, pod_uid",
+            "SELECT p.node_id, p.pod_uid, p.pod_name, p.pod_namespace, p.pod_ip, p.state,
+                    EXISTS(SELECT 1 FROM namespaces n
+                           WHERE n.node_id = p.node_id AND n.ns_kind = 'net'
+                             AND n.ns_inum = p.netns_inum AND n.is_host_init = 1)
+             FROM pods p
+             ORDER BY p.node_id, p.pod_uid",
         )?;
         let mut rows = s.query([])?;
         while let Some(r) = rows.next()? {
@@ -264,10 +316,21 @@ pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usi
             let pns: Option<String> = r.get(3)?;
             let pip: Option<String> = r.get(4)?;
             let state: String = r.get(5)?;
+            let dead = is_dead_state(&state);
             if let Some(ip) = normalize_ip(pip.as_deref()) {
-                known_pod_ips.insert(ip);
+                let host_network: bool = r.get(6)?;
+                let peer =
+                    (!dead && !host_network && !uid.trim().is_empty()).then(|| NetworkPeer {
+                        node_id: nid.clone(),
+                        pod_uid: uid.clone(),
+                        pod_name: pname.clone(),
+                    });
+                pod_ips
+                    .entry(ip)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(peer);
             }
-            if is_dead_state(&state) {
+            if dead {
                 continue;
             }
             let Some(name) = pname.filter(|s| !s.is_empty()) else {
@@ -309,13 +372,7 @@ pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usi
         let mut profiles: Vec<PodProfile> = Vec::with_capacity(pods.len());
         for (nid, uid, pname, pns, wstem) in pods {
             profiles.push(load_pod_profile(
-                db,
-                &nid,
-                &uid,
-                &pname,
-                &pns,
-                &wstem,
-                &known_pod_ips,
+                db, &nid, &uid, &pname, &pns, &wstem, &pod_ips,
             )?);
         }
         profiles.sort_by(|a, b| {
@@ -490,7 +547,7 @@ pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usi
             }
 
             // 3. Network differences
-            for (k, v) in &cand.net_sigs {
+            for (k, observation) in &cand.net_sigs {
                 if !baseline.net_sigs.contains_key(k) {
                     ins.execute(params![
                         full_stem,
@@ -502,19 +559,13 @@ pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usi
                         cand.pod_name,
                         "network",
                         "medium",
-                        format!("candidate_only {}: {}", k.0, v),
-                        json!({
-                            "side": "candidate_only",
-                            "kind": k.0,
-                            "key": k.1,
-                            "summary": v,
-                        })
-                        .to_string(),
+                        format!("candidate_only {}: {}", k.0, observation.summary),
+                        observation.detail("candidate_only", &k.0, &k.1),
                     ])?;
                     inserted += 1;
                 }
             }
-            for (k, v) in &baseline.net_sigs {
+            for (k, observation) in &baseline.net_sigs {
                 if !cand.net_sigs.contains_key(k) {
                     ins.execute(params![
                         full_stem,
@@ -526,14 +577,8 @@ pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usi
                         cand.pod_name,
                         "network",
                         "low",
-                        format!("baseline_only {}: {}", k.0, v),
-                        json!({
-                            "side": "baseline_only",
-                            "kind": k.0,
-                            "key": k.1,
-                            "summary": v,
-                        })
-                        .to_string(),
+                        format!("baseline_only {}: {}", k.0, observation.summary),
+                        observation.detail("baseline_only", &k.0, &k.1),
                     ])?;
                     inserted += 1;
                 }
@@ -762,6 +807,162 @@ pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usi
     Ok(inserted)
 }
 
+fn load_network_observations(
+    db: &Connection,
+    node_id: &str,
+    pod_uid: &str,
+    pod_ips: &BTreeMap<String, Option<NetworkPeer>>,
+) -> Result<NetworkObservations> {
+    let mut service_connections: BTreeMap<String, Vec<ServiceConnection>> = BTreeMap::new();
+    {
+        let mut s = db.prepare_cached(
+            "SELECT r.src_endpoint, r.relation_id, r.protocol, r.service_vip, r.dst_endpoint,
+                    p.node_id, p.pod_uid, p.pod_name
+             FROM peer_relations r JOIN pods p
+               ON p.node_id = r.dst_node_id AND p.pod_uid = r.dst_pod_uid
+             WHERE r.src_node_id = ?1 AND r.src_pod_uid = ?2
+               AND r.service_vip IS NOT NULL AND r.confidence = 'HIGH'
+               AND r.relation_kind IN ('conntrack_dnat', 'conntrack_dnat_timewait')
+             ORDER BY r.relation_id",
+        )?;
+        let mut rows = s.query(params![node_id, pod_uid])?;
+        while let Some(row) = rows.next()? {
+            service_connections
+                .entry(row.get(0)?)
+                .or_default()
+                .push(ServiceConnection {
+                    relation_id: row.get(1)?,
+                    protocol: row.get(2)?,
+                    service_endpoint: row.get(3)?,
+                    backend_endpoint: row.get(4)?,
+                    peer: NetworkPeer {
+                        node_id: row.get(5)?,
+                        pod_uid: row.get(6)?,
+                        pod_name: row.get(7)?,
+                    },
+                });
+        }
+    }
+
+    let mut net_sigs = NetworkObservations::new();
+    {
+        let mut s = db.prepare_cached(
+            "SELECT so.host_pid, sk.protocol, sk.dst_ip, sk.dst_port,
+                    sk.src_ip, sk.src_port, sk.sock_addr_be
+             FROM socket_owners so
+             JOIN sockets sk ON sk.node_id = so.node_id AND sk.sock_addr_be = so.sock_addr_be
+             WHERE so.node_id = ?1 AND so.pod_uid = ?2
+               AND sk.dst_ip IS NOT NULL AND sk.dst_port IS NOT NULL AND sk.dst_port > 0",
+        )?;
+        let mut rows = s.query(params![node_id, pod_uid])?;
+        while let Some(r) = rows.next()? {
+            let pid: i64 = r.get(0)?;
+            let proto: String = r.get(1)?;
+            let Some(ip) = normalize_ip(r.get::<_, Option<String>>(2)?.as_deref()) else {
+                continue;
+            };
+            let dp: i64 = r.get(3)?;
+            if ip.starts_with("127.") || ip == "::1" {
+                continue;
+            }
+            let endpoint = format!("{ip}:{dp}");
+            let local_ip = normalize_ip(r.get::<_, Option<String>>(4)?.as_deref());
+            let local_port: Option<i64> = r.get(5)?;
+            let local_endpoint = local_ip
+                .zip(local_port)
+                .map(|(ip, port)| format!("{ip}:{port}"));
+            // A Service IP alone does not attribute this socket. Require its local endpoint,
+            // protocol and peer endpoint to match the existing same-Pod DNAT evidence.
+            let mut matches = local_endpoint
+                .as_ref()
+                .and_then(|ep| service_connections.get(ep))
+                .into_iter()
+                .flatten()
+                .filter(|relation| {
+                    relation.protocol.eq_ignore_ascii_case(&proto)
+                        && (relation.service_endpoint == endpoint
+                            || relation.backend_endpoint == endpoint)
+                });
+            let service = matches.next().filter(|first| {
+                matches.all(|other| {
+                    first.peer == other.peer && first.service_endpoint == other.service_endpoint
+                })
+            });
+            let peer = service
+                .map(|relation| &relation.peer)
+                .or_else(|| pod_ips.get(&ip).and_then(Option::as_ref));
+            if let Some(peer) = peer {
+                if (peer.node_id == node_id && peer.pod_uid == pod_uid)
+                    || is_loopback_or_unspecified(Some(&ip))
+                {
+                    continue;
+                }
+                let Some(socket_address) = blob_to_hex(&r.get::<_, Vec<u8>>(6)?) else {
+                    continue;
+                };
+                let target =
+                    service.map_or(endpoint.as_str(), |relation| &relation.service_endpoint);
+                let protocol = proto.to_ascii_uppercase();
+                let key = format!("{protocol} {target} ({}/{})", peer.node_id, peer.pod_uid);
+                let observation = net_sigs
+                    .entry(("internal_socket".to_string(), key))
+                    .or_insert_with(|| NetworkObservation {
+                        summary: format!(
+                            "{protocol} {target} ↔ {}",
+                            peer.pod_name.as_deref().unwrap_or(&peer.pod_uid)
+                        ),
+                        internal: Some(InternalConnection {
+                            peer: peer.clone(),
+                            service_endpoint: service
+                                .map(|relation| relation.service_endpoint.clone()),
+                            sockets: BTreeMap::new(),
+                        }),
+                    });
+                if let Some(internal) = &mut observation.internal {
+                    internal.sockets.entry(socket_address).or_insert_with(|| {
+                        json!({
+                            "peer_ip": ip,
+                            "peer_port": dp,
+                            "relation_id": service.map(|relation| &relation.relation_id),
+                        })
+                    });
+                }
+            } else if !pod_ips.contains_key(&ip) {
+                net_sigs.insert(
+                    ("external_socket".to_string(), endpoint.clone()),
+                    NetworkObservation {
+                        summary: format!("pid={pid} {proto} -> {endpoint}"),
+                        internal: None,
+                    },
+                );
+            }
+        }
+    }
+    {
+        let mut s = db.prepare_cached(
+            "SELECT source_kind, method, host_header, path_or_uri, remote_endpoint
+             FROM sessions
+             WHERE node_id = ?1 AND pod_uid = ?2 AND source_kind = 'go_http_client'",
+        )?;
+        let mut rows = s.query(params![node_id, pod_uid])?;
+        while let Some(r) = rows.next()? {
+            let method: Option<String> = r.get(1)?;
+            let host: Option<String> = r.get(2)?;
+            let uri: Option<String> = r.get(3)?;
+            let rem: Option<String> = r.get(4)?;
+            let dest = host.or(uri).or(rem).unwrap_or_else(|| "-".to_string());
+            net_sigs.insert(
+                ("outbound_http_client".to_string(), dest.clone()),
+                NetworkObservation {
+                    summary: format!("{} {dest}", method.as_deref().unwrap_or("CLIENT")),
+                    internal: None,
+                },
+            );
+        }
+    }
+    Ok(net_sigs)
+}
+
 fn load_pod_profile(
     db: &Connection,
     node_id: &str,
@@ -769,7 +970,7 @@ fn load_pod_profile(
     pod_name: &str,
     pod_namespace: &str,
     workload_stem: &str,
-    known_pod_ips: &BTreeSet<String>,
+    pod_ips: &BTreeMap<String, Option<NetworkPeer>>,
 ) -> Result<PodProfile> {
     let mut score = 0usize;
     let mut procs = Vec::new();
@@ -860,51 +1061,7 @@ fn load_pod_profile(
         }
     }
 
-    let mut net_sigs: BTreeMap<(String, String), String> = BTreeMap::new();
-    {
-        let mut s = db.prepare_cached(
-            "SELECT so.host_pid, sk.protocol, sk.dst_ip, sk.dst_port
-             FROM socket_owners so
-             JOIN sockets sk ON sk.node_id = so.node_id AND sk.sock_addr_be = so.sock_addr_be
-             WHERE so.node_id = ?1 AND so.pod_uid = ?2
-               AND sk.dst_ip IS NOT NULL AND sk.dst_port IS NOT NULL AND sk.dst_port > 0",
-        )?;
-        let mut rows = s.query(params![node_id, pod_uid])?;
-        while let Some(r) = rows.next()? {
-            let pid: i64 = r.get(0)?;
-            let proto: String = r.get(1)?;
-            let dip = normalize_ip(r.get::<_, Option<String>>(2)?.as_deref());
-            let dp: i64 = r.get(3)?;
-            if let Some(ip) = dip {
-                if !ip.starts_with("127.") && ip != "::1" && !known_pod_ips.contains(&ip) {
-                    let ep = format!("{ip}:{dp}");
-                    net_sigs.insert(
-                        ("external_socket".to_string(), ep.clone()),
-                        format!("pid={pid} {proto} -> {ep}"),
-                    );
-                }
-            }
-        }
-    }
-    {
-        let mut s = db.prepare_cached(
-            "SELECT source_kind, method, host_header, path_or_uri, remote_endpoint
-             FROM sessions
-             WHERE node_id = ?1 AND pod_uid = ?2 AND source_kind = 'go_http_client'",
-        )?;
-        let mut rows = s.query(params![node_id, pod_uid])?;
-        while let Some(r) = rows.next()? {
-            let method: Option<String> = r.get(1)?;
-            let host: Option<String> = r.get(2)?;
-            let uri: Option<String> = r.get(3)?;
-            let rem: Option<String> = r.get(4)?;
-            let dest = host.or(uri).or(rem).unwrap_or_else(|| "-".to_string());
-            net_sigs.insert(
-                ("outbound_http_client".to_string(), dest.clone()),
-                format!("{} {dest}", method.as_deref().unwrap_or("CLIENT")),
-            );
-        }
-    }
+    let net_sigs = load_network_observations(db, node_id, pod_uid, pod_ips)?;
 
     let mut go_objs: GoObjectGroupMap = BTreeMap::new();
     let mut goroutine_count = 0usize;
@@ -1068,5 +1225,100 @@ mod tests {
             .unwrap();
         assert!(cats.contains(&"process".to_string()));
         assert!(cats.contains(&"drift".to_string()));
+    }
+
+    #[test]
+    fn analyze_finalization_records_internal_socket_differences_with_evidence() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA_V13).unwrap();
+        db.execute_batch(
+            "INSERT INTO analysis_runs(run_id, schema_version, tool_version, mode, started_at, finished_at, overall_status, view_state)
+             VALUES ('run', 13, '1.0', 'cluster', 't0', 't1', 'complete', 'building');
+             INSERT INTO capture_nodes(node_id, run_id, node_name, boot_id, capture_id, kernel_release, capture_policy, policy_status, overall_status, isf_path)
+             VALUES ('app', 'run', 'app', 'b1', 'c1', '6.8', 'full', 'ok', 'complete', 'k.isf'),
+                    ('db', 'run', 'db', 'b2', 'c2', '6.8', 'full', 'ok', 'complete', 'k.isf');
+             INSERT INTO pods(node_id, pod_uid, pod_name, pod_namespace, pod_ip, state, confidence) VALUES
+               ('app', 'web-a', 'web-abcdef-aaaaa', 'prod', '10.244.0.2', 'running', 'HIGH'),
+               ('app', 'web-b', 'web-abcdef-bbbbb', 'prod', '10.244.0.3', 'running', 'HIGH'),
+               ('db', 'database', 'database-0', 'prod', '10.244.1.5', 'running', 'HIGH'),
+               ('db', 'cache', 'cache-0', 'prod', '10.244.1.6', 'running', 'HIGH'),
+               ('db', 'other', 'other-0', 'prod', '10.244.1.6', 'dead', 'HIGH');
+             INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, exe_path, pod_uid) VALUES
+               ('app', 'p1', 'live', 100, 'server', '/app/server', 'web-a'),
+               ('app', 'p2', 'live', 200, 'server', '/app/server', 'web-b');
+             INSERT INTO sockets(node_id, sock_addr_be, family, protocol, state, src_ip, src_port, dst_ip, dst_port) VALUES
+               ('app', X'0000000000000001', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.2', 40100, '198.51.100.8', 443),
+               ('app', X'0000000000000002', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.3', 40200, '198.51.100.10', 443),
+               ('app', X'0000000000000003', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.3', 40300, '10.244.1.5', 5432),
+               ('app', X'0000000000000004', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.3', 40400, '10.244.1.5', 5432),
+               ('app', X'0000000000000005', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.3', 40500, '10.96.0.15', 443),
+               ('app', X'0000000000000006', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.3', 40600, '10.244.1.6', 8080),
+               ('app', X'0000000000000007', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.2', 40700, '10.244.1.5', 8080),
+               ('app', X'0000000000000008', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.3', 40800, '10.244.1.5', 8080),
+               ('app', X'0000000000000009', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.3', 40900, '10.96.0.15', 443);
+             INSERT INTO socket_owners(node_id, sock_addr_be, process_key, fd, host_pid, pod_uid)
+             SELECT node_id, sock_addr_be,
+                    IIF(src_ip = '10.244.0.2', 'p1', 'p2'), src_port,
+                    IIF(src_ip = '10.244.0.2', 100, 200), IIF(src_ip = '10.244.0.2', 'web-a', 'web-b')
+             FROM sockets;
+             INSERT INTO peer_relations(relation_id, relation_kind, tier, src_node_id, src_pod_uid, src_endpoint,
+                         dst_node_id, dst_pod_uid, dst_endpoint, service_vip, protocol, confidence)
+             VALUES ('service-relation', 'conntrack_dnat', 'tier1', 'app', 'web-b', '10.244.0.3:40500',
+                     'db', 'database', '10.244.1.5:8443', '10.96.0.15:443', 'tcp', 'HIGH');",
+        ).unwrap();
+
+        crate::writer::finalize_v13_database(
+            &db,
+            &mut crate::blob_store::BlobWriter::new(),
+            "run",
+            "t1",
+            "complete",
+            &kkrow_core::progress::Reporter::default(),
+        )
+        .unwrap();
+
+        let mut query = db.prepare(
+            "SELECT detail_json FROM replica_differences
+             WHERE diff_category = 'network' AND baseline_pod_uid = 'web-a' AND candidate_pod_uid = 'web-b'
+             ORDER BY summary",
+        ).unwrap();
+        let rows: Vec<Value> = query
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+            .collect();
+        let external_keys: Vec<_> = rows
+            .iter()
+            .filter(|row| row["kind"] == "external_socket")
+            .map(|row| row["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            external_keys,
+            ["198.51.100.8:443", "10.96.0.15:443", "198.51.100.10:443"]
+        );
+
+        let internal: Vec<_> = rows
+            .iter()
+            .filter(|row| row["kind"] == "internal_socket")
+            .collect();
+        assert_eq!(internal.len(), 2);
+        assert!(internal
+            .iter()
+            .all(|row| row["scope"] == "cluster" && row["side"] == "candidate_only"));
+        let direct = &internal
+            .iter()
+            .find(|row| row["internal"]["service_endpoint"].is_null())
+            .unwrap()["internal"];
+        assert_eq!(direct["peer"]["pod_uid"], "database");
+        assert_eq!(direct["sockets"].as_object().unwrap().len(), 2);
+        assert_eq!(direct["sockets"]["0x3"]["peer_port"], 5432);
+        assert_eq!(direct["sockets"]["0x4"]["peer_ip"], "10.244.1.5");
+        let service = &internal
+            .iter()
+            .find(|row| row["internal"]["service_endpoint"] == "10.96.0.15:443")
+            .unwrap()["internal"];
+        assert_eq!(service["peer"]["node_id"], "db");
+        assert_eq!(service["sockets"]["0x5"]["relation_id"], "service-relation");
+        assert_eq!(service["sockets"].as_object().unwrap().len(), 1);
     }
 }
