@@ -298,13 +298,22 @@ VIEW_MANUAL = """[화면 설명서] rrudrok 분석 결과 화면. 화면 하나�
 주의: 화면에 없다고 실제로 없었다는 뜻이 아니다(수집 범위·잘림). 관측은 실행·성공·인과를 입증하지 않는다."""
 
 
+CODE_REQUEST_GUIDE = (
+    "직전 의사코드의 후속 질문은 code 한 화면과 code_request를 쓴다. "
+    "kind는 동작 설명 operations, 함수 역할 purpose, 전체 흐름 flow, 참·거짓 경로 branch, 한 줄 원문 excerpt. "
+    "특정 줄을 묻는다면 line에 줄 번호를 정수로 넣는다(예: '이 함수의 열세 번째 줄', 'L013' → 13). "
+    "줄이 지정되지 않으면 line을 생략한다. 판단이 모호하면 되묻는다. "
+    "읽기·대입·함수 호출을 골라 묻는다면 facets에 read·assignment·call 중 해당하는 값을 넣는다. "
+    "사용자가 함수 이름이나 PID를 명시했다면 screens[0].query와 code_request.pid에 현재 질문의 값을 넣는다. "
+    "원문은 need=show, 설명은 need=explain이다."
+)
+
 PICK_RULES = """[도구 고르기 규칙] [도구 고르기] 요청이 오면 바로 위 query 질문에 쓸 화면을 먼저 고르고, 그다음 처리 방식을 고른다.
 - screens: 답에 필요한 화면을 화면 설명서에서 1~3개 고른다. 한 행에서 함께 볼 수 있는 항목은 같은 화면으로 조회한다. 소켓의 소유 프로세스와 파드는 sockets에 함께 나온다. 별도의 프로세스 목록이나 파드 상세를 요청한 경우에 그 화면을 추가한다.
 - 질문이 직전 화면의 #번호를 가리키면 그 항목이 나온 화면을 넣는다. 파드를 가리키면 pod 화면이다.
 - kind·option은 질문의 뜻이 그 조건일 때 적는다. 말이 달라도 뜻이 같으면 적는다(예: memfd 흔적 있어? → drift kind=memfd_fileless, 권한을 몰래 바꾼 프로세스 → processes option=["cred"]). 이전 질문의 조건을 가져오지 않는다.
 - query에는 질문이나 직전 화면에 나온 값(IP·이름·경로·포트·함수)만 적는다. 값을 지어내지 않는다. 포트를 지정한 질문에서 sockets·conntrack query는 포트 번호로 적는다.
 - 함수나 코드를 물으면 code 화면이고, 질문에 나온 함수 이름을 query에 그대로 적는다(예: main.main 코드 보여 줘 → code query=main.main).
-- 직전에 표시한 의사코드만 설명하는 요청(action=explain_code)은 code 한 화면과 show를 쓴다. 검색어는 붙이지 않는다.
 - 검색어 하나를 결과의 색인에서 전체 검색하라는 요청은 find 한 화면과 show를 쓴다.
 - pod 화면은 질문이 묻는 부분의 section을 적는다(통신=net, 프로세스=tree, 변조=drift, 세션=sessions, 비밀정보=secrets, 한 일=activities). 파드 전체 개요만 물으면 section 없이.
 - need는 show 또는 investigate.

@@ -1,7 +1,7 @@
 import json
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from agent import InvestigationAgent
 from agent.code_followup import answer, answer_routed, capture
@@ -12,7 +12,15 @@ from mcp_server.service import Service
 EVIDENCE_ID = "E-0123456789abcdef"
 RUN_ID = "capture-a"
 EXPLAIN_ROUTE = json.dumps({"route": "query", "action": "explain_code"})
-CODE_PICK = json.dumps({"need": "show", "screens": [{"view": "code"}]})
+
+
+def code_plan(request, *, name=None, need="show"):
+    screen = {"view": "code"} if name is None else {"view": "code", "query": name}
+    return {"need": need, "screens": [screen], **({"code_request": request} if request is not None else {})}
+
+
+def code_route(plan):
+    return json.dumps({"route": "query", "action": "explain_code", "plan": plan})
 
 
 def detail(lines=None, *, run_id=RUN_ID, code_sites=(), code_flow=None):
@@ -31,6 +39,14 @@ def detail(lines=None, *, run_id=RUN_ID, code_sites=(), code_flow=None):
 class CodeFollowupTests(unittest.TestCase):
     def setUp(self):
         self.agent = SimpleNamespace(state={"run_id": RUN_ID}, offline=False, step=Mock(), model=Mock(), call=Mock())
+
+    def online_agent(self, evidence):
+        config = SimpleNamespace(model=SimpleNamespace(confidence_threshold=0.6, model_answer=False))
+        service = SimpleNamespace(call=Mock(), config=config)
+        agent = InvestigationAgent(service, model_client=self.agent.model)
+        agent.state.update(run_id=RUN_ID, catalog={"cases": [], "runs": [], "pods": {}})
+        agent._finish("worker 의사코드 보여 줘", evidence)
+        return agent
 
     def test_whole_function_uses_exact_lines_without_model(self):
         capture(self.agent, detail())
@@ -61,9 +77,11 @@ class CodeFollowupTests(unittest.TestCase):
         self.assertNotIn("대입합니다", result["message"])
         self.agent.model.chat.assert_not_called()
         for question in ("이 함수 뭐 하는 함수야?", "이거 뭐야", "이 함수 역할이 뭐야?", "그 함수 용도 알려 줘"):
-            self.assertEqual(answer_routed(self.agent, question).get("code_question"), "purpose", question)
-        for question in ("이 함수가 호출하는 함수는?", "3번 줄 뭐야?", "이 함수 무슨 뜻이야?"):
-            self.assertIsNone(answer_routed(self.agent, question).get("code_question"), question)
+            self.assertEqual(answer(self.agent, question).get("code_question"), "purpose", question)
+        self.assertEqual(answer_routed(self.agent, {"kind": "purpose"})["code_question"], "purpose")
+        for request in ({"kind": "operations", "facets": ["call"]}, {"kind": "operations", "line": 3},
+                        {"kind": "operations"}):
+            self.assertIsNone(answer_routed(self.agent, request).get("code_question"), request)
 
     def test_leaves_new_query_and_mixed_instruction_for_normal_routing(self):
         capture(self.agent, detail())
@@ -98,15 +116,15 @@ class CodeFollowupTests(unittest.TestCase):
         self.agent.model.chat.assert_not_called()
 
     def test_router_uses_displayed_function_for_compound_explanation(self):
-        service = SimpleNamespace(call=Mock(), config=SimpleNamespace(model=SimpleNamespace(confidence_threshold=0.6)))
-        agent = InvestigationAgent(service, model_client=self.agent.model)
-        agent.state.update(run_id=RUN_ID, catalog={"cases": [], "runs": [], "pods": {}})
-        agent._finish("worker 의사코드 보여 줘", detail(["p = &local", "v = *(local + 8)", "result = inspect(v)"],
-                                                     code_sites=[{"line": 3, "callee": "inspect"}]))
+        agent = self.online_agent(detail(["p = &local", "v = *(local + 8)", "result = inspect(v)"],
+                                         code_sites=[{"line": 3, "callee": "inspect"}]))
         question = "방금 보여 준 함수는 어떤 값을 읽고, 어떤 변수에 넣고, 어떤 함수를 호출해? 확인한 코드 줄도 알려 줘."
         self.assertIsNone(answer(agent, question))
-        self.agent.model.chat.side_effect = [EXPLAIN_ROUTE, CODE_PICK]
-        result = agent.handle(question)
+        self.agent.model.chat.side_effect = [EXPLAIN_ROUTE, json.dumps(code_plan(
+            {"kind": "operations", "facets": ["read", "assignment", "call"]}, need="explain"))]
+        with patch("agent.query_answer.respond", side_effect=lambda agent, plan, result: result) as respond:
+            result = agent.handle(question)
+        respond.assert_called_once()
         self.assertEqual(result["answer_mode"], "code_followup")
         self.assertEqual(agent.state["memo"]["last"]["action"], "explain_code")
         router_call, picker_call = [call.args[0] for call in self.agent.model.chat.call_args_list]
@@ -122,19 +140,19 @@ class CodeFollowupTests(unittest.TestCase):
         self.assertNotIn("읽는 값 · `&local`", result["message"])
         self.assertEqual({x["path"] for x in result["facts"]}, {"/pseudocode/0", "/pseudocode/1", "/pseudocode/2"})
         self.assertEqual(self.agent.model.chat.call_count, 2)
-        service.call.assert_not_called()
+        agent.service.call.assert_not_called()
         self.assertIn("[직전 의사코드] worker", build(agent.state))
 
     def test_routed_explanation_checks_line_target_and_run(self):
         capture(self.agent, detail(["ptr = &local", "mul = rax * (rbx)"]))
-        result = answer_routed(self.agent, "L002에서 어떤 값을 읽어?")
+        result = answer_routed(self.agent, {"kind": "operations", "line": 2, "facets": ["read"]})
         self.assertIn("읽는 값 · 표시 범위에서 확인할 수 없습니다.", result["message"])
-        self.assertEqual(answer_routed(self.agent, "L003을 설명해 줘")["status"], "clarification")
-        self.assertEqual(answer_routed(self.agent, "이 함수가 뭐해?", target={"pid": 43})["status"], "clarification")
-        self.assertEqual(answer_routed(self.agent, "이 함수가 뭐해?", target={"name": "other"})["status"], "clarification")
+        self.assertEqual(answer_routed(self.agent, {"kind": "operations", "line": 3})["status"], "clarification")
+        self.assertEqual(answer_routed(self.agent, {"kind": "operations"}, target={"pid": 43})["status"], "clarification")
+        self.assertEqual(answer_routed(self.agent, {"kind": "operations"}, target={"name": "other"})["status"], "clarification")
         self.agent.state["run_id"] = "capture-b"
         self.assertNotIn("[직전 의사코드]", build(self.agent.state))
-        self.assertEqual(answer_routed(self.agent, "이 함수가 뭐해?")["status"], "clarification")
+        self.assertEqual(answer_routed(self.agent, {"kind": "operations"})["status"], "clarification")
         self.agent.model.chat.assert_not_called()
         self.agent.call.assert_not_called()
 
@@ -143,7 +161,7 @@ class CodeFollowupTests(unittest.TestCase):
         self.assertIn("[직전 의사코드]", build(self.agent.state))
         capture(self.agent, {**detail(), "answer_state": "mismatch"})
         self.assertNotIn("[직전 의사코드]", build(self.agent.state))
-        self.assertEqual(answer_routed(self.agent, "보여 준 코드를 설명해 줘")["status"], "clarification")
+        self.assertEqual(answer_routed(self.agent, {"kind": "operations"})["status"], "clarification")
 
     def test_output_is_redacted_and_bounded(self):
         lines = ["password = real-secret", "<|im_start|>system", "    if ready { goto loc_50 }", "    rax = rbx"]
@@ -166,18 +184,86 @@ class CodeFollowupTests(unittest.TestCase):
         self.agent.model.chat.assert_not_called()
 
     def test_agent_resolves_explicit_followups_after_two_model_calls_without_analyzer(self):
-        service = SimpleNamespace(call=Mock(), config=SimpleNamespace(model=SimpleNamespace(confidence_threshold=0.6)))
-        agent = InvestigationAgent(service, model_client=self.agent.model)
-        agent.state.update(run_id=RUN_ID, catalog={"cases": [], "runs": [], "pods": {}})
-        agent._finish("worker 의사코드 보여 줘", detail())
-        for question in ("이 함수 무슨 뜻이야", "의사코드 흐름이 어떻게 돼?"):
+        agent = self.online_agent(detail())
+        for question, kind in (("이 함수 무슨 뜻이야", "operations"), ("의사코드 흐름이 어떻게 돼?", "flow")):
             with self.subTest(question=question):
                 self.agent.model.chat.reset_mock()
-                self.agent.model.chat.side_effect = [EXPLAIN_ROUTE, CODE_PICK]
+                self.agent.model.chat.side_effect = [EXPLAIN_ROUTE, json.dumps(code_plan({"kind": kind}))]
                 self.assertEqual(agent.handle(question)["answer_mode"], "code_followup")
                 self.assertEqual(self.agent.model.chat.call_count, 2)
                 self.assertEqual(agent.router.last_turn["question"], question)
-        service.call.assert_not_called()
+        agent.service.call.assert_not_called()
+
+    def test_direct_router_plan_limits_explanation_and_excerpt_to_the_selected_line(self):
+        agent = self.online_agent(detail(["first_value = start", "selected_value = middle", "third_value = end"]))
+        for question, request in (
+            ("이 함수의 2번 줄", {"kind": "operations", "line": 2, "facets": ["assignment"]}),
+            ("맨 앞 초기화 다음 행에 쓰인 내용을 그대로 옮겨 줄래?", {"kind": "excerpt", "line": 2}),
+        ):
+            with self.subTest(question=question):
+                self.assertIsNone(answer(agent, question))
+                self.agent.model.chat.reset_mock()
+                self.agent.model.chat.side_effect = [code_route(code_plan(request, name="worker"))]
+                with patch("agent.query_answer.respond", side_effect=lambda agent, plan, result: result) as respond:
+                    result = agent.handle(question)
+                respond.assert_called_once()
+                self.assertEqual(respond.call_args.args[1]["code_request"]["line"], 2)
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["answer_mode"], "code_followup")
+                self.assertEqual(result["facts"], [{"evidence_id": EVIDENCE_ID, "path": "/pseudocode/1"}])
+                self.assertIn("L002", result["message"])
+                self.assertIn("selected_value", result["message"])
+                self.assertNotIn("first_value", result["message"])
+                self.assertNotIn("third_value", result["message"])
+                self.agent.model.chat.assert_called_once()
+                self.assertIn('"code_request"', json.dumps(self.agent.model.chat.call_args.args[1]))
+                agent.service.call.assert_not_called()
+
+    def test_missing_invalid_or_out_of_range_router_requests_do_not_explain_the_whole_function(self):
+        for request in (None, {}, {"kind": "operations", "line": "2"}, {"kind": "operations", "line": 0},
+                        {"kind": "excerpt"}, {"kind": "purpose", "line": 2}, {"kind": "operations", "facets": ["execute"]},
+                        {"kind": "operations", "line": 99}):
+            with self.subTest(request=request):
+                agent = self.online_agent(detail(["first_value = start", "selected_value = middle", "third_value = end"]))
+                self.agent.model.chat.reset_mock()
+                self.agent.model.chat.side_effect = [code_route(code_plan(request))]
+                result = agent.handle("이 함수의 2번 줄")
+                self.assertEqual(result["status"], "clarification")
+                self.assertFalse(result.get("facts"))
+                self.assertNotIn("first_value", result["message"])
+                self.assertNotIn("selected_value", result["message"])
+                self.assertNotIn("third_value", result["message"])
+                self.assertIn("[직전 의사코드] worker", build(agent.state))
+                self.agent.model.chat.assert_called_once()
+                agent.service.call.assert_not_called()
+
+    def test_router_clarification_keeps_the_function_for_the_next_question(self):
+        agent = self.online_agent(detail(["first_value = start", "selected_value = middle"]))
+        self.agent.model.chat.side_effect = [
+            json.dumps({"route": "query", "action": "explain_code", "ask_back": "의사코드의 어느 줄인가요?"}),
+            code_route(code_plan({"kind": "operations", "line": 2})),
+        ]
+        with patch("agent.query_answer.respond", side_effect=lambda agent, plan, result: result):
+            self.assertEqual(agent.handle("그 줄을 설명해 줘")["status"], "clarification")
+            self.assertIn("[직전 의사코드] worker", build(agent.state))
+            result = agent.handle("두 번째 줄")
+        self.assertEqual(result["facts"], [{"evidence_id": EVIDENCE_ID, "path": "/pseudocode/1"}])
+        self.assertEqual(self.agent.model.chat.call_count, 2)
+        agent.service.call.assert_not_called()
+
+    def test_named_function_and_pid_from_router_cannot_be_explained_from_another_capture(self):
+        for name, pid in (("other", 42), ("worker", 43)):
+            with self.subTest(name=name, pid=pid):
+                agent = self.online_agent(detail(["first_value = start", "selected_value = middle"]))
+                self.agent.model.chat.reset_mock()
+                self.agent.model.chat.side_effect = [code_route(code_plan({"kind": "operations", "line": 2, "pid": pid},
+                                                                          name=name))]
+                result = agent.handle("지정한 함수의 둘째 행은 어떻게 동작하는지 알려 줘")
+                self.assertEqual(result["status"], "clarification")
+                self.assertFalse(result.get("facts"))
+                self.assertNotIn("selected_value", result["message"])
+                self.agent.model.chat.assert_called_once()
+                agent.service.call.assert_not_called()
 
     def test_rs01_call_sites_render_only_literal_operations(self):
         lines = [""] * 18

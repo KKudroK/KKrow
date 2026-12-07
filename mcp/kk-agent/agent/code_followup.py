@@ -30,11 +30,8 @@ _JUMP = re.compile(r"^goto\s+(?P<target>loc_[0-9a-fA-F]+|\*.+)$")
 _CONTROL_HEADER = re.compile(r"^(?P<kind>if|while|for)\s+(?P<cond>.+)\s*\{$")
 _RETURN = re.compile(r"^return(?:\s+(?P<value>.+))?$")
 _DEREFERENCE = re.compile(r"\*\s*(?:\((?P<address>.+)\)|(?P<name>[A-Za-z_$][\w$]*))")
-_FACET_WORDS = (
-    ("읽는 값", "read", re.compile(r"읽(?:는|어|고|을|기|니|나|은)|로드|역참조")),
-    ("대입", "assignment", re.compile(r"대입|할당|저장|(?:변수|어디).{0,16}넣")),
-    ("함수 호출", "call", re.compile(r"호출|콜 사이트|call sites?", re.I)),
-)
+CODE_REQUEST_KINDS = ("operations", "purpose", "flow", "branch", "excerpt")
+CODE_FACETS = {"read": "읽는 값", "assignment": "대입", "call": "함수 호출"}
 _MAX_SOURCE_LINES = 120
 _MAX_SOURCE_BYTES = 6500
 _MAX_LINE_BYTES = 240
@@ -205,10 +202,12 @@ def capture(agent, result: dict) -> None:
     run_id = agent.state.get("run_id")
     previous = getattr(agent, "_code_followup", None)
     accepted = result.get("status") == "ok" and result.get("answer_state") != "mismatch"
-    if (previous and previous.run_id == run_id and accepted
-            and result.get("answer_mode") == "code_followup"
-            and result.get("evidence_ids") == [previous.evidence_id]):
-        return
+    if previous and previous.run_id == run_id:
+        if (accepted and result.get("answer_mode") == "code_followup"
+                and result.get("evidence_ids") == [previous.evidence_id]):
+            return
+        if result.get("status") == "clarification" and result.get("clarification_kind") == "code_followup":
+            return
     agent._code_followup = None
     memo = agent.state.setdefault("memo", empty())
     memo.pop("last_code", None)
@@ -464,28 +463,31 @@ def _response(source, body, paths):
             "message": "\n".join(rendered)}
 
 
-def answer_routed(agent, question: str, *, target=None) -> dict:
-    """Explain the displayed unit after the router selected a code follow-up."""
+def answer_routed(agent, request: dict, *, target=None) -> dict:
+    """Read selected evidence from the same unit shown to the analyst."""
     source = getattr(agent, "_code_followup", None)
     if source is None or source.run_id != agent.state.get("run_id"):
         return {"status": "clarification", "message": _NO_SOURCE}
-    actual = {"unit": source.unit_id, "name": source.name, "pid": source.pid, "node": source.node,
+    actual = {"unit": source.unit_id, "name": source.name, "process": source.process, "pid": source.pid, "node": source.node,
               "evidence_id": source.evidence_id}
     if target and any(target.get(key) is not None and target[key] != value for key, value in actual.items()):
         return {"status": "clarification", "message": "지정한 함수와 직전 의사코드가 서로 다릅니다. 설명할 함수의 의사코드를 먼저 열어 주세요."}
-    q = re.sub(r"\s+", "", question.strip().rstrip("?!.？。"))
-    line_match = _LINE.fullmatch(q)
-    selected_line = int(line_match["label"] or line_match["num"]) if line_match else None
-    if selected_line is not None and selected_line not in dict(source.lines):
+    selected_line = request.get("line")
+    lines = dict(source.lines)
+    if selected_line is not None and selected_line not in lines:
         return {"status": "clarification", "message": f"표시한 의사코드 범위에 {selected_line}번 줄이 없습니다."}
-    facets = [(label, field) for label, field, pattern in _FACET_WORDS if pattern.search(question)]
-    wants_paths = "흐름" in q or (line_match is not None and _BRANCH_REQUEST.fullmatch(line_match["request"]) is not None)
-    if selected_line is None and not facets and not wants_paths and _PURPOSE.search(_SUBJECT.sub("", q)):
+    kind = request["kind"]
+    facets = [(CODE_FACETS[field], field) for field in request.get("facets", ())]
+    wants_paths = kind in ("branch", "flow")
+    if kind == "purpose":
         result = _purpose(source)
+    elif kind == "excerpt":
+        result = _response(source, [f"- L{selected_line:03d} {_backtick(lines[selected_line])}"],
+                           [f"/pseudocode/{selected_line - 1}"])
     elif facets:
         result = _describe_facets(source, facets, selected_line=selected_line, wants_paths=wants_paths)
     else:
-        result = _describe(source, selected_line=selected_line, wants_paths=wants_paths, flow="흐름" in q)
+        result = _describe(source, selected_line=selected_line, wants_paths=wants_paths, flow=kind == "flow")
     # The routed result still passes through the existing answer node.
     result.pop("answer_node", None)
     return result
@@ -518,7 +520,7 @@ def _describe_facets(source, facets, *, selected_line, wants_paths):
 
 
 def answer(agent, question: str) -> dict | None:
-    """Handle explicit immediate references without invoking rrudrok or CodeAct."""
+    """Recognize explicit follow-up phrases when running without a model."""
     q = re.sub(r"\s+", "", question.strip().rstrip("?!.？。"))
     selected_line = None
     wants_paths = False
@@ -540,11 +542,11 @@ def answer(agent, question: str) -> dict | None:
         return {"status": "clarification", "message": _NO_SOURCE}
     if purpose:
         return _purpose(source)
-    return _describe(source, selected_line=selected_line, wants_paths=wants_paths, flow="흐름" in q)
+    return _describe(source, selected_line=selected_line, wants_paths=wants_paths, flow="흐름" in q, trace_line=True)
 
 
-def _describe(source, *, selected_line, wants_paths, flow):
-    if (wants_paths or selected_line is not None) and (branch := _branch_answer(source, selected_line)):
+def _describe(source, *, selected_line, wants_paths, flow, trace_line=False):
+    if (wants_paths or (trace_line and selected_line is not None)) and (branch := _branch_answer(source, selected_line)):
         return _response(source, *branch)
 
     if selected_line is not None:

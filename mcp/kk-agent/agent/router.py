@@ -11,7 +11,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from .manual import PLAN_SCREENS, POD_SECTIONS, ROUTE_MANUAL, VIEWS
+from .manual import CODE_REQUEST_GUIDE, PLAN_SCREENS, POD_SECTIONS, ROUTE_MANUAL, VIEWS
 
 ROUTES = ("server", "analyze", "query", "report")
 TOOLS = {
@@ -361,7 +361,7 @@ class RouteDecision:
             "mentions": {"type": "object", "additionalProperties": False,
                          "properties": {k: {"type": "string", "minLength": 1, "maxLength": 80} for k in _MENTIONS}},
             "ask_back": {"type": ["string", "null"]},
-            "plan": {"anyOf": [query_schema(combined=True), {"type": "null"}]},
+            "plan": {"anyOf": [query_schema(combined=True, has_code=has_code), {"type": "null"}]},
         }
         required = list(_FIELD_ORDER)
         schema = {"type": "object", "additionalProperties": False, "required": required,
@@ -471,7 +471,7 @@ _PLAN_GUIDE = (
     "캐시도 요청하면 files option에 cached를 함께 넣는다.\n"
     "- 어떤 주소에 접속·연결한 프로세스를 물으면 sockets(query=그 주소)와 activities(kind 없이 query=그 주소)를 "
     "함께 쓴다. 연결만 있고 데이터가 없으면 sockets에만 남는다.\n"
-    "- 설명할 직전 의사코드는 code 화면과 explain을 쓴다.\n"
+    + "- " + CODE_REQUEST_GUIDE + "\n"
     "- 조회 근거나 대상이 모호하면 ask_back을 쓰거나, 맞는 화면을 확정하기 어려우면 plan=null로 둔다.\n"
     + PLAN_SCREENS + "\n"
     "pod section: " + ",".join(POD_SECTIONS) + ". 예: 통신=net, 프로세스=tree.\n"
@@ -533,7 +533,8 @@ _EXAMPLES = (
     ("지금 본 함수에서 값이 어디에 대입되는지와 호출 줄을 설명해 줘",
      "[직전 의사코드] worker · PID 42 · n1 [E-aaaaaaaaaaaaaaaa]",
      _answer("직전 worker 함수의 대입과 호출 설명", "project", "query", action="explain_code",
-             plan={"screens": [{"view": "code"}], "need": "explain"})),
+             plan={"screens": [{"view": "code"}], "need": "explain",
+                   "code_request": {"kind": "operations", "facets": ["assignment", "call"]}})),
     ("192.0.2.17로 자료가 유출된 근거가 있어?", None,
      _answer("같은 목적지의 연결, HTTP 요청, 전송 확인", "project", "query",
              plan={"screens": [{"view": "conntrack", "query": "192.0.2.17"}, {"view": "sessions"},

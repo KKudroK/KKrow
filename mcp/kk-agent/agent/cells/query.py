@@ -7,7 +7,7 @@ import re
 
 from mcp_server.rrudrok_cli import COMMANDS, GLOBAL_FILTERS, OPTIONS, OPTION_LIMIT
 
-from ..manual import (KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OLD_VERBS, OPTION_STEMS, OPTION_WORDS, PICK_RULES,
+from ..manual import (CODE_REQUEST_GUIDE, KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OLD_VERBS, OPTION_STEMS, OPTION_WORDS, PICK_RULES,
                       POD_SECTIONS, QUERY_VIEWS, RELATED_QUERIES, REMOVED_SCREENS, SELECTORS, VIEW_MANUAL, VIEW_WORDS,
                       VIEWS)
 from ..router import NO_VIEW, RouteDecision
@@ -28,7 +28,7 @@ _ALL_KINDS = sorted({kind for kinds in KINDS.values() for kind in kinds})
 _ALL_OPTIONS = sorted({option for options in OPTIONS.values() for option in options})
 
 
-def schema(*, combined=True) -> dict:
+def schema(*, combined=True, has_code=True) -> dict:
     screen = {"type": "object", "additionalProperties": False, "required": ["view"],
               "properties": {"view": {"type": "string", "enum": list(VIEWS)},
                              "kind": {"type": "string", "enum": _ALL_KINDS},
@@ -46,6 +46,15 @@ def schema(*, combined=True) -> dict:
         properties["intent"] = {"type": "string", "enum": list(_READ_INTENTS)}
         properties["ask"] = {"type": "string", "enum": list(ASKS)}
         properties["compare"] = {"type": "string", "minLength": 1, "maxLength": 96}
+        if has_code:
+            from ..code_followup import CODE_FACETS, CODE_REQUEST_KINDS
+            properties["code_request"] = {"type": "object", "additionalProperties": False, "required": ["kind"],
+                                          "properties": {
+                                              "kind": {"type": "string", "enum": list(CODE_REQUEST_KINDS)},
+                                              "line": {"type": "integer", "minimum": 1, "maximum": 99999},
+                                              "pid": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+                                              "facets": {"type": "array", "maxItems": len(CODE_FACETS),
+                                                         "items": {"type": "string", "enum": list(CODE_FACETS)}}}}
     return {"type": "object", "additionalProperties": False, "required": ["screens", "need"],
             "properties": properties}
 
@@ -91,7 +100,7 @@ def _screen(item) -> dict:
 
 def _parse_plan(value, *, combined) -> dict:
     required = {"need", "screens"}
-    allowed = required | ({"intent", "ask", "compare"} if combined else set())
+    allowed = required | ({"intent", "ask", "compare", "code_request"} if combined else set())
     if not isinstance(value, dict) or not required <= value.keys() <= allowed:
         raise ValueError("Unexpected plan fields")
     if value["need"] not in (_UNIFIED_NEEDS if combined else NEEDS):
@@ -118,10 +127,34 @@ def _parse_plan(value, *, combined) -> dict:
         if not isinstance(value["compare"], str) or not _COMPARE_NAME.fullmatch(value["compare"]):
             raise ValueError("Invalid comparison run")
         plan["compare"] = value["compare"]
+    if "code_request" in value:
+        if [s["view"] for s in screens] != ["code"] or need not in (SHOW, EXPLAIN) or "compare" in value:
+            raise ValueError("Code follow-up must select one code screen")
+        plan["code_request"] = _parse_code_request(value["code_request"])
     if not combined and need == INVESTIGATE and len(screens) < 2:
         # One command has nothing to follow or combine: show it as it is.
         plan.update(need=SHOW, mode="fixed", asked=INVESTIGATE)
     return plan
+
+
+def _parse_code_request(value) -> dict:
+    from ..code_followup import CODE_FACETS, CODE_REQUEST_KINDS
+
+    if (not isinstance(value, dict) or value.get("kind") not in CODE_REQUEST_KINDS
+            or value.keys() - {"kind", "line", "pid", "facets"}):
+        raise ValueError("Invalid code request")
+    for field, maximum in (("line", 99999), ("pid", 2147483647)):
+        if field in value and (type(value[field]) is not int or not 1 <= value[field] <= maximum):
+            raise ValueError("Invalid code selector")
+    facets = value.get("facets", [])
+    if (not isinstance(facets, list) or len(facets) > len(CODE_FACETS)
+            or any(not isinstance(field, str) or field not in CODE_FACETS for field in facets)):
+        raise ValueError("Invalid code facets")
+    kind = value["kind"]
+    if ((kind == "purpose" and ("line" in value or facets)) or
+            (kind == "excerpt" and ("line" not in value or facets))):
+        raise ValueError("Invalid selection for the code request")
+    return {**value, "facets": list(dict.fromkeys(facets))}
 
 
 def parse_plan(raw: str, *, combined=False) -> dict:
@@ -636,16 +669,15 @@ def request(state: dict, matched=None, *, scope=None, explain_code=False, combin
     if matched:
         lines.append("[이름 확인] " + ", ".join(clean(m, 80) for m in list(matched)[:3]))
     if explain_code:
-        need = EXPLAIN if combined else SHOW
-        lines.append(f"[처리 의도] 직전 의사코드 설명. code 한 화면과 need={need}를 선택한다.")
+        lines.append("[처리 의도] " + CODE_REQUEST_GUIDE)
     return "\n".join(lines)
 
 
-def pick(model, base_messages: list[dict], request_text: str, *, combined=False) -> dict:
+def pick(model, base_messages: list[dict], request_text: str, *, combined=False, explain_code=False) -> dict:
     """Resolve a deferred plan with the full manual and confirmed scope."""
     manual = VIEW_MANUAL if combined else VIEW_MANUAL + "\n" + PICK_RULES
     messages = [*base_messages, {"role": "user", "content": request_text + "\n" + manual}]
-    return parse_plan(model.chat(messages, schema(combined=combined)), combined=combined)
+    return parse_plan(model.chat(messages, schema(combined=combined, has_code=explain_code)), combined=combined)
 
 
 def _base_messages(agent) -> list[dict]:
@@ -671,24 +703,27 @@ def _record(agent, decision, mode, view, filters):
         target.mode, target.view, target.filters = mode, view, dict(filters)
 
 
-def _explain_displayed_code(agent, decision, question, plan):
+def _explain_displayed_code(agent, decision, plan):
     from .. import code_followup
-    from .query_fixed import explicit_pids
 
-    if plan["need"] not in {SHOW, EXPLAIN} or [screen["view"] for screen in plan["screens"]] != ["code"]:
-        return {"status": "clarification", "message": "직전 의사코드를 설명할지, 다른 결과를 조회할지 알려 주세요."}
+    request = plan.get("code_request")
+    if request is None:
+        return {"status": "clarification", "message": "직전 의사코드의 어느 줄이나 어떤 동작을 볼까요?"}
     target = dict((getattr(agent, "targets", None) or {}).get("code_unit") or {})
     if decision.refs and not target:
         return {"status": "clarification", "message": "가리킨 항목에 함수 의사코드가 없습니다. 설명할 함수를 선택해 주세요."}
-    pids = explicit_pids(question)
-    if len(pids) > 1 or pids and target.get("pid") is not None and target["pid"] not in pids:
+    pid = request.get("pid")
+    if pid is not None and target.get("pid") not in (None, pid):
         return {"status": "clarification", "message": "설명할 함수의 PID를 하나 지정해 주세요."}
-    if pids:
-        target["pid"] = next(iter(pids))
-    if name := function_name(question):
+    if pid is not None:
+        target["pid"] = pid
+    screen = plan["screens"][0]
+    if name := screen.get("query"):
         target["name"] = name
+    if process := screen.get("process_comm"):
+        target["process"] = process
     _record(agent, decision, "fixed", "code", {})
-    return code_followup.answer_routed(agent, question, target=target)
+    return code_followup.answer_routed(agent, request, target=target)
 
 
 def _read_follow_up(agent, original_run, request):
@@ -773,8 +808,11 @@ def run(agent, decision):
             _, scope = pod_scope(agent)
             instruction = request(agent.state, matched, scope=scope, explain_code=decision.action == "explain_code",
                                   combined=True)
-            plan = pick(agent.model, _base_messages(agent), instruction, combined=True)
+            plan = pick(agent.model, _base_messages(agent), instruction, combined=True,
+                        explain_code=decision.action == "explain_code")
         if decision.action != "explain_code":
+            if "code_request" in plan:
+                raise ValueError("Code follow-up action required")
             if plan.get("intent") == "deleted_files" and not any(s["view"] == "files" for s in plan["screens"]):
                 plan.pop("intent")  # 12-03 EC2: intent=deleted_files next to an activities-only plan
             memo_last = (agent.state.get("memo") or {}).get("last") or {}
@@ -799,12 +837,17 @@ def run(agent, decision):
                     plan.update(need=SHOW, mode="fixed")
     except (ValueError, TypeError, KeyError):
         agent.query_plan = {"screens": [], "invalid": True}
+        if decision.action == "explain_code":
+            return {"status": "clarification", "clarification_kind": "code_followup",
+                    "message": "의사코드에서 확인할 줄이나 동작을 다시 지정해 주세요."}
         return {"status": "clarification", "message": "조회할 화면을 정하지 못했습니다. 확인할 대상이나 결과를 지정해 주세요."}
     agent.query_plan = plan
     if not agent.state["run_id"]:
         return agent.need_run()
     if decision.action == "explain_code":
-        result = _explain_displayed_code(agent, decision, question, plan)
+        result = _explain_displayed_code(agent, decision, plan)
+        if result.get("status") == "clarification":
+            return dict(result, clarification_kind="code_followup")
         if result.get("code_question") == "purpose":
             return result  # the answer node interprets the function from its calls and strings
         # Older show plans retain the checked deterministic explanation of the cited operation.
