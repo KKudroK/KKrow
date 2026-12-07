@@ -69,11 +69,12 @@ _PIXELS = {
 FALLBACK_MASCOT = tuple("".join(_PIXELS[cell] for cell in row) + "\x1b[0m" for row in (
     "abcdccccccdcba", "efghgggggghgfe", "efghgiggighgfe", "efgjggggggjgfe", "kleelllllleelk",
 ))
+# Widen the body symmetrically on macOS, keeping each eye and cheek at one cell.
+MAC_MASCOT_COLUMNS = (0, 1, 1, 2, 3, 3, 4, 5, 6, 6, 7, 7, 8, 9, 10, 10, 11, 12, 12, 13)
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _MCP_DISCONNECT = re.compile(r"Local MCP (?:transport (?:is )?closed|request timed out or disconnected)")
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-MAX_BLOCK_WIDTH = 132
 BADGES = {
     "ok": ("answer", "ANSWER"), "clarification": ("clarify", "CLARIFY"),
     "approval_required": ("clarify", "APPROVAL"), "error": ("error", "ERROR"),
@@ -206,7 +207,7 @@ def _mascot_rows(banner):
 
 def welcome_lines(cols, *, debug, version="1.0.1", mascot=FALLBACK_MASCOT, offline=False, stdio=True,
                   mcp_connected=True):
-    width = max(4, min(MAX_BLOCK_WIDTH, cols - 4))
+    width = max(4, cols - 4)
     inside = width - 2
     mode = [("class:amber", "● DEBUG MODE"), ("class:secondary", "  Randomized mock replies · EC2 disabled")]
     if not debug:
@@ -229,6 +230,10 @@ def welcome_lines(cols, *, debug, version="1.0.1", mascot=FALLBACK_MASCOT, offli
     art = [[(color.replace("bg:ansidefault", "").replace("bg:default", "").strip(), text)
             for color, text in to_formatted_text(ANSI(row))] for row in mascot]
     art_width = max(map(_width, art))
+    mac_width = len(MAC_MASCOT_COLUMNS)
+    if sys.platform == "darwin" and inside >= mac_width + 2 and tuple(mascot) == FALLBACK_MASCOT:
+        art = [[row[col] for col in MAC_MASCOT_COLUMNS] for row in art]
+        art_width = mac_width
     stacked = inside - art_width < 30
     column = 2 if stacked else art_width + 4
     details = [row for line in info for row in _wrapped(line, inside - column - 1)]
@@ -343,7 +348,7 @@ def copy_to_clipboard(text: str, output=None) -> str | None:
 
 
 def _question_rows(text, timestamp, cols):
-    width = max(0, min(MAX_BLOCK_WIDTH, cols - 4))
+    width = max(0, cols - 4)
     prompt = "┃  ❯ "[:width]
     prefix_width = 2 + len(prompt)
     room = width - len(prompt)
@@ -686,7 +691,7 @@ class Transcript(UIControl):
         for message in self.messages[self.laid_out:]:
             if message.role == "user":
                 if self.laid_out:
-                    divider_width = max(0, min(MAX_BLOCK_WIDTH, width - 4))
+                    divider_width = max(0, width - 4)
                     self._append_plain_rows([[("class:rule", "  " + "─" * divider_width)], []])
                 for line, meta in _question_rows(message.text, message.timestamp, width):
                     self.rows.append(line)
@@ -1260,7 +1265,7 @@ class ChatScreen:
         scrolled = " ↓ Scrolled up · Wheel/Ctrl+End to jump to latest "
         return HSplit([
             bar(self._header, "class:header"),
-            window(self.transcript, height=Dimension(min=1, weight=1), always_hide_cursor=True,
+            window(self.transcript, height=Dimension(min=1, weight=1), char=" ", always_hide_cursor=True,
                    ignore_content_width=True, ignore_content_height=True,
                    right_margins=[self.scrollbar]),
             ConditionalContainer(bar(lambda: _sides([], [("class:scrolled", scrolled)],

@@ -50,16 +50,24 @@ class RenderTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[3] / "crates/kkrow-cli/assets/kkrow_mascot_compact.json"
         asset = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(list(tui.FALLBACK_MASCOT), asset)
-        hero = tui.welcome_lines(100, debug=True)
-        for row, original in zip(hero[2:7], asset, strict=True):
-            cells = [(color, char) for color, value in row for char in value]
-            source = to_formatted_text(ANSI(original))
-            pixels = cells[5:5 + len(source)]  # Two outer spaces, border, two inner spaces.
-            for (color, char), (ansi, expected_char) in zip(pixels, source, strict=True):
-                expected = tui.THEME.get_attrs_for_style_str("class:card " + ansi)
-                background = "0F1724" if expected.bgcolor in ("ansidefault", "default") else expected.bgcolor
-                actual = tui.THEME.get_attrs_for_style_str(color)
-                self.assertEqual((char, actual.color, actual.bgcolor), (expected_char, expected.color, background))
+        compact = range(14)
+        wide = (0, 1, 1, 2, 3, 3, 4, 5, 6, 6, 7, 7, 8, 9, 10, 10, 11, 12, 12, 13)
+        for platform, columns, sample in (("win32", 100, compact), ("linux", 100, compact),
+                                           ("darwin", 100, wide), ("darwin", 24, compact)):
+            with self.subTest(platform=platform, columns=columns), patch.object(tui.sys, "platform", platform):
+                hero = tui.welcome_lines(columns, debug=True, mascot=asset)
+                for row, original in zip(hero[2:7], asset, strict=True):
+                    cells = [(color, char) for color, value in row for char in value]
+                    source = to_formatted_text(ANSI(original))
+                    pixels = cells[5:5 + len(sample)]  # Two outer spaces, border, two inner spaces.
+                    for (color, char), index in zip(pixels, sample, strict=True):
+                        ansi, expected_char = source[index]
+                        expected = tui.THEME.get_attrs_for_style_str("class:card " + ansi)
+                        background = "0F1724" if expected.bgcolor in ("ansidefault", "default") else expected.bgcolor
+                        actual = tui.THEME.get_attrs_for_style_str(color)
+                        self.assertEqual((char, actual.color, actual.bgcolor), (expected_char, expected.color, background))
+                if columns == 100:
+                    self.assertEqual(plain(hero[2]).index("kkrow"), 7 + len(sample))
 
     def test_mascot_environment_and_invalid_fallback(self):
         with patch.dict(os.environ, KKROW_MASCOT_JSON=json.dumps(["★"] * 5)):
@@ -69,11 +77,11 @@ class RenderTests(unittest.TestCase):
                 self.assertEqual(tui._mascot_rows(""), tui.FALLBACK_MASCOT)
 
     def test_hero_reflows_and_balances_every_border(self):
-        for width in (24, 40, 64, 80, 101, 160):
+        for width in (24, 40, 64, 80, 101, 136, 137, 160, 192):
             card = tui.welcome_lines(width, debug=True, version="2.0")
             lines = list(map(plain, card))
             with self.subTest(width=width):
-                self.assertEqual({tui.display_width(row) for row in lines}, {2 + min(132, width - 4)})
+                self.assertEqual({tui.display_width(row) for row in lines}, {width - 2})
                 self.assertTrue(lines[0].endswith("╮"))
                 self.assertTrue(lines[-1].endswith("╯"))
                 self.assertTrue(all(row.endswith("│") for row in lines[1:-1]))
@@ -127,7 +135,7 @@ class RenderTests(unittest.TestCase):
         transcript = tui.Transcript(session)
         transcript.messages.extend([tui.Message("user", "첫 질문"), tui.Message("assistant", "답변"),
                                     tui.Message("user", "다음 질문")])
-        for cols, block_width in [(116, 112), (160, 132)]:
+        for cols, block_width in [(80, 76), (136, 132), (137, 133), (160, 156), (192, 188)]:
             with self.subTest(cols=cols):
                 content = transcript.create_content(cols, 40)
                 rows = [plain(content.get_line(i)) for i in range(content.line_count)]
@@ -529,7 +537,8 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.pipe.send_text(f"\x1b[<0;96;{row}M\x1b[<0;96;{row}m")
         await self.until(lambda: view.top == expected and track().startswith("│") and track().endswith("│"))
         self.pipe.send_text(f"\x1b[<0;96;{1 + view.height}M\x1b[<0;96;{1 + view.height}m")
-        await self.until(lambda: view.top is None and track().endswith("┃") and "row 79" in self.screen())
+        await self.until(lambda: view.top is None and track().endswith("┃")
+                         and "row 79" in self.screen() and "Scrolled up" not in self.screen())
         # Grab directly on the bottom thumb: must NOT snap-jump on press, and dragging smoothly tracks cursor.
         thumb_bot = max(1, view.height ** 2 // (view.height + view.last_top))
         grab_row = 1 + view.height - max(1, thumb_bot // 2)
@@ -563,6 +572,55 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.ui.app.invalidate()
         await self.until(lambda: view.last_top == 0 and view.width == 96)
         self.assertEqual(self.screen().splitlines()[1][-1], " ")
+
+    async def test_transcript_reflows_to_panel_width_with_and_without_scrollbar(self):
+        await self.start()
+        view = self.ui.transcript
+        clock = "21:17:53"
+        view.messages.extend([
+            tui.Message("user", "첫 질문", timestamp=clock),
+            tui.Message("assistant", "한글 답변 " * 30 + "english-end"),
+            tui.Message("user", "다음 질문"),
+        ])
+        self.terminal.size = Size(rows=60, columns=80)
+        for columns in (80, 192, 96):
+            with self.subTest(columns=columns):
+                self.terminal.size = Size(rows=60, columns=columns)
+                self.ui.app.invalidate()
+                await self.until(lambda: view.width == columns and view.height > 40)
+                rows = self.screen().splitlines()
+                self.assertIn("  ╭" + "─" * (columns - 6) + "╮  ", rows)
+                self.assertIn("  " + "─" * (columns - 4) + "  ", rows)
+                self.assertTrue(next(row for row in rows if clock in row).endswith(clock + "   "))
+                self.assertIn("english-end", self.screen())
+
+        self.terminal.size = Size(rows=26, columns=192)
+        view.messages.append(tui.Message("assistant", "\n".join(f"row {i}" for i in range(60))))
+        self.ui.app.invalidate()
+        await self.until(lambda: view.last_top > 0 and view.width == 191)
+        self.pipe.send_bytes(b"\x1b[H")
+        await self.until(lambda: "MCP Interactive Shell" in self.screen())
+        self.assertEqual(self.screen().splitlines()[2][188], "╮")
+        self.assertNotEqual(self.screen().splitlines()[2][-1], " ")
+
+    async def test_transcript_paints_background_around_short_answers(self):
+        await self.start()
+        self.terminal.size = Size(rows=42, columns=192)
+        view = self.ui.transcript
+        view.messages.extend([tui.Message("user", "짧은 질문"), tui.Message("assistant", "짧은 답변")])
+        self.ui.app.invalidate()
+        await self.until(lambda: "짧은 답변" in self.screen())
+        rows = self.screen().splitlines()
+        answer_y = next(i for i, row in enumerate(rows) if "짧은 답변" in row)
+        question_y = next(i for i, row in enumerate(rows) if "짧은 질문" in row)
+        screen = self.ui.app.renderer.last_rendered_screen
+        for y in (answer_y, answer_y + 3):
+            cell = screen.data_buffer[y][165]
+            self.assertEqual(cell.char, " ")
+            self.assertNotIn("[transparent]", cell.style)
+            self.assertEqual(tui.THEME.get_attrs_for_style_str(cell.style).bgcolor, "0B111A")
+        self.assertEqual(tui.THEME.get_attrs_for_style_str(screen.data_buffer[question_y][165].style).bgcolor,
+                         "172334")
 
     async def test_composer_click_drag_and_double_click(self):
         await self.start()
@@ -651,8 +709,8 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.pipe.send_text("\x03")
         await self.until(lambda: self.ui.buffer.text == "")
         self.pipe.send_text("하나\x1b\r둘\n셋")
-        await self.until(lambda: self.ui.buffer.text == "하나\n둘\n셋")
-        self.assertIn("셋", self.screen().splitlines()[-3])
+        await self.until(lambda: self.ui.buffer.text == "하나\n둘\n셋"
+                         and "셋" in self.screen().splitlines()[-3])
         self.pipe.send_text("\r")
         await self.until(lambda: self.ui.turns == 3 and not self.ui.busy)
         self.pipe.send_bytes(b"\x1b[A")
