@@ -10,9 +10,32 @@ pub struct HostInterface {
     pub addresses: Vec<(IpAddr, u64)>,
 }
 
+const MAX_DEVICES: usize = 4096;
+const MAX_ADDRESSES: usize = 1024;
+
+// An unseen link beyond the cap proves at least one omission. A list ending
+// exactly at the cap (including a cycle back to a visited link) does not.
+fn visit_link(
+    link: u64,
+    head: u64,
+    seen: &mut HashSet<u64>,
+    limit: usize,
+    omitted: &mut usize,
+) -> bool {
+    if link == head || !is_kvaddr(link) || !seen.insert(link) {
+        return false;
+    }
+    if seen.len() > limit {
+        *omitted += 1;
+        return false;
+    }
+    true
+}
+
 /// Recover devices registered in the node's initial network namespace, with
-/// any IPv4 and IPv6 addresses saved on the devices themselves.
-pub fn host_interfaces(kernel: &LinuxKernel) -> Vec<HostInterface> {
+/// any IPv4 and IPv6 addresses saved on the devices themselves. The count
+/// is a lower bound on entries omitted by device and address traversal caps.
+pub fn host_interfaces(kernel: &LinuxKernel) -> (Vec<HostInterface>, usize) {
     let Some((net, namespace_offset, devices_offset, list_offset, name_offset, device_net_offset)) =
         (|| {
             let isf = &kernel.isf;
@@ -26,19 +49,20 @@ pub fn host_interfaces(kernel: &LinuxKernel) -> Vec<HostInterface> {
             ))
         })()
     else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let Ok(netns_inum) = kernel.layer.read_u32(net + namespace_offset) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     if netns_inum == 0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let head = net + devices_offset;
     let mut seen = HashSet::new();
     let mut current = kernel.layer.read_u64(head).unwrap_or(0);
     let mut interfaces = Vec::new();
-    while current != head && is_kvaddr(current) && seen.len() < 4096 && seen.insert(current) {
+    let mut omitted = 0;
+    while visit_link(current, head, &mut seen, MAX_DEVICES, &mut omitted) {
         let Some(device) = current.checked_sub(list_offset) else {
             break;
         };
@@ -52,9 +76,9 @@ pub fn host_interfaces(kernel: &LinuxKernel) -> Vec<HostInterface> {
         if name.is_empty() || name.chars().any(char::is_control) {
             continue;
         }
-        let addresses = ipv4_addresses(kernel, device)
+        let addresses = ipv4_addresses(kernel, device, &mut omitted)
             .into_iter()
-            .chain(ipv6_addresses(kernel, device))
+            .chain(ipv6_addresses(kernel, device, &mut omitted))
             .filter(|(ip, _)| !ip.is_unspecified() && !ip.is_multicast())
             .collect();
         interfaces.push(HostInterface {
@@ -64,10 +88,10 @@ pub fn host_interfaces(kernel: &LinuxKernel) -> Vec<HostInterface> {
             addresses,
         });
     }
-    interfaces
+    (interfaces, omitted)
 }
 
-fn ipv4_addresses(kernel: &LinuxKernel, device: u64) -> Vec<(IpAddr, u64)> {
+fn ipv4_addresses(kernel: &LinuxKernel, device: u64, omitted: &mut usize) -> Vec<(IpAddr, u64)> {
     let Some((ip_ptr, address_list, device_offset, local, next, owner)) = (|| {
         let isf = &kernel.isf;
         Some((
@@ -93,7 +117,7 @@ fn ipv4_addresses(kernel: &LinuxKernel, device: u64) -> Vec<(IpAddr, u64)> {
         .unwrap_or(0);
     let mut seen = HashSet::new();
     let mut addresses = Vec::new();
-    while is_kvaddr(current) && seen.len() < 1024 && seen.insert(current) {
+    while visit_link(current, 0, &mut seen, MAX_ADDRESSES, omitted) {
         if kernel.layer.read_u64(current + owner).ok() == Some(network_device) {
             if let Ok(raw) = kernel.layer.read_u32(current + local) {
                 addresses.push((Ipv4Addr::from(u32::from_be(raw)).into(), current));
@@ -104,7 +128,7 @@ fn ipv4_addresses(kernel: &LinuxKernel, device: u64) -> Vec<(IpAddr, u64)> {
     addresses
 }
 
-fn ipv6_addresses(kernel: &LinuxKernel, device: u64) -> Vec<(IpAddr, u64)> {
+fn ipv6_addresses(kernel: &LinuxKernel, device: u64, omitted: &mut usize) -> Vec<(IpAddr, u64)> {
     const DAD_FAILED_OR_TENTATIVE: u32 = 0x08 | 0x40;
     let Some((ip_ptr, address_list, device_offset, list_offset, local, owner, flags)) = (|| {
         let isf = &kernel.isf;
@@ -130,7 +154,7 @@ fn ipv6_addresses(kernel: &LinuxKernel, device: u64) -> Vec<(IpAddr, u64)> {
     let mut seen = HashSet::new();
     let mut current = kernel.layer.read_u64(head).unwrap_or(0);
     let mut addresses = Vec::new();
-    while current != head && is_kvaddr(current) && seen.len() < 1024 && seen.insert(current) {
+    while visit_link(current, head, &mut seen, MAX_ADDRESSES, omitted) {
         let Some(address) = current.checked_sub(list_offset) else {
             break;
         };

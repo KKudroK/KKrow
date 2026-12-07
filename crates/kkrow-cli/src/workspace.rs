@@ -4,6 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use kkrow_core::capture::DumpCase;
 use kkrow_core::elf_core::{
     load_container_core_manifest, load_pod_manifest_detailed, parse_strict_pod_uuid,
+    validate_elf_core_file,
 };
 use kkrow_storage::{AnalysisReader, NodeInputSpec};
 use serde::{Deserialize, Serialize};
@@ -270,9 +271,12 @@ pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
             }
         }
         for path in &spec.daemon_core_paths {
-            if !path.is_file() {
-                bail!("Daemon core does not exist: {}", path.display());
-            }
+            validate_elf_core_file(path).with_context(|| {
+                format!(
+                    "Invalid daemon core {} (expected ELF64 ET_CORE)",
+                    path.display()
+                )
+            })?;
         }
     }
     Ok(())

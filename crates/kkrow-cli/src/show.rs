@@ -293,7 +293,7 @@ pub enum ShowView {
         extents: bool,
         #[arg(
             long = "save-to",
-            help = "Extract a file standalone from analysis.db into this directory (requires --file-id)"
+            help = "Extract a file from analysis.db into this directory using --file-id or a unique exact --path"
         )]
         save_to: Option<PathBuf>,
         #[arg(long = "max-bytes", help = "Maximum byte limit when using --save-to")]
@@ -652,7 +652,7 @@ pub enum ShowView {
         #[arg(long, help = "Filter by indicator_value substring")]
         value: Option<String>,
         /// Filter by IP address scope
-        #[arg(long, value_parser = ["public", "private", "link_local", "loopback"], ignore_case = true)]
+        #[arg(long, value_parser = ["public", "private", "link_local", "loopback", "other"], ignore_case = true)]
         scope: Option<String>,
         /// Group matching observations by indicator kind and value
         #[arg(long)]
@@ -1173,7 +1173,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
             if let Some(dest) = save_to {
                 if file_id.is_none() && path.is_none() {
                     return Err(StructuredCliError::invalid_argument(
-                        "--save-to requires --file-id <FILE_ID> or --path <SUBSTR>",
+                        "--save-to requires --file-id or a unique exact --path",
                         Some("List files first with `kkrow show files --json` to obtain file_id or path.".into()),
                     ));
                 }

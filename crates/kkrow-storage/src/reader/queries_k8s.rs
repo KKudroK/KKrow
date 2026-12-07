@@ -1117,7 +1117,7 @@ impl AnalysisReader {
                 continue;
             }
             if !filter.target_only
-                && (temporal_state.is_none() || temporal_state == Some("in_progress"))
+                && temporal_state.is_none_or(|state| state.eq_ignore_ascii_case("in_progress"))
             {
                 entries.push((
                     2,
@@ -1184,7 +1184,11 @@ impl AnalysisReader {
             ));
         }
 
-        if include_log && filter.pod.is_none() && !filter.target_only {
+        if include_log
+            && filter.pod.is_none()
+            && !filter.target_only
+            && temporal_state.is_none_or(|state| state.eq_ignore_ascii_case("retained"))
+        {
             let logs = self
                 .kernel_log(
                     &QueryFilter {

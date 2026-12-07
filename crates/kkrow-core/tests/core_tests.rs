@@ -1,4 +1,6 @@
-use kkrow_core::elf_core::{extract_pod_uid_from_cgroup, load_pod_manifest_detailed, ElfCore};
+use kkrow_core::elf_core::{
+    extract_pod_uid_from_cgroup, load_pod_manifest_detailed, validate_elf_core_file, ElfCore,
+};
 use kkrow_core::elf_image::safe_text;
 use serde_json::json;
 use std::fs;
@@ -22,6 +24,58 @@ fn isf_preserves_unsigned_64_bit_enum_constants() {
 
 struct TempDir {
     path: PathBuf,
+}
+
+#[test]
+fn explicit_core_validation_checks_type_and_all_declared_ranges() {
+    let dir = TempDir::new("validate_core");
+    let path = dir.path.join("daemon.core");
+    assert!(validate_elf_core_file(&path).is_err());
+    assert!(validate_elf_core_file(&dir.path).is_err());
+    let mut core = vec![0u8; 121];
+    core[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    core[16] = 4; // ET_CORE
+    core[18] = 62;
+    core[20] = 1;
+    core[32] = 64;
+    core[52] = 64;
+    core[54] = 56;
+    core[56] = 1;
+    core[64] = 1; // One PT_LOAD with one byte at file offset 120
+    core[72] = 120;
+    core[96] = 1;
+    core[104] = 1;
+    let validate = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        validate_elf_core_file(&path)
+    };
+    validate(&core).unwrap();
+    for len in [0, 4, 63, 64, 119, 120] {
+        assert!(validate(&core[..len]).is_err(), "length {len}");
+    }
+    for (offset, byte) in [(0, 0), (4, 1), (5, 2), (16, 2), (16, 3), (32, 1), (54, 1)] {
+        let mut invalid = core.clone();
+        invalid[offset] = byte;
+        assert!(validate(&invalid).is_err(), "offset {offset}, byte {byte}");
+    }
+    // Extended program-header count is stored in the first section header.
+    core.resize(192, 0);
+    core[40] = 128;
+    core[56..58].copy_from_slice(&0xffffu16.to_le_bytes());
+    core[58] = 64;
+    core[60] = 1;
+    core[128 + 44] = 1;
+    validate(&core).unwrap();
+    assert!(validate(&core[..191]).is_err());
+    core[60] = 2;
+    assert!(validate(&core).is_err());
+    core.resize(256, 0);
+    core[192 + 4] = 3; // SHT_STRTAB with missing bytes after the headers
+    core[192 + 24..192 + 32].copy_from_slice(&256u64.to_le_bytes());
+    core[192 + 32] = 16;
+    assert!(validate(&core).is_err());
+    core[192 + 4] = 8; // SHT_NOBITS occupies no file space
+    validate(&core).unwrap();
 }
 
 #[test]
