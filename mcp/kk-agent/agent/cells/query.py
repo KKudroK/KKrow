@@ -10,13 +10,15 @@ from mcp_server.rrudrok_cli import COMMANDS, GLOBAL_FILTERS, OPTIONS, OPTION_LIM
 from ..manual import (CODE_REQUEST_GUIDE, KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OLD_VERBS, OPTION_STEMS, OPTION_WORDS, PICK_RULES,
                       POD_SECTIONS, QUERY_VIEWS, RELATED_QUERIES, REMOVED_SCREENS, SELECTORS, VIEW_MANUAL, VIEW_WORDS,
                       VIEWS)
-from ..router import NO_VIEW, RouteDecision
+from ..router import GROUNDING_GUIDE, NO_VIEW, RouteDecision
 from .lookup import comm_prefix, process_selectors
 
 SHOW, INVESTIGATE = NEEDS
 EXPLAIN = "explain"
 _UNIFIED_NEEDS = (SHOW, EXPLAIN, INVESTIGATE)
-_READ_INTENTS = ("network_delivery", "deleted_files")
+_CHECKED_INTENTS = ("provenance", "process_purpose", "incident_assessment", "indicator_inventory")
+_SUBJECT_INTENTS = ("provenance", "process_purpose", "process_memory")
+_READ_INTENTS = ("network_delivery", "deleted_files", "process_memory", *_CHECKED_INTENTS)
 # What the question asks of the rows: whether any exist, how many, or the rows
 # themselves. The model says it; the answer's first line is written from it.
 ASKS = ("exists", "count", "list")
@@ -40,12 +42,16 @@ def schema(*, combined=True, has_code=True) -> dict:
                              "comm": {"type": "string", "minLength": 1, "maxLength": 64},
                              "exclude_namespace": {"type": "array", "items": {"type": "string", "minLength": 1,
                                                                               "maxLength": 63}}}}
-    properties = {"screens": {"type": "array", "minItems": 1, "maxItems": MAX_SCREENS, "items": screen},
+    properties = {"screens": {"type": "array", "minItems": 0 if combined else 1, "maxItems": MAX_SCREENS, "items": screen},
                   "need": {"type": "string", "enum": list(_UNIFIED_NEEDS if combined else NEEDS)}}
     if combined:
         properties["intent"] = {"type": "string", "enum": list(_READ_INTENTS)}
         properties["ask"] = {"type": "string", "enum": list(ASKS)}
         properties["compare"] = {"type": "string", "minLength": 1, "maxLength": 96}
+        properties["basis"] = {"type": "string", "enum": ["previous", "current"]}
+        properties["process_pid"] = {"type": "integer", "minimum": 1, "maximum": 2147483647}
+        properties["process_name"] = {"type": "string", "minLength": 1, "maxLength": 64}
+        properties["memory_output"] = {"type": "string", "enum": ["count", "preview"]}
         if has_code:
             from ..code_followup import CODE_FACETS, CODE_REQUEST_KINDS
             properties["code_request"] = {"type": "object", "additionalProperties": False, "required": ["kind"],
@@ -100,14 +106,17 @@ def _screen(item) -> dict:
 
 def _parse_plan(value, *, combined) -> dict:
     required = {"need", "screens"}
-    allowed = required | ({"intent", "ask", "compare", "code_request"} if combined else set())
+    allowed = required | ({"intent", "ask", "compare", "code_request", "basis", "process_pid", "process_name",
+                           "memory_output"} if combined else set())
     if not isinstance(value, dict) or not required <= value.keys() <= allowed:
         raise ValueError("Unexpected plan fields")
     if value["need"] not in (_UNIFIED_NEEDS if combined else NEEDS):
         raise ValueError("Invalid need")
     if "intent" in value and value["intent"] not in _READ_INTENTS:
         raise ValueError("Invalid read intent")
-    if not isinstance(value["screens"], list) or not 1 <= len(value["screens"]) <= MAX_SCREENS:
+    intent = value.get("intent")
+    minimum = 0 if intent in _SUBJECT_INTENTS or intent == "incident_assessment" else 1
+    if not isinstance(value["screens"], list) or not minimum <= len(value["screens"]) <= MAX_SCREENS:
         raise ValueError("Invalid screens")
     screens = []
     for item in value["screens"]:
@@ -118,17 +127,34 @@ def _parse_plan(value, *, combined) -> dict:
     mode = "fixed" if need == SHOW else "evidence" if combined else "codeact"
     plan = {"need": need, "mode": mode, "screens": screens}
     if "intent" in value:
-        plan["intent"] = value["intent"]
+        plan["intent"] = intent
+    if set(value) & {"basis", "process_pid", "process_name"}:
+        if intent not in _SUBJECT_INTENTS:
+            raise ValueError("Subject selection is outside this intent")
+        if "basis" in value and value["basis"] not in ("previous", "current"):
+            raise ValueError("Invalid subject basis")
+        if "process_pid" in value and (type(value["process_pid"]) is not int or not 1 <= value["process_pid"] <= 2147483647):
+            raise ValueError("Invalid process PID")
+        if "process_name" in value and (not isinstance(value["process_name"], str)
+                                        or not _PROCESS_NAME.fullmatch(value["process_name"])):
+            raise ValueError("Invalid process name")
+        plan.update({key: value[key] for key in ("basis", "process_pid", "process_name") if key in value})
+    if "memory_output" in value:
+        if intent != "process_memory" or value["memory_output"] not in ("count", "preview"):
+            raise ValueError("Invalid memory output")
+        plan["memory_output"] = value["memory_output"]
     if "ask" in value:
         if value["ask"] not in ASKS:
             raise ValueError("Invalid ask")
         plan["ask"] = value["ask"]
     if "compare" in value:
+        if intent in _CHECKED_INTENTS or intent == "process_memory":
+            raise ValueError("Scoped read intent cannot compare runs")
         if not isinstance(value["compare"], str) or not _COMPARE_NAME.fullmatch(value["compare"]):
             raise ValueError("Invalid comparison run")
         plan["compare"] = value["compare"]
     if "code_request" in value:
-        if [s["view"] for s in screens] != ["code"] or need not in (SHOW, EXPLAIN) or "compare" in value:
+        if intent or [s["view"] for s in screens] != ["code"] or need not in (SHOW, EXPLAIN) or "compare" in value:
             raise ValueError("Code follow-up must select one code screen")
         plan["code_request"] = _parse_code_request(value["code_request"])
     if not combined and need == INVESTIGATE and len(screens) < 2:
@@ -237,6 +263,8 @@ def _bind_request(screens, question, changes):
         screen = dict(original)
         if pid and pid_views == [screen["view"]]:
             screen["pid"] = pid
+            if screen["view"] == "processes" and screen.get("query") == str(pid):
+                screen.pop("query")  # A copied PID is not also a process-name predicate.
         if screen["view"] == "pods" and _GROUP_BY_NODE.search(question):
             screen["group_by"] = "node"
         if screen not in bound:
@@ -670,6 +698,8 @@ def request(state: dict, matched=None, *, scope=None, explain_code=False, combin
         lines.append("[이름 확인] " + ", ".join(clean(m, 80) for m in list(matched)[:3]))
     if explain_code:
         lines.append("[처리 의도] " + CODE_REQUEST_GUIDE)
+    elif combined:
+        lines.append("[근거 설명·조사 의도] " + GROUNDING_GUIDE)
     return "\n".join(lines)
 
 
@@ -782,6 +812,40 @@ def _answer_evidence(agent, decision, plan, result):
                                 codeact=codeact if allow_more and plan["need"] == INVESTIGATE else None)
 
 
+def _run_checked(agent, decision, plan, question):
+    from .. import grounded, query_answer
+    from . import lookup, query_fixed
+
+    agent.query_plan = plan
+    intent, screens = plan["intent"], plan["screens"]
+    _record(agent, decision, "evidence", screens[0]["view"] if screens else NO_VIEW, {})
+    if not agent.state.get("run_id"):
+        return grounded.checked(agent.need_run(), None)
+    if intent == "provenance":
+        return grounded.explain_previous(agent, plan)
+    if intent == "process_purpose":
+        result, claims = grounded.purpose_sources(agent, plan)
+        return query_answer.respond_checked(agent, plan, result, claims)
+    if intent == "process_memory":
+        target = lookup.process_memory_target(agent, plan, question)
+        if target:
+            return lookup.process_memory(agent, target)
+        return grounded.checked({"status": "clarification", "message": "통신을 확인할 프로세스의 이름, 파드 또는 PID를 지정해 주세요."}, None)
+
+    allowed = grounded.INCIDENT_VIEWS if intent == "incident_assessment" else {"indicators"}
+    if not screens:
+        screens = [{"view": view} for view in ("drift", "activities", "sessions")]
+    if any(screen["view"] not in allowed for screen in screens):
+        return grounded.checked({"status": "clarification", "message": "확인할 메모리 관측 범위를 지정해 주세요."}, None)
+    plan = ground({**plan, "screens": screens}, question)
+    plan["screens"] = [screen for screen in plan["screens"] if screen["view"] in allowed]
+    if not plan["screens"]:
+        return grounded.checked({"status": "clarification", "message": "확인할 결과 화면을 지정해 주세요."}, None)
+    agent.query_plan = plan
+    result = query_fixed.run_screens(agent, plan["screens"])
+    return query_answer.respond_checked(agent, plan, result)
+
+
 def run(agent, decision):
     from . import analyze, lookup, query_codeact, query_fixed
 
@@ -810,7 +874,11 @@ def run(agent, decision):
                                   combined=True)
             plan = pick(agent.model, _base_messages(agent), instruction, combined=True,
                         explain_code=decision.action == "explain_code")
-        if decision.action != "explain_code":
+        intent = plan.get("intent")
+        if intent in _CHECKED_INTENTS or intent == "process_memory":
+            if decision.action == "explain_code":
+                raise ValueError("Code follow-up action required")
+        elif decision.action != "explain_code":
             if "code_request" in plan:
                 raise ValueError("Code follow-up action required")
             if plan.get("intent") == "deleted_files" and not any(s["view"] == "files" for s in plan["screens"]):
@@ -842,6 +910,8 @@ def run(agent, decision):
                     "message": "의사코드에서 확인할 줄이나 동작을 다시 지정해 주세요."}
         return {"status": "clarification", "message": "조회할 화면을 정하지 못했습니다. 확인할 대상이나 결과를 지정해 주세요."}
     agent.query_plan = plan
+    if intent in _CHECKED_INTENTS or intent == "process_memory":
+        return _run_checked(agent, decision, plan, question)
     if not agent.state["run_id"]:
         return agent.need_run()
     if decision.action == "explain_code":
@@ -887,6 +957,10 @@ def run(agent, decision):
     result = query_fixed.run(agent, decision, infer_pid=False) if len(screens) == 1 else query_fixed.run_screens(agent, screens)
     if len(screens) == 1 and first["view"] == "code":
         result = lookup.clarify_code_candidates(result, question)
+    if len(screens) == 1 and first["view"] == "indicators" and plan["need"] == SHOW:
+        from ..answer import lead_answer
+        if lead := lead_answer(question, plan, result):
+            result = dict(result, checked_lead=lead)
     if plan.get("adjusted") and result.get("status") == "ok":
         result = dict(result, adjusted=plan["adjusted"])
     return _answer_evidence(agent, decision, plan, result)

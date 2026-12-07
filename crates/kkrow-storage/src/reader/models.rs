@@ -33,6 +33,15 @@ impl<T> Page<T> {
     }
 }
 
+/// Pod identity counts for the entire query scope, before row pagination.
+#[derive(Debug, Clone, Serialize)]
+pub struct PodCounts {
+    pub observations: i64,
+    pub unique_uids: i64,
+    pub active_uids: i64,
+    pub target_uids: i64,
+}
+
 /// Shared query filter scope passed into `AnalysisReader` queries.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryFilter {

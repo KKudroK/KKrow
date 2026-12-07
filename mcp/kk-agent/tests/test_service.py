@@ -227,6 +227,26 @@ class ServiceTests(unittest.TestCase):
 
 
 class ShapingTests(unittest.TestCase):
+    def test_endpoint_scope_uses_native_classes_and_conservative_legacy_fallback(self):
+        rows = [
+            {"local_endpoint": "[fd00::5]:80", "remote_endpoint": "10.108.224.154:8080"},
+            {"remote_endpoint": "123.245.9.147:6667", "endpoint_scopes": {"remote_endpoint": "public"}},
+            {"remote_endpoint": "server.example:443"},
+        ]
+        shown = shape("r1", "sessions", rows, 4096)["data"]
+        self.assertEqual(shown[0]["endpoint_scopes"], {"local_endpoint": "private", "remote_endpoint": "private"})
+        self.assertEqual(shown[1]["endpoint_scopes"], {"remote_endpoint": "public"})
+        self.assertNotIn("endpoint_scopes", shown[2])
+        activity = [{"object_kind": "file", "object_label": "10.1.2.3"}]
+        self.assertNotIn("endpoint_scopes", shape("r1", "activities", activity, 4096)["data"][0])
+
+    def test_indicator_source_reference_is_kept_on_its_own_row(self):
+        rows = [{"indicator_value": "203.0.113.8", "source_table": "sockets", "source_key": "socket:41"},
+                {"indicator_value": "203.0.113.9", "source_table": "conntrack", "source_key": "entry:17"}]
+        shown = shape("r1", "indicators", rows, 4096)["data"]
+        self.assertEqual(shown[0]["source_ref"], {"table": "sockets", "row_id": "socket:41"})
+        self.assertEqual(shown[1]["source_ref"], {"table": "conntrack", "row_id": "entry:17"})
+
     def test_payload_hash_verified_preserves_only_the_exact_boolean_field(self):
         for verified in (False,True):
             with self.subTest(verified=verified):

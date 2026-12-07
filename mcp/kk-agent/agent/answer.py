@@ -664,13 +664,27 @@ class AnswerNode:
 
     # ---- entry point -------------------------------------------------
     def compose(self, question: str, result: dict) -> tuple[str, str]:
-        """Return (text, source): the model's answer, then what came back as it is.
-
-        Every question gets the model's answer. Code writes the text only for
-        CLI commands, after a model error, or when the model gives nothing usable."""
+        """Return the answer lead and the underlying results, with one answer writer per turn."""
         # The answer sentences alone (no result screen), kept for the report's question record.
         self.lead = None
         body, source, leadable = self._body(result)
+        if result.get("answer_mode") == "scoped_memory" and result.get("status") in ("ok", "limited"):
+            self.lead = result.get("grounded_conclusion")
+            previews = result.get("analyst_previews")
+            return body + ("\n\n" + previews if isinstance(previews, str) and previews else ""), source
+        lead = result.get("checked_lead")
+        plan = getattr(self.agent, "query_plan", None)
+        if not lead and (plan is None or plan.get("need") in (None, "show")):
+            from .screens import pod_counts_lead
+            lead = pod_counts_lead(result)
+        if isinstance(lead, str) and lead:
+            self.lead = lead
+            return lead + "\n\n" + body, "grounded"
+        if result.get("checked_response"):
+            return body, source
+        if source == "grounded" and isinstance(result.get("grounded_conclusion"), str):
+            self.lead = result["grounded_conclusion"]
+            return body, source
         if not result.get("command") and not result.get("error_code"):
             answered = self._model_answer(question, result, body)
             if answered:
@@ -679,7 +693,6 @@ class AnswerNode:
                 return answer + "\n\n" + body + (f"\n\n{extra}" if extra else ""), "grounded"
         if leadable:
             # The model gave nothing usable: code writes counts and the first row.
-            plan = getattr(self.agent, "query_plan", None)
             looked_up = result.get("status") in ("ok", "limited") and result.get("evidence")
             lead = first_line(question, plan, result) or (
                 lead_answer(question, plan, result) if looked_up and not result.get("answer_findings") else None)

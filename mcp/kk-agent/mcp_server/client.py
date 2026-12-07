@@ -12,7 +12,7 @@ import threading
 from typing import Any
 
 from .config import Config
-from .service import TOOL_ARGUMENTS
+from .service import APP_READ_ARGUMENTS, TOOL_ARGUMENTS
 
 
 def _load_sdk():
@@ -171,12 +171,16 @@ class MCPClientService:
 
     def call(self, name: str, arguments: dict | None = None):
         arguments = {} if arguments is None else arguments
-        if name not in TOOL_ARGUMENTS or not isinstance(arguments, dict) or set(arguments) - TOOL_ARGUMENTS[name]:
+        allowed = TOOL_ARGUMENTS.get(name, APP_READ_ARGUMENTS.get(name))
+        if allowed is None or not isinstance(arguments, dict) or set(arguments) - allowed:
             return {"status": "error", "error": "Unknown tool or unsupported arguments"}
+        if name == "process_session_fragments":
+            return self._trusted_call("_app_process_session_fragments", arguments)
         return self._submit(name, arguments)
 
     def _trusted_call(self, name: str, arguments: dict):
-        if name not in {"_app_approve", "_app_record_code", "_app_record_turn", "_app_select_case_file", "_app_select_run_dir"}:
+        if name not in {"_app_approve", "_app_record_code", "_app_record_turn", "_app_select_case_file", "_app_select_run_dir",
+                        "_app_process_session_fragments"}:
             raise ValueError("Unknown app operation")
         return self._submit(name, {**arguments, "capability": self._capability})
 

@@ -2,7 +2,7 @@
 import unittest
 
 from agent.answer import first_line
-from agent.cells.query import ground, parse_plan
+from agent.cells.query import _bind_request, ground, parse_plan
 from agent.memo import _plan_screens
 from agent.query_answer import _unexplained
 
@@ -13,6 +13,13 @@ def plan(*screens, **extra):
 
 
 class KeepTheModelPlanTests(unittest.TestCase):
+    def test_literal_pid_does_not_remain_as_a_process_search_name(self):
+        screens = [{"view": "processes", "query": "6189"}]
+        bound, _ = _bind_request(screens, "PID 6189 어떤 프로세스야?", [])
+        self.assertEqual(bound, [{"view": "processes", "pid": 6189}])
+        named, _ = _bind_request([{"view": "processes", "query": "worker"}], "PID 6189 worker", [])
+        self.assertEqual(named, [{"view": "processes", "query": "worker", "pid": 6189}])
+
     def test_widening_the_request_drops_unasked_show_filters(self):
         old = {"view": "indicators", "option": ["public", "distinct", "with_reputation"]}
         self.assertEqual(ground(plan(old), "전체 지표 목록을 보여 줘", previous=[old])["screens"], [{"view": "indicators"}])

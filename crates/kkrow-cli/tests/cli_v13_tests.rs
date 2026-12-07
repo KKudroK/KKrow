@@ -1258,6 +1258,84 @@ fn pod_dossier_uses_node_evidence_and_preserves_observation_counts() {
 }
 
 #[test]
+fn pod_aggregates_precede_paging_and_use_the_same_scope_as_rows() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let conn = Connection::open(dir.path().join("analysis.db")).unwrap();
+    conn.execute_batch(
+        "INSERT INTO capture_nodes(node_id,run_id,node_name,boot_id,capture_id,kernel_release,capture_policy,policy_status,overall_status,isf_path)
+         SELECT 'node:w2',run_id,'worker-2','boot-2','cap:2',kernel_release,capture_policy,policy_status,overall_status,isf_path
+         FROM capture_nodes WHERE node_id='node:w1';
+         INSERT INTO pods(node_id,pod_uid,pod_name,pod_namespace,state,confidence,target_count) VALUES
+           ('node:w2','pod-1','web-0','prod','target','high',1),
+           ('node:w2','pod-2','job-0','tools','active','high',0),
+           ('node:w2','',NULL,'prod','active','low',0);"
+    )
+    .unwrap();
+    let query = |args: &[&str], profile: bool| -> Value {
+        let mut cmd = Command::new(bin());
+        cmd.env_remove("KKROW_JSON_PROFILE")
+            .env_remove("RRUDROK_JSON_PROFILE");
+        if profile {
+            cmd.env("KKROW_JSON_PROFILE", "kk-agent");
+        }
+        let output = cmd
+            .args(["--json", "show", "-o"])
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let full = query(&["--limit", "1", "pods"], false);
+    let counts = json!({"observations": 4, "unique_uids": 2, "active_uids": 2, "target_uids": 1});
+    assert_eq!(full["total"], 4);
+    assert_eq!(full["items"].as_array().unwrap().len(), 1);
+    assert_eq!(full["has_more"], true);
+    assert_eq!(full["pod_counts"], counts);
+    assert_eq!(
+        query(&["--offset", "1", "--limit", "1", "pods"], false)["pod_counts"],
+        counts
+    );
+    assert_eq!(
+        query(&["--pod", "pod-1", "pods"], false)["pod_counts"],
+        json!({"observations": 2, "unique_uids": 1, "active_uids": 1, "target_uids": 1})
+    );
+    assert_eq!(
+        query(
+            &[
+                "--node",
+                "worker-2",
+                "pods",
+                "--namespace",
+                "PROD",
+                "--state",
+                "target"
+            ],
+            false
+        )["pod_counts"],
+        json!({"observations": 1, "unique_uids": 1, "active_uids": 0, "target_uids": 1})
+    );
+    assert_eq!(
+        query(&["pods", "--namespace", "missing"], false)["pod_counts"],
+        json!({"observations": 0, "unique_uids": 0, "active_uids": 0, "target_uids": 0})
+    );
+    assert_eq!(
+        query(&["--limit", "1", "pods"], true)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn selecting_a_missing_result_names_the_requested_path() {
     let dir = TempDir::new().unwrap();
     let missing = dir.path().join("missing-analysis.db");

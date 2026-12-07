@@ -27,7 +27,7 @@ TITLES = {"summary": "전체 요약", "nodes": "노드", "pods": "파드 목록"
           "flow": "호출 흐름", "socket-filters": "소켓 필터", "files": "파일",
           "open-files": "열린 파일", "namespaces": "네임스페이스",
           "bindings": "런타임 객체와 커널 자원 연결", "vmas": "메모리 매핑"}
-UNITS = {"pods": "개", "nodes": "개", "code": "개", "socket-filters": "개"}
+UNITS = {"nodes": "개", "code": "개", "socket-filters": "개"}
 # rr-agent section of the pod dossier → (Korean name, lists whose rows are shown).
 SECTIONS = {"tree": ("프로세스", ("processes",)), "net": ("통신", ("peer_relations", "sockets")),
             "sessions": ("세션", ("sessions",)), "secrets": ("비밀정보", ("secrets",)),
@@ -119,12 +119,23 @@ def _endpoint(row, prefix):
     return pod_label(row, prefix) or v(row.get(prefix + "endpoint"), 50) or v(row.get(prefix + "node"), 40)
 
 
+_ADDRESS_SCOPE_LABELS = {"private": "사설", "public": "공인", "loopback": "루프백",
+                         "link_local": "링크 로컬", "other": "기타 범위"}
+
+
+def _scope_label(row, key, address):
+    scopes = row.get("endpoint_scopes")
+    scope = scopes.get(key) if isinstance(scopes, dict) else None
+    label = _ADDRESS_SCOPE_LABELS.get(scope) if isinstance(scope, str) else None
+    return f"{address} ({label})" if address and label else address
+
+
 def _address(row, prefix):
-    ip = v(row.get(prefix + "_ip"), 46)
+    key = prefix + "_ip"
+    ip = v(row.get(key), 46)
     port = v(row.get(prefix + "_port"), 6)
-    if ip and port and ":" in ip:
-        return f"[{ip}]:{port}"
-    return _join(ip, port, sep=":")
+    address = f"[{ip}]:{port}" if ip and port and ":" in ip else _join(ip, port, sep=":")
+    return _scope_label(row, key, address)
 
 
 def _owners(row):
@@ -153,6 +164,10 @@ def _indicator_line(row):
     count = row.get("occurrence_count")
     sources = row.get("source_tables")
     source = _join(*(v(s, 30) for s in sources), sep=", ") if isinstance(sources, list) else None
+    source = source or v(row.get("source_table"), 30)
+    source_ref = row.get("source_ref")
+    if not sources and isinstance(source_ref, dict) and source_ref.get("table") == row.get("source_table"):
+        source = "관측 출처 " + _join(source, v(source_ref.get("row_id"), 45), sep="/")
     target = row.get("lookup_target")
     target_label = None
     if isinstance(target, dict) and target.get("value") and (target.get("kind"), target["value"]) != (kind, value):
@@ -166,7 +181,7 @@ def _indicator_line(row):
         dates = [f"{key}={report[key]}" for key in ("last_analysis_date", "fetched_at") if type(report.get(key)) is int]
         reputation = _join("VirusTotal", *counts, *dates, sep=" ")
     return _join(v(kind, 10), v(value, 70), v(row.get("ip_scope"), 16),
-                 f"count={count}" if type(count) is int else None, source or v(row.get("source_table"), 20),
+                 f"count={count}" if type(count) is int else None, source,
                  v(row.get("file_path"), 50), _pid(row.get("host_pid")), target_label, reputation)
 
 
@@ -206,7 +221,9 @@ def line(view: str, row, kind: str | None = None) -> str:
     if key == "sessions":
         what = _join(v(row.get("protocol"), 16), v(row.get("method"), 10), v(row.get("host_header"), 40),
                      v(row.get("path_or_uri"), 50), v(row.get("status_code"), 6), v(row.get("tls_sni"), 40), sep=" ")
-        return _join(what, _join(v(row.get("local_endpoint"), 40), v(row.get("remote_endpoint"), 40), sep=" → "),
+        local, remote = (_scope_label(row, field, v(row.get(field), 60))
+                         for field in ("local_endpoint", "remote_endpoint"))
+        return _join(what, _join(local, remote, sep=" → "),
                      _join(v(row.get("comm"), 24), _pid(row.get("host_pid")), sep=" "), pod_label(row),
                      v(row.get("direction"), 20), _size(row.get("byte_length")),
                      "복호화됨" if row.get("decrypted") is True else None)
@@ -216,8 +233,9 @@ def line(view: str, row, kind: str | None = None) -> str:
                      v(row.get("summary"), 100) or _join(v(row.get("subject_label"), 40), VERBS.get(str(row.get("verb")), v(row.get("verb"), 20)),
                                                          v(row.get("object_label"), 50), sep=" "))
     if key == "activities":
+        observed_object = _scope_label(row, "object_label", v(row.get("object_label"), 60))
         return _join(_join(v(row.get("subject_label"), 40), "→", VERBS.get(str(row.get("verb")), v(row.get("verb"), 20)),
-                           v(row.get("object_label"), 60), sep=" "),
+                           observed_object, sep=" "),
                      STATES.get(str(row.get("temporal_state")), v(row.get("temporal_state"), 20)), v(row.get("certainty"), 12))
     if key in ("between", "peer_relations"):
         return _join(v(row.get("relation_kind"), 30), _join(_endpoint(row, "src_"), _endpoint(row, "dst_"), sep=" → "),
@@ -424,10 +442,38 @@ def _row_process(kind, row):
 
 
 # ---- digest lines ------------------------------------------------------------------
-COUNT_NAMES = {"pods": "파드", "nodes": "노드", "timeline": "타임라인 항목", "code": "함수", "find": "검색 결과"}
+COUNT_NAMES = {"pods": "파드 관측", "nodes": "노드", "timeline": "타임라인 항목", "code": "함수", "find": "검색 결과"}
+
+
+def pod_counts_text(table: dict) -> str:
+    total = table.get("total")
+    if type(total) is not int:
+        return ""
+    counts = table.get("pod_counts")
+    prefix = "읽은 페이지의 " if table.get("partial") and not table.get("known_total") else ""
+    observations = f"{prefix}파드 관측 {total}건"
+    fields = (("unique_uids", "고유 파드"), ("active_uids", "활성 고유 파드"),
+              ("target_uids", "덤프 대상 고유 파드"))
+    if isinstance(counts, dict) and all(type(counts.get(key)) is int for key, _ in fields):
+        return " · ".join([observations, *(f"{label} {counts[key]}개" for key, label in fields)])
+    return observations + " · 고유 파드 수 미확인"
+
+
+def pod_counts_lead(result: dict) -> str | None:
+    if result.get("status") not in {"ok", "limited"}:
+        return None
+    evidence = result.get("evidence")
+    if isinstance(evidence, list):
+        evidence = evidence[0] if len(evidence) == 1 else None
+    if not isinstance(evidence, dict) or evidence.get("view") != "pods":
+        return None
+    table = evidence.get("digest")
+    return (pod_counts_text(table) or None) if isinstance(table, dict) else None
 
 
 def _count_line(view, table) -> str:
+    if view == "pods":
+        return pod_counts_text(table) or "파드 관측"
     total = table.get("total")
     unit = UNITS.get(view, "건")
     name = COUNT_NAMES.get(view, TITLES.get(view, "결과"))
@@ -508,7 +554,10 @@ def digest_lines(view: str, table: dict, rows=()) -> list[str]:
         whole = table.get("unfiltered_total")
         if type(whole) is int and type(table.get("total")) is int and whole != table["total"] and table["total"] > 0:
             lines.append(f"조건 없이 보면 {COUNT_NAMES.get(view, TITLES.get(view, '결과'))} {whole}{UNITS.get(view, '건')}입니다.")
-    lines.extend(_groups(table.get("groups")))
+    groups = _groups(table.get("groups"))
+    if view == "pods":
+        groups = [f"관측 {group}" for group in groups]
+    lines.extend(groups)
     extra = []
     if view == "indicators":
         counts = table
@@ -522,10 +571,8 @@ def digest_lines(view: str, table: dict, rows=()) -> list[str]:
         if counts.get("with_reputation"):
             extra.append(f"{scope}저장된 평판이 있는 지표 {counts['with_reputation']}건"
                          f" · 악성 또는 의심 판정이 있는 지표 {counts['malicious_or_suspicious']}건")
-    if view == "pods":
-        for key, label in (("with_dumps", "Pod 덤프 있는 파드"), ("live", "살아 있는 프로세스가 있는 파드"), ("unnamed", "이름 없는 파드")):
-            if type(table.get(key)) is int:
-                extra.append(f"{label} {table[key]}")
+    if view == "pods" and type(table.get("unnamed")) is int:
+        extra.append(f"이름 없는 파드 관측 {table['unnamed']}건")
     if view == "drift" and type(table.get("unlinked")) is int:
         extra.append(f"삭제된 채 남은 파일 {table['unlinked']}")
     if view == "secrets":
@@ -726,7 +773,10 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
         lines.append(f"질문이 전체를 물어서 선택된 파드({v(scope['whole_run'], 120)})로 좁히지 않고 run 전체를 봤습니다. "
                      "파드 선택은 그대로입니다.")
     if table.get("partial") is True and table.get("known_total") is True:
-        lines.append("※ 전체 건수는 kkrow의 조회 결과입니다. 세부 집계는 읽은 페이지 기준입니다.")
+        if view == "pods" and table.get("pod_counts"):
+            lines.append("※ 관측 건수와 고유 파드 수는 조회 전체 기준입니다. 상태·노드별 세부 집계는 읽은 페이지 기준입니다.")
+        else:
+            lines.append("※ 전체 건수는 kkrow의 조회 결과입니다. 세부 집계는 읽은 페이지 기준입니다.")
     elif table.get("partial") is True:
         lines.append("※ 결과가 너무 커서 한 페이지만 읽었습니다. 위 개수는 이 페이지 기준입니다.")
     elif envelope.get("truncated") is True and not rows and not table:

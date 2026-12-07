@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 
@@ -86,6 +87,69 @@ _FILTER_FIELDS = frozenset(("node_id", "sock_addr", "filter_index", "prog_addr",
                              "summary", "content_sha256", "owners"))
 _OWNER_FIELDS = frozenset(("process_key", "fd", "host_pid", "pod_uid", "pod_name", "comm"))
 
+_ENDPOINT_FIELDS = {
+    "sockets": ("src_ip", "dst_ip"),
+    "conntrack": ("orig_src_ip", "orig_dst_ip", "reply_src_ip", "reply_dst_ip"),
+    "sessions": ("local_endpoint", "remote_endpoint"),
+    "activities": ("object_id", "object_label"),
+}
+_PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value)
+                          for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+_ENDPOINT_SCOPES = frozenset(("private", "public", "loopback", "link_local", "other"))
+
+
+def _legacy_endpoint_scope(value):
+    """Older CLI builds can still identify special-use addresses unambiguously."""
+    if not isinstance(value, str) or len(value) > 96:
+        return None
+    protocol, _, rest = value.partition(":")
+    if protocol in ("tcp", "udp", "sctp"):
+        value = rest
+    value = value.strip()
+    port = ""
+    if value.startswith("["):
+        address, closing, tail = value[1:].partition("]")
+        if not closing or (tail and not re.fullmatch(r":[0-9]{1,5}", tail)):
+            return None
+        port = tail.removeprefix(":")
+        value = address
+    elif value.count(":") == 1 and "." in value.split(":", 1)[0]:
+        value, port = value.split(":")
+        if not re.fullmatch(r"[0-9]{1,5}", port):
+            return None
+    if port and int(port) > 65535:
+        return None
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    address = getattr(address, "ipv4_mapped", None) or address
+    if address.is_loopback:
+        return "loopback"
+    if address.is_link_local:
+        return "link_local"
+    if any(address in network for network in _PRIVATE_NETWORKS):
+        return "private"
+    return None
+
+
+def _with_endpoint_scopes(view, row):
+    fields = _ENDPOINT_FIELDS[view]
+    if view == "activities" and row.get("object_kind") != "endpoint":
+        return row
+    native = row.get("endpoint_scopes")
+    native = native if isinstance(native, dict) else {}
+    scopes = {}
+    for key in fields:
+        if not isinstance(row.get(key), str) or not row[key]:
+            continue
+        scope = native.get(key)
+        if not isinstance(scope, str) or scope not in _ENDPOINT_SCOPES:
+            scope = _legacy_endpoint_scope(row[key])
+        if scope:
+            scopes[key] = scope
+    return {**row, "endpoint_scopes": scopes} if scopes else row
+
 
 def _fields(row, keys):
     return {key: value for key, value in row.items() if key in keys}
@@ -124,6 +188,13 @@ def view_metadata(view, value, selector=None):
     if view == "secrets" and "sightings" in options and isinstance(value.get("sightings"), list):
         sightings = [_fields(item, _SIGHTING_FIELDS) for item in value["sightings"][:4] if isinstance(item, dict)]
         return {**value, "sightings": sightings}
+    if view in _ENDPOINT_FIELDS:
+        return _with_endpoint_scopes(view, value)
+    if view == "indicators":
+        table, row_id = value.get("source_table"), value.get("source_key")
+        if isinstance(table, str) and table and isinstance(row_id, str) and 0 < len(row_id) <= 160:
+            # source_key is an analyst-visible row identifier here, never the contents of a key.
+            return {**value, "source_ref": {"table": table, "row_id": row_id}}
     return value
 
 
@@ -239,7 +310,9 @@ def _bounded_digest(value: dict) -> dict:
         if len(canonical(value)) <= DIGEST_BYTES:
             break
         value.pop(key, None)
-    return value if len(canonical(value)) <= DIGEST_BYTES else {"total": value.get("total")}
+    if len(canonical(value)) <= DIGEST_BYTES:
+        return value
+    return {key: value[key] for key in ("total", "pod_counts", "partial", "known_total", "digest_rows") if key in value}
 
 
 def shape(run_id: str, view: str, data, budget: int, roots=(), selector=None, summary=None, raw=None, protect=()) -> dict:

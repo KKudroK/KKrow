@@ -63,6 +63,13 @@ class MCPServerTests(unittest.TestCase):
             self.assertEqual(self.service.calls[-1][1]["pid"], 4042)
             self.assertEqual(self.service.calls[-1][1]["node"], "edge")
 
+    def test_fragment_preview_requires_app_capability_and_passes_only_typed_fields(self):
+        reader = self.server.tools["_app_process_session_fragments"]
+        self.assertEqual(reader("run-1", pid=6189, preview=True), {"status": "denied"})
+        self.assertEqual(self.service.calls, [])
+        self.assertEqual(reader("run-1", capability="c" * 48, pid=6189, preview=True)["status"], "ok")
+        self.assertEqual(self.service.calls, [("process_session_fragments", {"run_id": "run-1", "pid": 6189, "preview": True})])
+
     def test_show_filters_reach_both_public_mcp_tools(self):
         for tool in ("get_result", "find_rows"):
             for view, filters in (("indicators", {"scope": "private", "distinct": True}),
@@ -120,6 +127,15 @@ class MCPClientTests(unittest.TestCase):
         path = Path(directory) / "config.toml"
         path.write_text('[paths]\nrrudrok="unavailable-for-test"\n', encoding="utf-8")
         return Config.load(path)
+
+    def test_fragment_read_uses_the_private_transport(self):
+        client = object.__new__(MCPClientService)
+        client._capability = "c" * 48
+        client._submit = lambda name, arguments: (name, arguments)
+        args = {"run_id": "run-a", "process_name": "example", "preview": True}
+        self.assertEqual(client.call("process_session_fragments", args),
+                         ("_app_process_session_fragments", {**args, "capability": "c" * 48}))
+        self.assertEqual(client.call("process_session_fragments", {**args, "raw_body": True})["status"], "error")
 
     def test_fake_transport_thread_lifecycle_and_private_filter(self):
         events, calls, parameters = [], [], []

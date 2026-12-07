@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from .audit import AuditStore
 from .code_flow import project_code_flow
 from .config import Config, confined, identifier
-from .digest import ALL_POD_LISTS, POD_LISTS, order, page, pod_label, pod_part, shown_lists, summarize
+from .digest import ALL_POD_LISTS, POD_LISTS, native_pod_counts, order, page, pod_label, pod_part, shown_lists, summarize
 from .rrudrok_cli import CLIError, CLITimeout, GLOBAL_FILTERS, SHOW_FILTERS, RrudrokCLI, error_text, option_arguments, selector
 from .shaping import bounded, canonical, digest, redact, shape, view_metadata
 
@@ -35,6 +35,9 @@ TOOL_ARGUMENTS = {
     "extract_iocs": {"run_id"}, "lookup_iocs": {"run_id","items"},
     "get_evidence": {"run_id","evidence_id"},
     "build_report": {"run_id","format","summary_text"}, "list_reports": {"run_id"},
+}
+APP_READ_ARGUMENTS = {
+    "process_session_fragments": {"run_id", "pid", "process_name", "node", "process_key", "pod", "preview"},
 }
 
 PAGE_ROWS = 128
@@ -171,13 +174,17 @@ class Service:
     def call(self,name:str,arguments:dict|None=None):
         arguments=arguments or {}
         try:
-            if name not in TOOL_ARGUMENTS or not isinstance(arguments,dict):
+            allowed = TOOL_ARGUMENTS.get(name, APP_READ_ARGUMENTS.get(name))
+            if allowed is None or not isinstance(arguments,dict):
                 raise ValueError("Unknown tool")
-            if set(arguments)-TOOL_ARGUMENTS[name]:
+            if set(arguments)-allowed:
                 raise ValueError("Unsupported tool arguments")
             started=time.monotonic()
             result=getattr(self,name)(**arguments)
-            self.audit.record(name,redact(arguments,self.roots),result,status=result.get("status","ok") if isinstance(result,dict) else "ok",
+            audit_result = result
+            if name == "process_session_fragments":
+                audit_result = {key: value for key, value in result.items() if key != "analyst_previews"}
+            self.audit.record(name,redact(arguments,self.roots),audit_result,status=result.get("status","ok") if isinstance(result,dict) else "ok",
                               elapsed_ms=int((time.monotonic()-started)*1000))
             return result
         except (ValueError,OSError,RuntimeError,TypeError,KeyError) as e:
@@ -558,6 +565,11 @@ class Service:
         if native is not None:
             full = native["items"]
             table = {**summarize(view, full, requested), "total": native["total"]}
+            if view == "pods":
+                if counts := native_pod_counts(native):
+                    table["pod_counts"] = counts
+                elif native["has_more"]:
+                    table.pop("pod_counts", None)
             if native["has_more"]:
                 table.update(partial=True, known_total=True, digest_rows=len(full))
                 if offset + limit > len(full):
@@ -580,9 +592,13 @@ class Service:
                 full=self.cli.show(path,view,limit=limit,offset=offset,**kwargs)
                 shown=page(view,pod_part(full,kwargs.get("section")) if view=="pod" else full,0,limit)
                 table={**summarize(view,full,requested),"partial":True}
+                if view == "pods":
+                    table.pop("pod_counts", None)
         if view=="find":
             shown=self._find_values(shown)
         raw = full
+        if view == "pods" and (counts := table.get("pod_counts")) is not None:
+            raw = {"rows": full, "pod_counts": counts}
         if socket_filters and not table.get("partial") and not (kwargs.get("pod") or kwargs.get("pid")):
             shown, resolved = self._filter_owners(path, full, shown)
             if resolved:
@@ -1033,6 +1049,31 @@ class Service:
                 selectors["query"] = value
                 break
         return selectors
+
+    def process_session_fragments(self, run_id, *, pid=None, process_name=None, node=None, process_key=None,
+                                  pod=None, preview=False):
+        from .session_fragments import read_fragments
+
+        if self.get_status(run_id).get("status") != "complete":
+            return {"status": "not_ready"}
+        result_dir = self._run(run_id)
+        path = result_dir if result_dir.is_file() else result_dir / "analysis.db"
+        try:
+            result = read_fragments(path, pid=pid, process_name=process_name, node=node, process_key=process_key,
+                                    pod=pod, preview=preview, timeout_s=min(MAX_SCAN_SECONDS, self.config.limits.query_timeout_s))
+        except sqlite3.Error:
+            return {"status": "error", "error_code": "session_fragments_read_failed",
+                    "error": "복원 조각의 저장 근거를 조회할 수 없습니다."}
+        if result.get("status") != "ok":
+            return result
+        scope = {key: value for key, value in (("pid", pid), ("process_name", process_name), ("node", node),
+                                                ("process_key", process_key), ("pod", pod)) if value is not None}
+        metadata = {key: value for key, value in result.items() if key not in {"status", "analyst_previews"}}
+        evidence = shape(run_id, "sessions", metadata, self.config.limits.result_bytes, self.roots,
+                         selector=scope, summary={"total": result["fragments"]})
+        self.audit.save_evidence(evidence)
+        return {"status": "ok", **redact(metadata, self.roots), "evidence": evidence,
+                "analyst_previews": redact(result["analyst_previews"], self.roots)}
 
     def find_rows(self,run_id,view,where=None,fields=None,limit=20,**selectors):
         """Search bounded pages using validated fields and expose incomplete scans."""

@@ -8,7 +8,7 @@ use super::{
     append_limit_offset, opt_addr_hex, opt_sha_hex, parse_json_or_empty_arr,
     parse_json_or_empty_obj, parse_opt_json, push_in_clause, ActivityEvidenceView, ActivityView,
     AnalysisReader, DriftFileView, IndicatorFilter, IndicatorLookupTarget, IndicatorView, Page,
-    PeerRelationView, PodDossierView, PodView, QueryFilter, ReplicaDifferenceView,
+    PeerRelationView, PodCounts, PodDossierView, PodView, QueryFilter, ReplicaDifferenceView,
     SecretSightingView, SecretView, SessionView, TimelineEntryView, DEFAULT_READER_LIMIT,
 };
 use crate::ioc::{normalize_candidate, reputation_table_exists, IocReputation};
@@ -85,6 +85,52 @@ impl AnalysisReader {
         namespace: Option<&str>,
         state: Option<&str>,
     ) -> Result<Page<PodView>> {
+        let (where_sql, params) = self.pods_scope(filter, namespace, state)?;
+        let total = self.count_rows(&where_sql, &params)?;
+        self.pods_page(filter, &where_sql, params, total)
+    }
+
+    pub fn pods_with_counts(
+        &self,
+        filter: &QueryFilter,
+        namespace: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<(Page<PodView>, PodCounts)> {
+        let (where_sql, params) = self.pods_scope(filter, namespace, state)?;
+        let counts = self.conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(observations), 0), COUNT(uid),
+                        COALESCE(SUM(CASE WHEN uid IS NOT NULL THEN active ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN uid IS NOT NULL THEN target ELSE 0 END), 0)
+                 FROM (
+                     SELECT CASE WHEN TRIM(pod_uid) <> '' THEN pod_uid END AS uid,
+                            COUNT(*) AS observations,
+                            MAX(state = 'active' OR live_proc_count > 0) AS active,
+                            MAX(state = 'target' OR target_count > 0) AS target
+                     {where_sql}
+                     GROUP BY uid
+                 )"
+            ),
+            params_from_iter(&params),
+            |row| {
+                Ok(PodCounts {
+                    observations: row.get(0)?,
+                    unique_uids: row.get(1)?,
+                    active_uids: row.get(2)?,
+                    target_uids: row.get(3)?,
+                })
+            },
+        )?;
+        let page = self.pods_page(filter, &where_sql, params, counts.observations)?;
+        Ok((page, counts))
+    }
+
+    fn pods_scope(
+        &self,
+        filter: &QueryFilter,
+        namespace: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<(String, Vec<SqlVal>)> {
         let node_ids = self.scope_nodes(filter)?;
         let pod_uids = self.scope_pods(filter, node_ids.as_deref())?;
         let mut where_sql = String::from("FROM pods WHERE 1=1");
@@ -103,7 +149,16 @@ impl AnalysisReader {
             where_sql.push_str(" AND lower(state) LIKE '%' || lower(?) || '%'");
             params.push(SqlVal::from(st.to_string()));
         }
-        let total = self.count_rows(&where_sql, &params)?;
+        Ok((where_sql, params))
+    }
+
+    fn pods_page(
+        &self,
+        filter: &QueryFilter,
+        where_sql: &str,
+        mut params: Vec<SqlVal>,
+        total: i64,
+    ) -> Result<Page<PodView>> {
         let mut sql = format!(
             "SELECT node_id, pod_uid, pod_name, pod_namespace, pod_ip, state,
                     netns_inum, mntns_inum, pause_pid, confidence,
