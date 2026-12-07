@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+pub mod interfaces;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KernelSocketRecord {
     pub sock_address: String,
