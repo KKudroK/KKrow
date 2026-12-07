@@ -807,6 +807,29 @@ pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usi
     Ok(inserted)
 }
 
+fn socket_endpoint(ip: &str, port: i64) -> String {
+    if ip.contains(':') && !ip.starts_with('[') {
+        format!("[{ip}]:{port}")
+    } else {
+        format!("{ip}:{port}")
+    }
+}
+
+// v13 peer_relations may store an IPv6 address and port without brackets.
+fn relation_endpoint(raw: String) -> String {
+    let Some((host, port)) = raw.rsplit_once(':') else {
+        return raw;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match (host.parse::<std::net::IpAddr>(), port.parse::<u16>()) {
+        (Ok(ip), Ok(port)) => std::net::SocketAddr::new(ip.to_canonical(), port).to_string(),
+        _ => raw,
+    }
+}
+
 fn load_network_observations(
     db: &Connection,
     node_id: &str,
@@ -828,13 +851,13 @@ fn load_network_observations(
         let mut rows = s.query(params![node_id, pod_uid])?;
         while let Some(row) = rows.next()? {
             service_connections
-                .entry(row.get(0)?)
+                .entry(relation_endpoint(row.get(0)?))
                 .or_default()
                 .push(ServiceConnection {
                     relation_id: row.get(1)?,
                     protocol: row.get(2)?,
-                    service_endpoint: row.get(3)?,
-                    backend_endpoint: row.get(4)?,
+                    service_endpoint: relation_endpoint(row.get(3)?),
+                    backend_endpoint: relation_endpoint(row.get(4)?),
                     peer: NetworkPeer {
                         node_id: row.get(5)?,
                         pod_uid: row.get(6)?,
@@ -857,7 +880,7 @@ fn load_network_observations(
         let mut rows = s.query(params![node_id, pod_uid])?;
         while let Some(r) = rows.next()? {
             let pid: i64 = r.get(0)?;
-            let proto: String = r.get(1)?;
+            let protocol = r.get::<_, String>(1)?.to_ascii_uppercase();
             let Some(ip) = normalize_ip(r.get::<_, Option<String>>(2)?.as_deref()) else {
                 continue;
             };
@@ -865,12 +888,12 @@ fn load_network_observations(
             if ip.starts_with("127.") || ip == "::1" {
                 continue;
             }
-            let endpoint = format!("{ip}:{dp}");
+            let endpoint = socket_endpoint(&ip, dp);
             let local_ip = normalize_ip(r.get::<_, Option<String>>(4)?.as_deref());
             let local_port: Option<i64> = r.get(5)?;
             let local_endpoint = local_ip
                 .zip(local_port)
-                .map(|(ip, port)| format!("{ip}:{port}"));
+                .map(|(ip, port)| socket_endpoint(&ip, port));
             // A Service IP alone does not attribute this socket. Require its local endpoint,
             // protocol and peer endpoint to match the existing same-Pod DNAT evidence.
             let mut matches = local_endpoint
@@ -879,7 +902,7 @@ fn load_network_observations(
                 .into_iter()
                 .flatten()
                 .filter(|relation| {
-                    relation.protocol.eq_ignore_ascii_case(&proto)
+                    relation.protocol.eq_ignore_ascii_case(&protocol)
                         && (relation.service_endpoint == endpoint
                             || relation.backend_endpoint == endpoint)
                 });
@@ -902,7 +925,6 @@ fn load_network_observations(
                 };
                 let target =
                     service.map_or(endpoint.as_str(), |relation| &relation.service_endpoint);
-                let protocol = proto.to_ascii_uppercase();
                 let key = format!("{protocol} {target} ({}/{})", peer.node_id, peer.pod_uid);
                 let observation = net_sigs
                     .entry(("internal_socket".to_string(), key))
@@ -929,9 +951,12 @@ fn load_network_observations(
                 }
             } else if !pod_ips.contains_key(&ip) {
                 net_sigs.insert(
-                    ("external_socket".to_string(), endpoint.clone()),
+                    (
+                        "external_socket".to_string(),
+                        format!("{protocol} {endpoint}"),
+                    ),
                     NetworkObservation {
-                        summary: format!("pid={pid} {proto} -> {endpoint}"),
+                        summary: format!("pid={pid} {protocol} -> {endpoint}"),
                         internal: None,
                     },
                 );
@@ -1241,6 +1266,7 @@ mod tests {
                ('app', 'web-a', 'web-abcdef-aaaaa', 'prod', '10.244.0.2', 'running', 'HIGH'),
                ('app', 'web-b', 'web-abcdef-bbbbb', 'prod', '10.244.0.3', 'running', 'HIGH'),
                ('db', 'database', 'database-0', 'prod', '10.244.1.5', 'running', 'HIGH'),
+               ('db', 'database-v6', 'db-v6', 'prod', 'fd00::5', 'running', 'HIGH'),
                ('db', 'cache', 'cache-0', 'prod', '10.244.1.6', 'running', 'HIGH'),
                ('db', 'other', 'other-0', 'prod', '10.244.1.6', 'dead', 'HIGH');
              INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, exe_path, pod_uid) VALUES
@@ -1255,7 +1281,11 @@ mod tests {
                ('app', X'0000000000000006', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.3', 40600, '10.244.1.6', 8080),
                ('app', X'0000000000000007', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.2', 40700, '10.244.1.5', 8080),
                ('app', X'0000000000000008', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.3', 40800, '10.244.1.5', 8080),
-               ('app', X'0000000000000009', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.3', 40900, '10.96.0.15', 443);
+               ('app', X'0000000000000009', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.0.3', 40900, '10.96.0.15', 443),
+               ('app', X'000000000000000A', 'AF_INET', 'udp', 'CLOSE', '10.244.0.3', 41000, '198.51.100.10', 443),
+               ('app', X'000000000000000B', 'AF_INET6', 'tcp', 'ESTABLISHED', 'fd00::3', 41100, 'fd00::5', 5432),
+               ('app', X'000000000000000C', 'AF_INET6', 'tcp', 'ESTABLISHED', 'fd00::3', 41200, 'fd00::5', 8443),
+               ('app', X'000000000000000D', 'AF_INET6', 'tcp', 'ESTABLISHED', 'fd00::3', 41300, '2001:db8::1', 443);
              INSERT INTO socket_owners(node_id, sock_addr_be, process_key, fd, host_pid, pod_uid)
              SELECT node_id, sock_addr_be,
                     IIF(src_ip = '10.244.0.2', 'p1', 'p2'), src_port,
@@ -1264,7 +1294,9 @@ mod tests {
              INSERT INTO peer_relations(relation_id, relation_kind, tier, src_node_id, src_pod_uid, src_endpoint,
                          dst_node_id, dst_pod_uid, dst_endpoint, service_vip, protocol, confidence)
              VALUES ('service-relation', 'conntrack_dnat', 'tier1', 'app', 'web-b', '10.244.0.3:40500',
-                     'db', 'database', '10.244.1.5:8443', '10.96.0.15:443', 'tcp', 'HIGH');",
+                     'db', 'database', '10.244.1.5:8443', '10.96.0.15:443', 'tcp', 'HIGH'),
+                    ('v6-relation', 'conntrack_dnat', 'tier1', 'app', 'web-b', 'fd00::3:41200',
+                     'db', 'database-v6', '[fd00::5]:8443', 'fd01::15:443', 'TCP', 'HIGH');",
         ).unwrap();
 
         crate::writer::finalize_v13_database(
@@ -1294,20 +1326,26 @@ mod tests {
             .collect();
         assert_eq!(
             external_keys,
-            ["198.51.100.8:443", "10.96.0.15:443", "198.51.100.10:443"]
+            [
+                "TCP 198.51.100.8:443",
+                "TCP 10.96.0.15:443",
+                "TCP 198.51.100.10:443",
+                "TCP [2001:db8::1]:443",
+                "UDP 198.51.100.10:443"
+            ]
         );
 
         let internal: Vec<_> = rows
             .iter()
             .filter(|row| row["kind"] == "internal_socket")
             .collect();
-        assert_eq!(internal.len(), 2);
+        assert_eq!(internal.len(), 4);
         assert!(internal
             .iter()
             .all(|row| row["scope"] == "cluster" && row["side"] == "candidate_only"));
         let direct = &internal
             .iter()
-            .find(|row| row["internal"]["service_endpoint"].is_null())
+            .find(|row| row["key"] == "TCP 10.244.1.5:5432 (db/database)")
             .unwrap()["internal"];
         assert_eq!(direct["peer"]["pod_uid"], "database");
         assert_eq!(direct["sockets"].as_object().unwrap().len(), 2);
@@ -1320,5 +1358,22 @@ mod tests {
         assert_eq!(service["peer"]["node_id"], "db");
         assert_eq!(service["sockets"]["0x5"]["relation_id"], "service-relation");
         assert_eq!(service["sockets"].as_object().unwrap().len(), 1);
+        let direct_v6 = internal
+            .iter()
+            .find(|row| row["key"] == "TCP [fd00::5]:5432 (db/database-v6)")
+            .unwrap();
+        assert_eq!(
+            direct_v6["internal"]["sockets"]["0xb"]["peer_ip"],
+            "fd00::5"
+        );
+        let service_v6 = internal
+            .iter()
+            .find(|row| row["key"] == "TCP [fd01::15]:443 (db/database-v6)")
+            .unwrap();
+        assert_eq!(service_v6["internal"]["service_endpoint"], "[fd01::15]:443");
+        assert_eq!(
+            service_v6["internal"]["sockets"]["0xc"]["relation_id"],
+            "v6-relation"
+        );
     }
 }

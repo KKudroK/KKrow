@@ -214,6 +214,118 @@ fn collector_coverage_survives_the_writer_for_empty_and_incomplete_pipe_scans() 
     }
 }
 
+#[test]
+fn interface_and_address_traversal_caps_reach_kernel_structure_coverage() {
+    const BASE: u64 = 0xffff_8880_0000_0000;
+    const STRIDE: usize = 64;
+    fn pointer(ram: &mut [u8], offset: usize, address: u64) {
+        ram[offset..offset + 8].copy_from_slice(&address.to_le_bytes());
+    }
+    fn list(ram: &mut Vec<u8>, count: usize, end: u64) -> usize {
+        let first = ram.len();
+        ram.resize(first + STRIDE * count, 0);
+        for i in 0..count - 1 {
+            let offset = first + STRIDE * i;
+            pointer(ram, offset, BASE + (offset + STRIDE) as u64);
+        }
+        pointer(ram, first + STRIDE * (count - 1), end);
+        first
+    }
+
+    let layouts = json!({"symbols":{"init_net":{"address":BASE}}, "user_types":{
+        "net":{"fields":{"ns":{"type":{"name":"ns_common"}}, "dev_base_head":{"offset":8}}},
+        "ns_common":{"fields":{"inum":{}}},
+        "net_device":{"size":64,"fields":{"dev_list":{}, "nd_net":{"offset":8,"type":{"name":"possible_net_t"}},
+            "name":{"offset":16}, "ip_ptr":{"offset":32}, "ip6_ptr":{"offset":40}}},
+        "possible_net_t":{"fields":{"net":{}}},
+        "in_device":{"fields":{"dev":{}, "ifa_list":{"offset":8}}},
+        "inet6_dev":{"fields":{"dev":{}, "addr_list":{"offset":8}}},
+        "in_ifaddr":{"size":64,"fields":{"ifa_next":{}, "ifa_dev":{"offset":8}, "ifa_local":{"offset":16}}},
+        "inet6_ifaddr":{"size":64,"fields":{"if_list":{}, "idev":{"offset":8}, "addr":{"offset":16}, "flags":{"offset":32}}}
+    }});
+    for (devices, ipv4, ipv6, expected_omitted) in [
+        (1, 1, 1, 0),
+        (4096, 1024, 1024, 0),
+        (4097, 1, 1, 1),
+        (1, 1025, 1, 1),
+        (1, 1, 1025, 1),
+        (4097, 1025, 1025, 3),
+    ] {
+        let dir = TempDir::new("interface_coverage");
+        // init_net at offset 0, in_device at 32, inet6_dev at 64.
+        let mut ram = vec![0u8; 128];
+        let dev = list(&mut ram, devices, BASE + 8);
+        let v4 = list(&mut ram, ipv4, 0);
+        let v6 = list(&mut ram, ipv6, BASE + 72);
+        // Only the first entry in each list has a matching owner. The cap
+        // measures links visited, independently of the number of rows saved.
+        ram[0] = 1;
+        pointer(&mut ram, 8, BASE + dev as u64);
+        pointer(&mut ram, dev + 8, BASE);
+        ram[dev + 16..dev + 20].copy_from_slice(b"eth0");
+        pointer(&mut ram, dev + 32, BASE + 32);
+        pointer(&mut ram, dev + 40, BASE + 64);
+        pointer(&mut ram, 32, BASE + dev as u64);
+        pointer(&mut ram, 40, BASE + v4 as u64);
+        pointer(&mut ram, 64, BASE + dev as u64);
+        pointer(&mut ram, 72, BASE + v6 as u64);
+        pointer(&mut ram, v4 + 8, BASE + 32);
+        ram[v4 + 16..v4 + 20].copy_from_slice(&[10, 0, 0, 1]);
+        pointer(&mut ram, v6 + 8, BASE + 64);
+        ram[v6 + 16] = 0xfd;
+        if ipv4 == 1024 {
+            // A cycle back to an already visited address at the exact cap.
+            pointer(&mut ram, v4 + STRIDE * (ipv4 - 1), BASE + v4 as u64);
+        }
+
+        let (_, isf_path, mut kernel) = build_synthetic_kernel(&dir.path, &ram);
+        fs::write(&isf_path, layouts.to_string()).unwrap();
+        let k = Arc::get_mut(&mut kernel).unwrap();
+        k.isf = Arc::new(Isf::load(&isf_path).unwrap());
+        let pages = (0..ram.len() as u64)
+            .step_by(4096)
+            .map(|p| (BASE + p, p))
+            .collect();
+        k.layer = PageTable::from_observations(Arc::clone(&k.case), 0, pages);
+        let report = empty_report(kernel);
+        let out_dir = dir.path.join("output");
+        write_analysis_outputs(&WriteParams {
+            out_dir: &out_dir,
+            run_id: "interfaces",
+            kernel_report: &report,
+            isf_path: &isf_path,
+            pod_manifests: &[],
+            pod_targets: &[],
+            pod_core_dirs: &[],
+            runtime_results: &[],
+            verify_hashes: false,
+            started_at: "2026-11-17T00:00:00Z",
+            finished_at: "2026-11-17T00:00:01Z",
+        })
+        .unwrap();
+        let reader = AnalysisReader::open(&out_dir).unwrap();
+        let page = reader
+            .coverage(&QueryFilter::default(), Some("kernel_structures"), false)
+            .unwrap();
+        assert_eq!(page.total, 1);
+        let row = &page.items[0];
+        assert_eq!(row.item_count, 3);
+        assert_eq!(
+            row.omitted_count, expected_omitted,
+            "lengths {devices}, {ipv4}, {ipv6}"
+        );
+        assert_eq!(row.capped, expected_omitted > 0);
+        assert_eq!(
+            row.status,
+            if row.capped {
+                "capped"
+            } else {
+                "complete_for_policy"
+            }
+        );
+    }
+}
+
 /// Write a valid ELF64 ET_CORE containing the provided `(vaddr, flags, data)` PT_LOAD segments.
 fn write_synthetic_elf_core(path: &Path, segs: &[(u64, u32, &[u8])]) {
     let hdr_size = 64usize;

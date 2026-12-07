@@ -49,6 +49,130 @@ fn show_json(dir: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn daemon_core_validation_precedes_analysis_for_direct_and_case_inputs() {
+    let dir = TempDir::new().unwrap();
+    // One byte of physical memory in a raw LiME v1 dump.
+    let mut lime = [0u8; 33];
+    lime[..4].copy_from_slice(&0x4c69_4d45u32.to_le_bytes());
+    lime[4] = 1;
+    fs::write(dir.path().join("memory.lime"), lime).unwrap();
+    fs::write(dir.path().join("isf.json"), b"{}").unwrap();
+    let mut core = [0u8; 64];
+    core[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    core[16] = 4; // ET_CORE
+    core[18] = 62; // EM_X86_64
+    core[20] = 1;
+    core[52] = 64;
+    fs::write(dir.path().join("first.core"), core).unwrap();
+    let case = json!({"version": 1, "cluster": "test", "nodes": [{
+        "kernel_dump": "memory.lime", "isf": "isf.json", "daemon_cores": ["first.core", "second.core"]
+    }]});
+    fs::write(dir.path().join("case.json"), case.to_string()).unwrap();
+    for inputs in [
+        &["--case", "case.json"][..],
+        &[
+            "--kernel-dump",
+            "memory.lime",
+            "--isf",
+            "isf.json",
+            "--daemon-core",
+            "first.core",
+            "--daemon-core",
+            "second.core",
+        ],
+    ] {
+        let analyze = |check: bool| {
+            let mut cmd = Command::new(bin());
+            cmd.current_dir(dir.path())
+                .arg("analyze")
+                .args(inputs)
+                .args(["-o", "result"]);
+            if check {
+                cmd.arg("--check-inputs");
+            }
+            cmd.output().unwrap()
+        };
+        fs::write(dir.path().join("second.core"), b"{\"version\":1}").unwrap();
+        for check in [true, false] {
+            let out = analyze(check);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            assert!(
+                err.contains("Invalid daemon core")
+                    && err.contains("second.core")
+                    && err.contains("ET_CORE"),
+                "{err}"
+            );
+            assert!(!dir.path().join("result").exists());
+        }
+        fs::write(dir.path().join("second.core"), core).unwrap();
+        let out = analyze(true);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn timeline_includes_only_logs_matching_the_state_and_pod_selection() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    db.execute(
+        "INSERT INTO kernel_log(node_id, seq, message) VALUES ('node:w1', 1, 'test log')",
+        [],
+    )
+    .unwrap();
+    for (filters, log_count) in [
+        (&[][..], 1),
+        (&["--state", "residual"], 0),
+        (&["--state", "in_progress"], 0),
+        (&["--state", "retained"], 1),
+        (&["--state", "ReTaInEd"], 1),
+        (&["--state", "retained", "--pod", "pod-1"], 0),
+        (&["--state", "retained", "--target-only"], 0),
+    ] {
+        let mut args = vec!["timeline", "--include-log"];
+        args.extend_from_slice(filters);
+        let page = show_json(dir.path(), &args);
+        let items = page["items"].as_array().unwrap();
+        let logs: Vec<_> = items
+            .iter()
+            .filter(|row| row["entry_kind"] == "kernel_log")
+            .collect();
+        assert_eq!(logs.len(), log_count, "{args:?}");
+        assert!(logs.iter().all(|row| row["temporal_state"] == "retained"));
+        if filters == ["--state", "residual"] {
+            assert_eq!(page["total"], 1);
+            assert_eq!(items[0]["temporal_state"], "residual");
+        }
+    }
+}
+
+#[test]
+fn indicators_other_scope_selects_only_special_range_ips() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    for value in ["192.0.2.1", "::", "8.8.8.8", "10.0.0.1", "127.0.0.1"] {
+        db.execute("INSERT INTO indicators(node_id, indicator_kind, indicator_value, source_table, source_key)
+                    VALUES ('node:w1', 'ip', ?1, 'sockets', ?1)", [value]).unwrap();
+    }
+    for scope in ["other", "OtHeR"] {
+        let page = show_json(dir.path(), &["indicators", "--scope", scope]);
+        assert_eq!(page["total"], 2);
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|row| row["ip_scope"] == "other"));
+        for ip in ["192.0.2.1", "::"] {
+            assert!(items.iter().any(|row| row["indicator_value"] == ip));
+        }
+    }
+}
+
+#[test]
 fn pod_priority_and_repeatable_namespace_filters_precede_paging_across_views() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());
@@ -971,6 +1095,20 @@ fn help_exposes_no_compression_or_legacy_commands() {
     assert!(show_txt.contains("capabilities"));
     assert!(show_txt.contains("activities"));
     assert!(show_txt.contains("code"));
+
+    let files = Command::new(bin())
+        .args(["show", "files", "--help"])
+        .output()
+        .unwrap();
+    assert!(files.status.success());
+    let help = String::from_utf8_lossy(&files.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        help.contains("--file-id or a unique exact --path"),
+        "{help}"
+    );
 }
 
 #[test]

@@ -5,11 +5,13 @@ import asyncio
 import json
 import os
 import re
+import sys
 import threading
 import time
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from itertools import groupby, zip_longest
 
 from prompt_toolkit.application import Application
@@ -17,11 +19,13 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import ANSI, to_formatted_text
-from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding import KeyBindings, KeyPress
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import ConditionalContainer, Dimension, HSplit, Layout, VSplit, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl, UIContent, UIControl
+from prompt_toolkit.layout.margins import Margin
 from prompt_toolkit.layout.processors import AfterInput
-from prompt_toolkit.mouse_events import MouseEventType
+from prompt_toolkit.mouse_events import MouseButton, MouseEventType, MouseModifier
 from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.styles import Style
 
@@ -36,6 +40,7 @@ THEME = Style.from_dict({
     "header": "bg:#111827 #94A3B8",
     "brand": "bold #4DA3FF", "muted": "#64748B", "secondary": "#94A3B8",
     "debug": "bold #111827 bg:#F59E0B", "live": "bold #0B1320 bg:#34D399",
+    "offline": "bold #CBD5E1 bg:#334155",
     "ready": "#34D399", "amber": "bold #FBBF24", "hint": "#7DD3FC",
     "card": "bg:#0F1724 #CBD5E1", "card-border": "#2C4466",
     "question": "bg:#172334 #F8FAFC",
@@ -62,6 +67,7 @@ FALLBACK_MASCOT = tuple("".join(_PIXELS[cell] for cell in row) + "\x1b[0m" for r
 ))
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_MCP_DISCONNECT = re.compile(r"Local MCP (?:transport (?:is )?closed|request timed out or disconnected)")
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 MAX_BLOCK_WIDTH = 132
 BADGES = {
@@ -178,20 +184,26 @@ def _mascot_rows(banner):
     return rows if len(rows) == 5 else FALLBACK_MASCOT
 
 
-def welcome_lines(cols, *, debug, version="1.0.1", mascot=FALLBACK_MASCOT, offline=False, stdio=True):
+def welcome_lines(cols, *, debug, version="1.0.1", mascot=FALLBACK_MASCOT, offline=False, stdio=True,
+                  mcp_connected=True):
     width = max(4, min(MAX_BLOCK_WIDTH, cols - 4))
     inside = width - 2
     mode = [("class:amber", "● DEBUG MODE"), ("class:secondary", "  Randomized mock replies · EC2 disabled")]
     if not debug:
-        transport = "MCP over stdio" if stdio else "local tools"
-        mode = [("class:ready", "● OFFLINE" if offline else "● CONNECTED"),
+        if not stdio:
+            badge, transport = ("class:secondary", "● LOCAL MODE"), "local tools"
+        elif mcp_connected:
+            badge, transport = ("class:ready", "● CONNECTED"), "MCP over stdio"
+        else:
+            badge, transport = ("class:error", "● MCP OFF"), "MCP disconnected"
+        mode = [("class:secondary", "● OFFLINE") if offline else badge,
                 ("class:secondary", "  " + ("Model disabled" if offline else "Ollama") + " · " + transport)]
     info = [
         [("class:brand", "kkrow"), ("class:muted", f" v{version}"), ("", "  ·  MCP Interactive Shell")],
         [("class:secondary", "Kubernetes memory forensics assistant")], mode,
         [("class:hint", "/help"), ("class:muted", " commands · "), ("class:hint", "/clear"),
          ("class:muted", " reset · "), ("class:hint", "/quit"), ("class:muted", " exit")],
-        [("class:muted", "Enter send · Alt+Enter newline · PgUp/PgDn scroll")],
+        [("class:muted", "Enter send · Alt+Enter newline · Wheel/PgUp/PgDn scroll")],
     ]
     # An ANSI background reset should reveal the card behind the mascot.
     art = [[(color.replace("bg:ansidefault", "").replace("bg:default", "").strip(), text)
@@ -301,6 +313,7 @@ class Transcript(UIControl):
         self.height = 1
         self.last_top = 0
         self.width = 0
+        self.mcp_connected = None
         self.laid_out = 0
         self.rows: list[Line] = []
 
@@ -309,12 +322,14 @@ class Transcript(UIControl):
         self.width = 0
         self.top = 0
 
-    def create_content(self, width, height):
+    def _measure(self, width, height):
         ui = self.session
-        if width != self.width or not self.rows:
+        connected = not ui.debug and getattr(ui, "_mcp_connected", lambda: True)()
+        if width != self.width or connected != self.mcp_connected or not self.rows:
             self.width, self.laid_out = width, 0
+            self.mcp_connected = connected
             self.rows = [[]] + welcome_lines(width, debug=ui.debug, offline=ui.offline, stdio=ui.stdio,
-                                              mascot=ui.mascot, version=ui.version) + [[]]
+                                              mcp_connected=connected, mascot=ui.mascot, version=ui.version) + [[]]
         for message in self.messages[self.laid_out:]:
             if message.role == "user":
                 if self.laid_out:
@@ -326,9 +341,13 @@ class Transcript(UIControl):
             self.rows.append([])
             self.laid_out += 1
         tail = thinking_lines(ui.stage, time.monotonic() - ui.started, width) if ui.busy else []
-        count = len(self.rows)
         self.height = max(1, height)
-        self.last_top = max(0, count + len(tail) - self.height)
+        self.last_top = max(0, len(self.rows) + len(tail) - self.height)
+        return tail
+
+    def create_content(self, width, height):
+        tail = self._measure(width, height)
+        count = len(self.rows)
         if self.top is not None and self.top >= self.last_top:
             self.top = None
         first = self.last_top if self.top is None else self.top
@@ -338,17 +357,182 @@ class Transcript(UIControl):
 
     def scroll(self, delta):
         start = self.last_top if self.top is None else min(self.top, self.last_top)
-        target = max(0, start + delta)
-        self.top = target if target < self.last_top else None
+        self.scroll_to(start + delta)
+
+    def scroll_to(self, target):
+        self.top = max(0, target) if target < self.last_top else None
         self.session.app.invalidate()
 
     def mouse_handler(self, event):
-        if event.event_type == MouseEventType.SCROLL_UP:
-            self.scroll(-3)
-        elif event.event_type == MouseEventType.SCROLL_DOWN:
-            self.scroll(3)
-        else:
+        if event.event_type not in (MouseEventType.SCROLL_UP, MouseEventType.SCROLL_DOWN):
             return NotImplemented
+        self.scroll_wheel(event.event_type == MouseEventType.SCROLL_UP, MouseModifier.SHIFT in event.modifiers)
+
+    def scroll_wheel(self, up, shifted):
+        step = max(3, self.height // 2) if shifted else 3
+        self.scroll(-step if up else step)
+
+
+class _TranscriptScrollbar(Margin):
+    def __init__(self, transcript):
+        self.transcript = transcript
+        self.dragging = False
+        self.position = None
+
+    def get_width(self, get_ui_content):
+        return int(self.transcript.last_top > 0)
+
+    def create_margin(self, window_render_info, width, height):
+        view = self.transcript
+        if not width or not height or not view.last_top:
+            self.dragging = False
+            return []
+        thumb = max(1, height * height // (height + view.last_top))
+        top = view.last_top if view.top is None else view.top
+        start = round((height - thumb) * top / view.last_top)
+        thumb_style = "class:hint" if self.dragging else "class:active"
+        rows = []
+        for row in range(height):
+            if row:
+                rows.append(("", "\n"))
+            rows.append((thumb_style, "┃") if start <= row < start + thumb else ("class:card-border", "│"))
+        return rows
+
+    def drag_to(self, y):
+        if self.position is None or not self.transcript.last_top:
+            self.dragging = False
+            return
+        span = max(1, self.position.height - 1)
+        row = min(max(0, y - self.position.ypos), span)
+        self.transcript.scroll_to(round(self.transcript.last_top * row / span))
+
+    def handle_drag_event(self, event):
+        if not self.dragging:
+            return NotImplemented
+        if event.event_type == MouseEventType.MOUSE_MOVE:
+            if event.button == MouseButton.NONE:
+                self.dragging = False
+                self.transcript.session.app.invalidate()
+                return NotImplemented
+            self.drag_to(event.position.y)
+            return None
+        if event.event_type == MouseEventType.MOUSE_UP:
+            self.dragging = False
+            self.transcript.session.app.invalidate()
+            return None
+        return NotImplemented
+
+    def mouse_handler(self, event, *, position):
+        self.position = position
+        if event.event_type == MouseEventType.MOUSE_DOWN and event.button in (MouseButton.LEFT, MouseButton.UNKNOWN):
+            self.dragging = True
+            self.drag_to(event.position.y)
+            return None
+        if event.event_type == MouseEventType.MOUSE_MOVE and (self.dragging or event.button == MouseButton.LEFT):
+            if event.button == MouseButton.NONE:
+                self.dragging = False
+                self.transcript.session.app.invalidate()
+                return NotImplemented
+            self.dragging = True
+            self.drag_to(event.position.y)
+            return None
+        if event.event_type == MouseEventType.MOUSE_UP:
+            if self.dragging:
+                self.dragging = False
+                self.transcript.session.app.invalidate()
+            return None
+        return self.transcript.mouse_handler(event)
+
+
+class _ScrollWindow(Window):
+    def __init__(self, transcript, content=None, *, scrollbar=None, **kwargs):
+        self.transcript = transcript
+        self.scrollbar = scrollbar
+        super().__init__(content, **kwargs)
+
+    def _mouse_handler(self, mouse_event):
+        if self.scrollbar is not None and self.scrollbar.dragging:
+            handled = self.scrollbar.handle_drag_event(mouse_event)
+            if handled is not NotImplemented:
+                return handled
+        return self.transcript.mouse_handler(mouse_event)
+
+    def _write_to_screen_at_index(self, screen, mouse_handlers, write_position, parent_style, erase_bg):
+        if write_position.width <= 0 or write_position.height <= 0:
+            return
+        view = self.transcript
+        if self.content is view and view.last_top and (
+                write_position.width > view.width + 1 or write_position.height > view.height):
+            # Recheck the full width when the viewport grows by even one column or row.
+            view._measure(write_position.width, write_position.height)
+        super()._write_to_screen_at_index(screen, mouse_handlers, write_position, parent_style, erase_bg)
+        if self.content is not view:
+            return
+
+        # Window registers its entire body, including blank cells, but skips margins.
+        width = write_position.width - self.render_info.window_width
+        if width != int(view.last_top > 0):
+            # The new layout changed whether the next frame needs a scrollbar.
+            view.session.app.invalidate()
+        scrollbar = self.right_margins[0]
+        if width:
+            scrollbar.position = write_position
+            right = write_position.xpos + write_position.width
+            scrollbar_mouse = partial(scrollbar.mouse_handler, position=write_position)
+            mouse_handlers.set_mouse_handler_for_range(right - width, right, write_position.ypos,
+                                                       write_position.ypos + write_position.height, scrollbar_mouse)
+        else:
+            scrollbar.dragging = False
+            scrollbar.position = None
+
+
+@contextmanager
+def _console_mouse_mode(app_input):
+    """Temporarily give the TUI mouse input on its own Windows console."""
+    if sys.platform != "win32" or not hasattr(app_input, "console_input_reader"):
+        yield
+        return
+
+    from ctypes import byref, c_uint32, windll
+
+    kernel = windll.kernel32
+    reader = app_input.console_input_reader
+    handle = reader.handle
+    original = c_uint32()
+    try:
+        have_mode = kernel.GetConsoleMode(handle, byref(original))
+    except OSError:
+        have_mode = False
+    if not have_mode:
+        yield
+        return
+
+    mouse_input, extended_flags, quick_edit = 0x0010, 0x0080, 0x0040
+    decode_mouse = getattr(reader, "_handle_mouse", None)
+    had_instance_decoder = "_handle_mouse" in vars(reader) if decode_mouse is not None else False
+
+    def decode_record(record):
+        # The legacy Win32 reader drops ControlKeyState when building a WindowsMouseEvent.
+        # Preserve Shift on wheel records before that conversion. VT readers already report it.
+        mouse_wheeled, shift_pressed = 0x0004, 0x0010
+        if record.EventFlags & mouse_wheeled and record.ControlKeyState & shift_pressed:
+            key = Keys.ScrollDown if record.ButtonState & 0x80000000 else Keys.ScrollUp
+            return [KeyPress(key, data=MouseModifier.SHIFT.value)]
+        return decode_mouse(record)
+
+    try:
+        with suppress(OSError):
+            kernel.SetConsoleMode(handle, (original.value | mouse_input | extended_flags) & ~quick_edit)
+        if decode_mouse is not None:
+            reader._handle_mouse = decode_record
+        yield
+    finally:
+        with suppress(OSError):
+            kernel.SetConsoleMode(handle, original.value)
+        if had_instance_decoder:
+            reader._handle_mouse = decode_mouse
+        elif decode_mouse is not None:
+            del reader._handle_mouse
 
 
 class _ModelAdmission:
@@ -370,6 +554,7 @@ class ChatScreen:
                  banner="", wait_for_run=None, case_input=None, run_input=None, warm_up=None, input=None, output=None):
         self.agent, self.service, self.gate = agent, service, gate
         self.debug, self.offline, self.stdio = debug, offline, stdio
+        self._mcp_lost = False
         self.commands, self.wait_for_run, self.case_input, self.run_input, self.warm_up = commands, wait_for_run, case_input, run_input, warm_up
         self.mascot = _mascot_rows(banner)
         self.version = _plain(os.environ.get("KKROW_CLI_VERSION") or "1.0.1").removeprefix("v")
@@ -384,10 +569,12 @@ class ChatScreen:
         self.agent_lock = asyncio.Lock()
         self.turn_task = None
         self.transcript = Transcript(self)
+        self.scrollbar = _TranscriptScrollbar(self.transcript)
         self.buffer = Buffer(multiline=True, read_only=Condition(lambda: self.busy), on_text_changed=self._edited)
         editor = BufferControl(buffer=self.buffer, input_processors=[AfterInput(self._placeholder)])
-        self.editor = Window(editor, wrap_lines=True, height=Dimension(min=1, max=5), dont_extend_height=True,
-                             style="class:composer", get_line_prefix=self._prefix)
+        self.editor = _ScrollWindow(self.transcript, editor, scrollbar=self.scrollbar, wrap_lines=True,
+                                    height=Dimension(min=1, max=5), dont_extend_height=True, style="class:composer",
+                                    get_line_prefix=self._prefix)
         self.app = Application(
             layout=Layout(self._layout(), focused_element=self.editor), key_bindings=self._keys(),
             full_screen=True, mouse_support=True, style=THEME, color_depth=ColorDepth.TRUE_COLOR,
@@ -405,6 +592,14 @@ class ChatScreen:
             return []
         return matching_commands(self.commands, self.buffer.text, self.debug)
 
+    def _mcp_connected(self) -> bool:
+        if self.debug or not self.stdio or self._mcp_lost or self.service is None:
+            return False
+        if getattr(self.service, "_closed", False):
+            return False
+        worker = getattr(self.service, "_thread", None)
+        return not isinstance(worker, threading.Thread) or worker.is_alive()
+
     def _header(self):
         state = self.agent.state
         pod = state.get("pod") or state.get("focus", {}).get("pod_label") or state.get("focus", {}).get("pod")
@@ -415,8 +610,18 @@ class ChatScreen:
             targets.insert(0, "mock responses · EC2 off")
         elif model and not self.offline:
             targets.append(model)
-        left = [("class:brand", " ◆ kkrow"), ("class:secondary", " / MCP  "),
-                ("class:debug", " DEBUG ") if self.debug else ("class:live", " LIVE ")]
+        channel = " / MCP  " if self.debug or self.stdio else " / LOCAL  "
+        if self.debug:
+            badge = ("class:debug", " DEBUG ")
+        elif self.offline:
+            badge = ("class:offline", " OFFLINE ")
+        elif not self.stdio:
+            badge = ("class:offline", " MCP OFF ")
+        elif self._mcp_connected():
+            badge = ("class:live", " LIVE ")
+        else:
+            badge = ("class:error", " MCP OFF ")
+        left = [("class:brand", " ◆ kkrow"), ("class:secondary", channel), badge]
         counter = f"{self.turns} turn" + ("" if self.turns == 1 else "s") + "  "
         width = self.app.output.get_size().columns
         meta = " · ".join(map(str, targets))
@@ -433,14 +638,23 @@ class ChatScreen:
         else:
             status = ("class:ready", "  ● Ready")
         run = self.agent.state.get("run_id")
-        target = "DEBUG mock" if self.debug else f"run: {run}" if run else "offline" if self.offline else "MCP"
+        if self.debug:
+            target = "DEBUG mock"
+        elif run:
+            target = f"run: {run}"
+        elif self.offline:
+            target = "offline"
+        elif not self.stdio:
+            target = "local"
+        else:
+            target = "MCP" if self._mcp_connected() else "MCP off"
         left = [status, ("class:muted", "  ·  " + target)]
         if self.model_status:
             left.append(("class:secondary", "  ·  " + self.model_status))
         width = self.app.output.get_size().columns
         room = width - _width(left) - 1
-        hints = ("Enter send · Alt+Enter newline · / commands · PgUp/PgDn scroll · /quit exit  ",
-                 "Enter send · Alt+Enter newline · PgUp/PgDn scroll  ", "Enter send · / commands  ")
+        hints = ("Enter send · Alt+Enter newline · / commands · Wheel/PgUp/PgDn scroll · /quit exit  ",
+                 "Enter send · Alt+Enter newline · Wheel/PgUp/PgDn scroll  ", "Enter send · / commands  ")
         hint = next((value for value in hints if display_width(value) <= room), "/help  ")
         return _sides(left, [("class:footer", hint)], width)
 
@@ -478,20 +692,24 @@ class ChatScreen:
         return [fragment for i, row in enumerate(lines) for fragment in ([("", "\n")] if i else []) + row]
 
     def _layout(self):
+        window = partial(_ScrollWindow, self.transcript, scrollbar=self.scrollbar)
+
         def bar(text, style="", height=1):
-            return Window(FormattedTextControl(text), height=height, style=style, always_hide_cursor=True)
+            return window(FormattedTextControl(text), height=height, style=style, always_hide_cursor=True)
 
         def edge(top):
             return _edge(max(2, self.app.output.get_size().columns - 2), top, color=self._border_style(), margin=1)
 
         def flank():
-            return Window(width=1, char="│", style=self._border_style)
+            return window(width=1, char="│", style=self._border_style)
 
-        middle = VSplit([Window(width=1), flank(), self.editor, flank(), Window(width=1)])
-        scrolled = " ↓ Scrolled up · Ctrl+End to jump to latest "
+        middle = VSplit([window(width=1), flank(), self.editor, flank(), window(width=1)])
+        scrolled = " ↓ Scrolled up · Wheel/Ctrl+End to jump to latest "
         return HSplit([
             bar(self._header, "class:header"),
-            Window(self.transcript, height=Dimension(min=1, weight=1), always_hide_cursor=True),
+            window(self.transcript, height=Dimension(min=1, weight=1), always_hide_cursor=True,
+                   ignore_content_width=True, ignore_content_height=True,
+                   right_margins=[self.scrollbar]),
             ConditionalContainer(bar(lambda: _sides([], [("class:scrolled", scrolled)],
                                                      self.app.output.get_size().columns)),
                                  Condition(lambda: bool(self.transcript.messages) and self.transcript.top is not None)),
@@ -548,6 +766,12 @@ class ChatScreen:
             else:
                 self.buffer.cursor_down()
 
+        @keys.add(Keys.ScrollUp)
+        @keys.add(Keys.ScrollDown)
+        def wheel(event):
+            self.transcript.scroll_wheel(event.key_sequence[-1].key == Keys.ScrollUp,
+                                         event.data == MouseModifier.SHIFT.value)
+
         @keys.add("pageup")
         @keys.add("pagedown")
         @keys.add("c-up")
@@ -586,7 +810,13 @@ class ChatScreen:
 
         return keys
 
+    def _check_mcp_error(self, result):
+        errors = (result.get("error"), result.get("message") if result.get("status") == "error" else None)
+        if any(isinstance(error, str) and _MCP_DISCONNECT.search(error) for error in errors):
+            self._mcp_lost = True
+
     def _append_result(self, result, elapsed=None, tone=None):
+        self._check_mcp_error(result)
         tone = tone or style.tone_of(result)
         text = result.get("message") or result.get("error")
         if not text and tone == "approval_required":
@@ -661,6 +891,7 @@ class ChatScreen:
             async with self.agent_lock:
                 result = await asyncio.to_thread(self._handle, question)
                 if self.cancelled.is_set():
+                    self._check_mcp_error(result)
                     if self.agent.state.get("pending"):
                         await asyncio.to_thread(self.agent.resume_approval, False)
                     message = ("Question cancelled." if result.get("status") == "cancelled"
@@ -674,6 +905,7 @@ class ChatScreen:
                 else:
                     self._append_result(result, time.monotonic() - self.started)
         except Exception as exc:
+            self._check_mcp_error({"error": str(exc)})
             self.approval = bool(self.agent.state.get("pending"))
             if self.cancelled.is_set():
                 self._append_result({"status": "notice", "message": "Question cancelled."})
@@ -702,7 +934,8 @@ class ChatScreen:
                 for result in notices:
                     self._append_result(result, tone="notice")
             except Exception as exc:
-                self._append_result({"status": "error", "message": safe_text(str(exc))})
+                self._append_result({"status": "error", "error": str(exc), "message": safe_text(str(exc))})
+                self.app.invalidate()
                 break
             self.app.invalidate()
 
@@ -744,7 +977,8 @@ class ChatScreen:
             if self.warm_up and not self.offline:
                 jobs.append(asyncio.create_task(asyncio.to_thread(prepare)))
         try:
-            await self.app.run_async()
+            with _console_mouse_mode(self.app.input):
+                await self.app.run_async()
         except (EOFError, KeyboardInterrupt):
             pass
         finally:

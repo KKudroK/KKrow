@@ -350,37 +350,94 @@ pub struct ElfCore {
     pub covered_file_ranges: Vec<FileByteRange>,
 }
 
+fn map_elf64(path: &Path) -> Result<Mmap> {
+    let file =
+        File::open(path).with_context(|| format!("Failed to open ELF core: {}", path.display()))?;
+    let map = unsafe { MmapOptions::new().map(&file) }
+        .with_context(|| format!("Failed to mmap ELF core: {}", path.display()))?;
+    if map.len() < 64 || &map[0..4] != b"\x7fELF" {
+        bail!("Not a valid ELF64 file: {}", path.display());
+    }
+    if map[4] != 2 || map[5] != 1 {
+        bail!("Expected ELF64 little-endian: {}", path.display());
+    }
+    Ok(map)
+}
+
+fn program_header_count(data: &[u8]) -> Result<usize> {
+    let count = read_u16_le(data, 56)?;
+    if count != 0xffff {
+        return Ok(usize::from(count));
+    }
+    let section = usize::try_from(read_u64_le(data, 40)?)?;
+    anyhow::ensure!(
+        section >= 64 && read_u16_le(data, 58)? >= 64 && section <= data.len() - 64,
+        "Missing ELF extended program header count"
+    );
+    Ok(read_u32_le(data, section + 44)? as usize)
+}
+
+fn file_range_present(offset: u64, size: u64, file_len: u64) -> bool {
+    size == 0 || offset.checked_add(size).is_some_and(|end| end <= file_len)
+}
+
+/// Check the ELF type and the declared file ranges without decoding process memory or notes.
+pub fn validate_elf_core_file(path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        path.is_file(),
+        "Expected a regular ELF file: {}",
+        path.display()
+    );
+    let data = map_elf64(path)?;
+    anyhow::ensure!(read_u16_le(&data, 16)? == 4, "Expected ELF ET_CORE");
+    let count = program_header_count(&data)?;
+    if count > 0 {
+        ElfCore::validate_segments(&data, count)?;
+    }
+    // Some cores (including gcore output) end with a section header table.
+    let section = read_u64_le(&data, 40)?;
+    let mut sections = u64::from(read_u16_le(&data, 60)?);
+    if section != 0 || sections != 0 {
+        let stride = u64::from(read_u16_le(&data, 58)?);
+        let len = data.len() as u64;
+        anyhow::ensure!(
+            stride >= 64 && section >= 64 && section <= len - 64,
+            "Invalid or truncated ELF section header table"
+        );
+        if sections == 0 {
+            sections = read_u64_le(&data, section as usize + 32)?;
+        }
+        anyhow::ensure!(
+            sections > 0 && sections <= (len - section) / stride,
+            "Truncated ELF section header table"
+        );
+        for i in 0..sections {
+            let header = (section + i * stride) as usize;
+            let kind = read_u32_le(&data, header + 4)?;
+            // SHT_NULL and SHT_NOBITS have no file payload.
+            if !matches!(kind, 0 | 8) {
+                let offset = read_u64_le(&data, header + 24)?;
+                let size = read_u64_le(&data, header + 32)?;
+                anyhow::ensure!(
+                    file_range_present(offset, size, len),
+                    "Truncated ELF section {i}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ElfCore {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_mappings(path, &[])
     }
 
     pub fn open_with_mappings(path: &Path, manifest_mappings: &[MappingInfo]) -> Result<Self> {
-        let file = File::open(path)
-            .with_context(|| format!("Failed to open ELF core: {}", path.display()))?;
-        let map = unsafe { MmapOptions::new().map(&file) }
-            .with_context(|| format!("Failed to mmap ELF core: {}", path.display()))?;
-        if map.len() < 64 || &map[0..4] != b"\x7fELF" {
-            bail!("Not a valid ELF64 file: {}", path.display());
-        }
-        if map[4] != 2 || map[5] != 1 {
-            bail!("Expected ELF64 little-endian: {}", path.display());
-        }
-
+        let map = map_elf64(path)?;
         let e_phoff = usize::try_from(read_u64_le(&map, 32)?)?;
-        let e_shoff = usize::try_from(read_u64_le(&map, 40)?)?;
         let e_phentsize = read_u16_le(&map, 54)? as usize;
-        let e_phnum_raw = read_u16_le(&map, 56)? as usize;
-        let e_shentsize = read_u16_le(&map, 58)? as usize;
-        let e_phnum = if e_phnum_raw == 0xffff {
-            anyhow::ensure!(
-                e_shoff > 0 && e_shentsize >= 64 && e_shoff <= map.len() - 64,
-                "Missing ELF extended program header count"
-            );
-            read_u32_le(&map, e_shoff + 44)? as usize
-        } else {
-            e_phnum_raw
-        };
+        let e_phnum = program_header_count(&map)?;
         anyhow::ensure!(
             e_phnum == 0 || (e_phentsize >= 56 && e_phoff >= 64),
             "Invalid ELF program header table"
@@ -478,11 +535,16 @@ impl ElfCore {
         if read_u16_le(data, 16)? != 4 || read_u16_le(data, 18)? != 62 {
             bail!("Expected x86-64 ET_CORE: {}", self.path.display());
         }
+        Self::validate_segments(data, program_header_count(data)?)
+    }
+
+    fn validate_segments(data: &[u8], count: usize) -> Result<()> {
         let table = read_u64_le(data, 32)?;
         let entry_size = u64::from(read_u16_le(data, 54)?);
-        let count = u64::from(read_u16_le(data, 56)?);
+        let count = count as u64;
         let file_size = data.len() as u64;
-        if entry_size < 56
+        if table < 64
+            || entry_size < 56
             || count == 0
             || table
                 .checked_add(entry_size * count)
@@ -498,10 +560,7 @@ impl ElfCore {
             let address = read_u64_le(data, off + 16)?;
             let file_bytes = read_u64_le(data, off + 32)?;
             let memory_bytes = read_u64_le(data, off + 40)?;
-            if file_offset
-                .checked_add(file_bytes)
-                .filter(|&end| end <= file_size)
-                .is_none()
+            if !file_range_present(file_offset, file_bytes, file_size)
                 || address.checked_add(memory_bytes).is_none()
                 || (kind == 1 && file_bytes > memory_bytes)
             {

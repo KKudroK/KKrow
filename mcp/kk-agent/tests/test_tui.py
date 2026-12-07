@@ -1,4 +1,5 @@
 import asyncio
+import ctypes
 import io
 import json
 import os
@@ -8,13 +9,17 @@ import unittest
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from prompt_toolkit.formatted_text.utils import fragment_list_to_text as plain
+from prompt_toolkit.input import DummyInput
 from prompt_toolkit.input.defaults import create_pipe_input
+from prompt_toolkit.key_binding import KeyPress
+from prompt_toolkit.keys import Keys
+from prompt_toolkit.mouse_events import MouseModifier
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.styles import default_ui_style, merge_styles
 
@@ -266,6 +271,122 @@ class Terminal(DummyOutput):
         return self.size
 
 
+class ConnectionTests(unittest.TestCase):
+    def test_header_welcome_and_footer_modes(self):
+        live = SimpleNamespace(_closed=False, _thread=threading.current_thread())
+        closed = SimpleNamespace(_closed=True)
+        dead = SimpleNamespace(_closed=False, _thread=threading.Thread())
+        cases = [
+            # debug, offline, stdio, service, channel, badge style/text, welcome text, footer
+            (True, False, False, None, "MCP", "debug", "DEBUG", "● DEBUG MODE", "DEBUG mock"),
+            (False, True, True, live, "MCP", "offline", "OFFLINE", "● OFFLINE  Model disabled · MCP over stdio", "offline"),
+            (False, True, True, None, "MCP", "offline", "OFFLINE", "● OFFLINE  Model disabled · MCP disconnected", "offline"),
+            (False, True, False, live, "LOCAL", "offline", "OFFLINE", "● OFFLINE  Model disabled · local tools", "offline"),
+            (False, False, False, live, "LOCAL", "offline", "MCP OFF", "● LOCAL MODE  Ollama · local tools", "local"),
+            (False, False, True, live, "MCP", "live", "LIVE", "● CONNECTED  Ollama · MCP over stdio", "MCP"),
+        ]
+        for service in (None, closed, dead):
+            cases.append((False, False, True, service, "MCP", "error", "MCP OFF",
+                          "● MCP OFF  Ollama · MCP disconnected", "MCP off"))
+        for debug, offline, stdio, service, channel, color, badge, welcome, footer in cases:
+            with self.subTest(debug=debug, offline=offline, stdio=stdio, service=service):
+                ui = tui.ChatScreen(DebugMockAgent(), commands={}, input=DummyInput(), output=Terminal(),
+                                    debug=debug, offline=offline, stdio=stdio, service=service)
+                header = ui._header()
+                self.assertIn(("class:secondary", f" / {channel}  "), header)
+                self.assertIn(("class:" + color, f" {badge} "), header)
+                self.assertEqual(" LIVE " in plain(header), badge == "LIVE")
+                self.assertIn(("class:muted", "  ·  " + footer), ui._footer())
+                content = ui.transcript.create_content(96, 25)
+                card = "\n".join(plain(content.get_line(i)) for i in range(content.line_count))
+                self.assertIn(welcome, card)
+                self.assertEqual("● CONNECTED" in card, badge == "LIVE")
+
+    def test_only_transport_failures_mark_the_session_disconnected(self):
+        for result in (
+            {"status": "error", "error": "Operation failed: Local MCP transport closed."},
+            {"status": "error", "message": "Local MCP transport is closed"},
+            {"status": "error", "message": "Try again", "error": "Local MCP request timed out or disconnected"},
+        ):
+            with self.subTest(result=result):
+                ui = tui.ChatScreen(DebugMockAgent(), commands={}, service=object(), input=DummyInput(), output=Terminal())
+                for benign in ({"status": "ok", "message": "Example error: Local MCP transport closed"},
+                               {"status": "error", "error": "Unknown dump"}):
+                    ui._append_result(benign)
+                self.assertIn(" LIVE ", plain(ui._header()))
+                ui._append_result(result)
+                ui._append_result({"status": "ok", "message": "Local command completed"})
+                self.assertIn(" MCP OFF ", plain(ui._header()))
+
+
+class ConsoleMouseModeTests(unittest.TestCase):
+    def setUp(self):
+        self.console = SimpleNamespace(console_input_reader=SimpleNamespace(handle=123))
+        self.original = 0x0247  # Quick Edit, VT input, and the usual cooked input flags.
+
+        def read_mode(handle, pointer):
+            self.assertEqual(handle, 123)
+            ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint32)).contents.value = self.original
+            return 1
+
+        self.kernel = Mock()
+        self.kernel.GetConsoleMode.side_effect = read_mode
+        self.win_api = patch("ctypes.windll", SimpleNamespace(kernel32=self.kernel), create=True)
+
+    def test_restores_console_on_normal_and_exceptional_exit(self):
+        with self.win_api, patch("sys.platform", "win32"):
+            for raise_inside in (False, True):
+                with self.subTest(raise_inside=raise_inside):
+                    self.kernel.reset_mock()
+                    enabled = (self.original | 0x0010 | 0x0080) & ~0x0040
+                    with ExitStack() as stack:
+                        if raise_inside:
+                            stack.enter_context(self.assertRaisesRegex(RuntimeError, "test exit"))
+                        with tui._console_mouse_mode(self.console):
+                            self.kernel.GetConsoleMode.assert_called_once()
+                            self.kernel.SetConsoleMode.assert_called_once_with(123, enabled)
+                            if raise_inside:
+                                raise RuntimeError("test exit")
+                    self.assertEqual(self.kernel.SetConsoleMode.call_args_list, [call(123, enabled), call(123, self.original)])
+
+    def test_failed_console_calls_still_allow_the_app_to_run(self):
+        with self.win_api, patch("sys.platform", "win32"):
+            for failure in (0, OSError("no console")):
+                with self.subTest(failure=failure):
+                    self.kernel.GetConsoleMode.side_effect = [failure]
+                    with tui._console_mouse_mode(self.console):
+                        self.kernel.SetConsoleMode.assert_not_called()
+            self.kernel.GetConsoleMode.side_effect = [1]
+            self.kernel.SetConsoleMode.side_effect = [OSError("set mode"), OSError("restore mode")]
+            with tui._console_mouse_mode(self.console):
+                self.assertEqual(self.kernel.SetConsoleMode.call_count, 1)
+            self.assertEqual(self.kernel.SetConsoleMode.call_count, 2)
+
+    def test_classic_console_preserves_shift_from_each_native_wheel_record(self):
+        reader = self.console.console_input_reader
+        original_decoder = reader._handle_mouse = Mock(return_value=[])
+        record = SimpleNamespace(EventFlags=4, ControlKeyState=0x10, ButtonState=120 << 16)
+        with self.win_api, patch("sys.platform", "win32"), tui._console_mouse_mode(self.console):
+            for delta, key in ((120, Keys.ScrollUp), (-120, Keys.ScrollDown)):
+                record.ButtonState = delta << 16
+                press, = reader._handle_mouse(record)
+                self.assertEqual((press.key, press.data), (key, MouseModifier.SHIFT.value))
+            original_decoder.assert_not_called()
+            for flags, modifiers in ((4, 0), (0, 0x10)):
+                record.EventFlags, record.ControlKeyState = flags, modifiers
+                self.assertIs(reader._handle_mouse(record), original_decoder.return_value)
+            self.assertEqual(original_decoder.call_count, 2)
+        self.assertIs(reader._handle_mouse, original_decoder)
+
+    def test_posix_and_pipe_input_skip_console_api(self):
+        with create_pipe_input() as pipe, self.win_api:
+            for platform, source in (("linux", self.console), ("darwin", self.console), ("win32", pipe)):
+                with self.subTest(platform=platform), patch("sys.platform", platform):
+                    with tui._console_mouse_mode(source):
+                        pass
+        self.assertEqual(self.kernel.mock_calls, [])
+
+
 class InteractionTests(unittest.IsolatedAsyncioTestCase):
     async def until(self, predicate):
         async with asyncio.timeout(4):
@@ -306,6 +427,179 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.pipe.send_text(text + "\r")
         await self.until(lambda: self.ui.turns > count and not self.ui.busy)
 
+    async def start_scrollable(self):
+        agent = DebugMockAgent()
+        agent.handle = Mock(return_value={"status": "ok", "message": "\n".join(f"row {i}" for i in range(80))})
+        await self.start(agent)
+        await self.send_turn("saved question")
+        await self.until(lambda: "row 79" in self.screen() and self.screen().splitlines()[1][-1] == "│")
+        return self.ui.transcript
+
+    async def wheel_pair(self, up, down, step=3):
+        view = self.ui.transcript
+        before = view.top
+        self.pipe.send_text(up)
+        await self.until(lambda: view.top == before - step)
+        self.pipe.send_text(down)
+        await self.until(lambda: view.top == before)
+
+    async def test_sgr_wheel_in_every_region_with_a_draft_and_open_palette(self):
+        view = await self.start_scrollable()
+        # The last visible transcript row is empty. Its right-hand cells still accept a wheel.
+        self.assertFalse(self.screen().splitlines()[view.height][:-1].strip())
+        bottom = view.last_top
+        self.pipe.send_text(f"\x1b[<64;90;{1 + view.height}M")
+        await self.until(lambda: view.top == bottom - 3 and "Scrolled up" in self.screen())
+        self.pipe.send_text("/cl")
+        await self.until(lambda: "─ Commands " in self.screen() and self.ui.buffer.text == "/cl")
+        lines = self.screen().splitlines()
+        banner = next(i for i, line in enumerate(lines, 1) if "Scrolled up" in line)
+        palette = next(i for i, line in enumerate(lines, 1) if "─ Commands " in line)
+        self.assertIn("kkrow ❯ /cl", lines[23])
+        for region, col, row in [
+            ("header", 5, 1), ("transcript", 5, 6), ("empty cells", 90, 6), ("scrollbar", 96, 6),
+            ("banner", 75, banner), ("palette", 8, palette + 1),
+            ("composer top", 4, 23), ("margin left", 1, 24), ("flank left", 2, 24),
+            ("draft", 14, 24), ("flank right", 95, 24), ("margin right", 96, 24),
+            ("composer bottom", 12, 25), ("footer", 22, 26),
+        ]:
+            with self.subTest(region=region):
+                await self.wheel_pair(f"\x1b[<64;{col};{row}M", f"\x1b[<65;{col};{row}M")
+                self.assertEqual((self.ui.buffer.text, self.ui.buffer.cursor_position, self.ui.selected), ("/cl", 3, 0))
+
+    async def test_shift_x10_and_urxvt_wheel_in_both_directions(self):
+        view = await self.start_scrollable()
+        self.pipe.send_text("\x1b[5~")
+        await self.until(lambda: "Scrolled up" in self.screen())
+        step = view.height // 2
+        self.assertGreater(step, 3)
+        await self.wheel_pair("\x1b[<68;5;6M", "\x1b[<69;5;6M", step)
+        # The editor uses the window fallback, the transcript handles the same gesture directly.
+        await self.wheel_pair("\x1b[<68;15;24M", "\x1b[<69;15;24M", step)
+        coords = chr(32 + 5) + chr(32 + 6)
+        await self.wheel_pair("\x1b[M" + chr(96) + coords, "\x1b[M" + chr(97) + coords)
+        await self.wheel_pair("\x1b[96;5;6M", "\x1b[97;5;6M")
+
+    async def test_scroll_keys_leave_command_history_and_cursor_alone(self):
+        view = await self.start_scrollable()
+        self.pipe.send_text("draft\x1b[5~")
+        await self.until(lambda: "Scrolled up" in self.screen() and self.ui.buffer.text == "draft")
+        self.assertIn("saved question", self.ui.buffer.history.get_strings())
+        top = view.top
+        processor = self.ui.app.key_processor
+        for press, expected in (
+            (KeyPress(Keys.ScrollUp), top - 3), (KeyPress(Keys.ScrollDown), top),
+            (KeyPress(Keys.ScrollUp, MouseModifier.SHIFT.value), top - view.height // 2),
+            (KeyPress(Keys.ScrollDown, MouseModifier.SHIFT.value), top),
+        ):
+            processor.feed(press)
+            self.ui.app.context.copy().run(processor.process_keys)
+            self.assertEqual(view.top, expected)
+            self.assertEqual((self.ui.buffer.text, self.ui.buffer.cursor_position), ("draft", 5))
+
+    async def test_wheel_works_while_waiting_for_a_reply(self):
+        view = await self.start_scrollable()
+        release = threading.Event()
+        def wait_for_reply(_):
+            release.wait(5)
+            return {"status": "ok", "message": "done"}
+        self.ui.agent.handle = wait_for_reply
+        try:
+            self.pipe.send_text("next\r")
+            await self.until(lambda: "WORKING" in self.screen())
+            self.pipe.send_text("\x1b[5~")
+            await self.until(lambda: view.top is not None and "Scrolled up" in self.screen())
+            await self.wheel_pair("\x1b[<64;14;24M", "\x1b[<65;14;24M")
+            self.assertTrue(self.ui.busy)
+        finally:
+            release.set()
+
+    async def test_scrollbar_size_click_position_and_disappearance(self):
+        view = await self.start_scrollable()
+        def track():
+            return "".join(row[-1] for row in self.screen().splitlines()[1:1 + view.height])
+        thumb = view.height ** 2 // (view.height + view.last_top)
+        self.assertEqual(track(), "│" * (view.height - thumb) + "┃" * thumb)
+        self.pipe.send_text("\x1b[<0;96;2M")
+        await self.until(lambda: view.top == 0 and track().startswith("┃") and "Scrolled up" in self.screen())
+        row = 8
+        expected = round((row - 2) * view.last_top / (view.height - 1))
+        self.pipe.send_text(f"\x1b[<0;96;{row}M")
+        await self.until(lambda: view.top == expected and track().startswith("│") and track().endswith("│"))
+        self.pipe.send_text(f"\x1b[<0;96;{1 + view.height}M")
+        await self.until(lambda: view.top is None and track().endswith("┃") and "row 79" in self.screen())
+        # Drag the scrollbar thumb up (including dragging slightly off-rail horizontally) and release.
+        self.pipe.send_text("\x1b[<0;96;20M")
+        await self.until(lambda: self.ui.scrollbar.dragging)
+        self.pipe.send_text("\x1b[<32;70;2M")
+        await self.until(lambda: view.top == 0 and track().startswith("┃"))
+        mid_row = 10
+        expected_mid = round((mid_row - 2) * view.last_top / (view.height - 1))
+        self.pipe.send_text(f"\x1b[<32;96;{mid_row}M")
+        await self.until(lambda: view.top == expected_mid)
+        self.pipe.send_text(f"\x1b[<0;96;{mid_row}m")
+        await self.until(lambda: not self.ui.scrollbar.dragging)
+        self.terminal.size = Size(rows=130, columns=96)
+        self.ui.app.invalidate()
+        await self.until(lambda: view.last_top == 0 and view.width == 96)
+        self.assertEqual(set(track()), {" "})
+
+    async def test_widening_by_one_column_can_hide_the_scrollbar(self):
+        await self.start()
+        view = self.ui.transcript
+        self.terminal.size = Size(rows=26, columns=95)
+        # These eight answer lines each wrap at 95 columns, but fit exactly at 96.
+        view.messages.append(tui.Message("assistant", "\n".join(["a" * 90] * 8)))
+        self.ui.app.invalidate()
+        await self.until(lambda: view.last_top > 0 and view.width == 94)
+        self.terminal.size = Size(rows=26, columns=96)
+        self.ui.app.invalidate()
+        await self.until(lambda: view.last_top == 0 and view.width == 96)
+        self.assertEqual(self.screen().splitlines()[1][-1], " ")
+
+    async def test_composer_click_drag_and_double_click(self):
+        await self.start()
+        self.pipe.send_text("alpha beta")
+        await self.until(lambda: "alpha beta" in self.screen())
+        col = self.screen().splitlines()[23].index("alpha") + 1
+        buffer = self.ui.buffer
+        self.pipe.send_text(f"\x1b[<0;{col + 1};24M")
+        await self.until(lambda: buffer.cursor_position == 1)
+        self.pipe.send_text(f"\x1b[<32;{col + 4};24M\x1b[<0;{col + 4};24m")
+        await self.until(lambda: buffer.document.selection_range() == (1, 4))
+        click = f"\x1b[<0;{col + 7};24M\x1b[<0;{col + 7};24m"
+        self.pipe.send_text(click * 2)
+        await self.until(lambda: buffer.document.selection_range() == (6, 10))
+        self.assertEqual(buffer.text, "alpha beta")
+
+    async def test_service_close_updates_idle_header_footer_and_cached_welcome(self):
+        service = SimpleNamespace(_closed=False, _thread=threading.current_thread())
+        await self.start(debug=False, service=service)
+        self.assertIn(" LIVE ", self.screen().splitlines()[0])
+        self.assertIn("● CONNECTED", self.screen())
+        service._closed = True
+        self.assertIn(" MCP OFF ", plain(self.ui._header()))
+        await self.until(lambda: "● MCP OFF" in self.screen() and "MCP off" in self.screen().splitlines()[-1])
+        self.assertNotIn(" LIVE ", self.screen().splitlines()[0])
+        self.assertNotIn("● CONNECTED", self.screen())
+
+    async def test_turn_exception_updates_connection_status(self):
+        agent = DebugMockAgent()
+        agent.handle = Mock(side_effect=RuntimeError("Local MCP transport closed"))
+        await self.start(agent, debug=False, service=object())
+        self.assertIn(" LIVE ", self.screen().splitlines()[0])
+        await self.send_turn("question")
+        await self.until(lambda: " MCP OFF " in self.screen().splitlines()[0])
+        self.assertIn("Local MCP transport closed", self.screen())
+
+    async def test_monitor_exception_repaints_disconnected_badge(self):
+        agent = DebugMockAgent()
+        agent.poll_notifications = Mock(side_effect=RuntimeError("Local MCP request timed out or disconnected"))
+        await self.start(agent, debug=False, service=object())
+        self.assertIn(" LIVE ", self.screen().splitlines()[0])
+        await self.until(lambda: " MCP OFF " in self.screen().splitlines()[0])
+        self.assertIn("● MCP OFF", self.screen())
+
     async def test_headless_debug_conversation_clear_and_quit(self):
         with patch.dict(os.environ, KKROW_DEBUG_DELAY_MS="180"):
             await self.start()
@@ -330,7 +624,7 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("YOU", self.screen())
         self.assertIn("2 turns", self.screen())
         self.pipe.send_text("/clear\r")
-        await self.until(lambda: not messages and "0 turns" in self.screen())
+        await self.until(lambda: not self.ui.busy and not messages and "0 turns" in self.screen())
         self.assertIn("MCP Interactive Shell", self.screen())
         self.assertNotIn("ANSWER", self.screen())
         self.pipe.send_text("/quit\r")
@@ -359,7 +653,7 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.pipe.send_bytes(b"\x1b[B")
         await self.until(lambda: self.ui.buffer.text == "")
         self.pipe.send_bytes(b"\x0c")
-        await self.until(lambda: not self.ui.transcript.messages)
+        await self.until(lambda: not self.ui.busy and not self.ui.transcript.messages)
         self.pipe.send_bytes(b"\x03")
         self.assertEqual(await asyncio.wait_for(self.task, 3), 0)
 

@@ -630,7 +630,8 @@ pub(crate) fn save_kernel_structures_v13(
     // Save interface identities even when their address lists are empty. They
     // take priority over bulk FD/socket objects in the shared inventory budget.
     let mut interface_objects = Vec::new();
-    for interface in host_interfaces(kernel) {
+    let (interfaces, traversal_omissions) = host_interfaces(kernel);
+    for interface in interfaces {
         add(
             "net_device",
             &format!("{:#x}", interface.kernel_address),
@@ -682,7 +683,7 @@ pub(crate) fn save_kernel_structures_v13(
 
     let mut filter_count_by_sock: HashMap<u64, i64> = HashMap::new();
     let mut saved_count = 0usize;
-    let mut omitted_count = 0usize;
+    let mut omitted_count = traversal_omissions;
 
     while let Some((name, address)) = interface_objects.next().or_else(|| pending.pop_first()) {
         if !seen_structs.insert((name, address)) {
@@ -992,9 +993,10 @@ pub(crate) fn save_kernel_structures_v13(
 
     db.execute(
         "INSERT INTO coverage(node_id, subsystem, scope_kind, item_count, capped, limit_value, omitted_count, status, note)
-         VALUES (?1, 'kernel_structures', 'isf_structs', ?2, ?3, ?4, ?5, ?6, 'Counts are kernel structures')",
+         VALUES (?1, 'kernel_structures', 'isf_structs', ?2, ?3, ?4, ?5, ?6, ?7)",
         params![node_id, saved_count as i64, omitted_count > 0, MAX_KERNEL_STRUCTURES as i64,
-                omitted_count as i64, if omitted_count > 0 { "capped" } else { "complete_for_policy" }],
+                omitted_count as i64, if omitted_count > 0 { "capped" } else { "complete_for_policy" },
+                if traversal_omissions > 0 { "Counts are kernel structures. Omitted count includes at least one entry per truncated interface or address list." } else { "Counts are kernel structures" }],
     )?;
 
     // Store page-cache file extents directly into `file_extents` + `content_blobs`.
