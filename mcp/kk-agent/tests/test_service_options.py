@@ -21,6 +21,13 @@ class ScenarioCLIOptions(unittest.TestCase):
             cli.show(Path("out"), view, **selectors)
         return run.call_args.args[0]
 
+    def test_pod_namespace_grouping_maps_to_the_native_opt_in_flag(self):
+        args = self.args("pods", node="worker-2", query="tools", kind="active", option=["group_namespace"])
+        self.assertEqual(args[args.index("pods"):],
+                         ["pods", "--namespace", "tools", "--state", "active", "--group-by-namespace"])
+        self.assertEqual(args[args.index("--node") + 1], "worker-2")
+        self.assertNotIn("--group-by-namespace", self.args("pods"))
+
     def test_every_allowed_extra_flag_is_declared_upstream(self):
         for view, options in rrudrok_cli.OPTIONS.items():
             for option, (flag, *_) in options.items():
@@ -183,6 +190,32 @@ class ScenarioServiceOptions(unittest.TestCase):
         service.roots = []
         service.audit = Mock()
         return service
+
+    def test_pod_namespace_groups_keep_native_total_and_scope_from_one_page(self):
+        from agent.screens import pod_counts_lead, render_screen
+
+        class GroupedCLI:
+            def show_page(self, path, view, **selectors):
+                return native_page(path, view, **selectors)
+
+        rows = [{"namespace": "tools", "observations": 7}]
+        native_page = Mock(return_value={"schema": "pod_namespaces/v1", "items": rows,
+                                         "total": 12, "offset": 2, "has_more": True})
+        service = self.service([])
+        service.cli = GroupedCLI()
+        result = service.get_result("r1", "pods", node="worker-2", option=["group_namespace"], limit=1, offset=2)
+        native_page.assert_called_once_with(Path("out"), "pods", node="worker-2", option=["group_namespace"], limit=1, offset=2)
+        evidence = result["evidence"]
+        self.assertEqual(evidence["data"], rows)
+        self.assertEqual(evidence["digest"]["total"], 12)
+        self.assertTrue(evidence["digest"]["known_total"])
+        self.assertEqual(pod_counts_lead(result), "파드에서 관측된 Kubernetes 네임스페이스 12개")
+        text, shown = render_screen(evidence, start=3)
+        self.assertEqual(shown, 1)
+        self.assertIn("Kubernetes 네임스페이스 목록 (node=worker-2)", text)
+        self.assertIn("3. tools · 파드 관측 7건", text)
+        self.assertIn("전체 12개 중 1개 표시", text)
+        self.assertNotIn("고유 파드", text)
 
     def test_filter_owners_use_only_correlated_entities(self):
         common = {"node_id": "node-a", "filter_kind": "classic", "insn_count": 4}

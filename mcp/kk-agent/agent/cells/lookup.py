@@ -476,6 +476,13 @@ def compare_runs(agent, alias, screen):
         return {"status": "clarification", "message": f"비교할 run을 하나 지정해 주세요.{suffix}{listed}"}
     prior = candidates[0]
     filters = {key: value for key, value in screen.items() if key != "view"}
+    scope = filters.get("k8s_scope") or {}
+    if screen["view"] == "pod" and scope.get("kind") == "pod":
+        name = scope["value"]
+        if "/" in name:
+            filters["pod"] = name  # each capture resolves its own Pod UID
+        elif name != filters["pod"]:
+            return {"status": "clarification", "message": "파드 상세를 비교하려면 namespace/name 또는 파드 UID를 알려 주세요."}
     decision = RouteDecision("query", view=screen["view"], filters=filters)
     # The same selectors on both runs; a PID belongs to one capture, so none is read from the question.
     a = query_fixed.run(agent, decision, run_id=prior, whole_run=True, infer_pid=False, answer_role="view")

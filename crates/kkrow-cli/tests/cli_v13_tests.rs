@@ -1594,6 +1594,61 @@ fn pod_aggregates_precede_paging_and_use_the_same_scope_as_rows() {
             .len(),
         1
     );
+
+    conn.execute_batch(
+        "INSERT INTO pods(node_id,pod_uid,pod_name,pod_namespace,state,confidence) VALUES
+          ('node:w2','pod-3','unknown-0',NULL,'active','low'),
+          ('node:w2','pod-4','unknown-1','','active','low');",
+    )
+    .unwrap();
+    let top = query(&["--limit", "1", "pods", "--group-by-namespace"], true);
+    assert_eq!(top["schema"], "pod_namespaces/v1");
+    assert_eq!(top["total"], 2);
+    assert_eq!(top["has_more"], true);
+    assert_eq!(
+        top["items"],
+        json!([{"namespace": "prod", "observations": 3}])
+    );
+    let second = query(
+        &[
+            "--limit",
+            "1",
+            "--offset",
+            "1",
+            "pods",
+            "--group-by-namespace",
+        ],
+        false,
+    );
+    assert_eq!(second["total"], 2);
+    assert_eq!(second["has_more"], false);
+    assert_eq!(
+        second["items"],
+        json!([{"namespace": "tools", "observations": 1}])
+    );
+    let restricted = query(
+        &[
+            "--node",
+            "worker-2",
+            "--pod",
+            "prod/web-0",
+            "pods",
+            "--group-by-namespace",
+            "--namespace",
+            "PROD",
+            "--state",
+            "target",
+        ],
+        false,
+    );
+    assert_eq!(restricted["total"], 1);
+    assert_eq!(
+        restricted["items"],
+        json!([{"namespace": "prod", "observations": 1}])
+    );
+    let empty = query(&["--offset", "2", "pods", "--group-by-namespace"], false);
+    assert_eq!(empty["total"], 2);
+    assert_eq!(empty["items"], json!([]));
 }
 
 #[test]

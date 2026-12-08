@@ -19,6 +19,7 @@ from .style import CODE_PREFIX
 ROWS = 10  # numbered rows per screen; memo.MAX_ITEMS is the same
 
 TITLES = {"summary": "전체 요약", "nodes": "노드", "pods": "파드 목록", "diff": "레플리카 비교", "pod": "파드 상세",
+          "pod-namespaces": "Kubernetes 네임스페이스 목록",
           "processes": "프로세스", "code": "코드", "sockets": "소켓", "between": "통신 관계", "sessions": "세션",
           "process_behavior": "프로세스 역할 근거",
           "secrets": "비밀정보", "drift": "변조 흔적", "host-accesses": "호스트 접근", "indicators": "지표",
@@ -28,7 +29,7 @@ TITLES = {"summary": "전체 요약", "nodes": "노드", "pods": "파드 목록"
           "flow": "호출 흐름", "socket-filters": "소켓 필터", "files": "파일",
           "open-files": "열린 파일", "namespaces": "네임스페이스",
           "bindings": "런타임 객체와 커널 자원 연결", "vmas": "메모리 매핑"}
-UNITS = {"nodes": "개", "code": "개", "socket-filters": "개"}
+UNITS = {"nodes": "개", "code": "개", "socket-filters": "개", "pod-namespaces": "개"}
 # rr-agent section of the pod dossier → (Korean name, lists whose rows are shown).
 SECTIONS = {"tree": ("프로세스", ("processes",)), "net": ("통신", ("peer_relations", "sockets")),
             "sessions": ("세션", ("sessions",)), "secrets": ("비밀정보", ("secrets",)),
@@ -191,6 +192,9 @@ def line(view: str, row, kind: str | None = None) -> str:
     if not isinstance(row, dict):
         return v(row, 120) or "(확인 불가)"
     key = kind or view
+    if key == "pod-namespaces":
+        return _join(v(row.get("namespace"), 63), f"파드 관측 {row['observations']}건"
+                     if type(row.get("observations")) is int else None)
     if key == "pods":
         dumps = pod_dump_count(row)
         node = v(row.get("node_name") or row.get("node_id"), 40)
@@ -354,14 +358,21 @@ def line(view: str, row, kind: str | None = None) -> str:
     return " · ".join(parts) or "(표시할 필드 없음)"
 
 
+def _pod_namespaces(envelope: dict) -> bool:
+    selector = envelope.get("selector")
+    return (envelope.get("view") == "pods" and isinstance(selector, dict)
+            and "group_namespace" in (selector.get("option") or ()))
+
+
 def display_rows(envelope: dict) -> list[tuple[str, dict]]:
     """(list name, row) in screen order: what is numbered on the screen."""
     if not isinstance(envelope, dict):
         return []
     data, view = envelope.get("data"), envelope.get("view")
     if isinstance(data, list):
-        rows = [(view, row) for row in data if isinstance(row, dict)][:ROWS]
-        if view == "pods" and envelope.get("group_by") == "node":
+        kind = "pod-namespaces" if _pod_namespaces(envelope) else view
+        rows = [(kind, row) for row in data if isinstance(row, dict)][:ROWS]
+        if kind == "pods" and envelope.get("group_by") == "node":
             rows.sort(key=lambda entry: pod_node(entry[1]))
         return rows
     if not isinstance(data, dict) or "partial_json_preview" in data:
@@ -447,7 +458,8 @@ def _row_process(kind, row):
 
 
 # ---- digest lines ------------------------------------------------------------------
-COUNT_NAMES = {"pods": "파드 관측", "nodes": "노드", "timeline": "타임라인 항목", "code": "함수", "find": "검색 결과"}
+COUNT_NAMES = {"pods": "파드 관측", "pod-namespaces": "파드에서 관측된 Kubernetes 네임스페이스",
+               "nodes": "노드", "timeline": "타임라인 항목", "code": "함수", "find": "검색 결과"}
 
 
 def pod_counts_text(table: dict) -> str:
@@ -473,6 +485,8 @@ def pod_counts_lead(result: dict) -> str | None:
     if not isinstance(evidence, dict) or evidence.get("view") != "pods":
         return None
     table = evidence.get("digest")
+    if _pod_namespaces(evidence):
+        return _count_line("pod-namespaces", table) if isinstance(table, dict) and type(table.get("total")) is int else None
     return (pod_counts_text(table) or None) if isinstance(table, dict) else None
 
 
@@ -732,10 +746,17 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
             if isinstance(value, str) and value:
                 conditions.append(f"{key}={v(value, 64)}")
     options = selector.get("option") or ()
-    if isinstance(options, (list, tuple)) and options:
-        conditions.append("option=" + "+".join(text for opt in options if (text := v(opt, 30))))
+    grouped_namespaces = _pod_namespaces(envelope)
+    if isinstance(options, (list, tuple)):
+        option_labels = [text for opt in options if opt != "group_namespace" and (text := v(opt, 30))]
+        if option_labels:
+            conditions.append("option=" + "+".join(option_labels))
     condition = ", ".join(conditions)
-    display_view = "socket-filters" if view == "sockets" and table.get("socket_filter_list") else view
+    display_view = view
+    if grouped_namespaces:
+        display_view = "pod-namespaces"
+    elif view == "sockets" and table.get("socket_filter_list"):
+        display_view = "socket-filters"
     title = TITLES.get(display_view, "결과") + (f" ({condition})" if condition else "")
     # Report the executed filter so a Pod count is never read as a run count.
     scope = envelope.get("scope") if isinstance(envelope.get("scope"), dict) else {}
@@ -758,7 +779,7 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
     data = envelope.get("data")
     if view == "code" and isinstance(data, dict) and isinstance(data.get("pseudocode"), list):
         lines.extend(code_lines(data))
-    grouped_pods = view == "pods" and envelope.get("group_by") == "node"
+    grouped_pods = display_view == "pods" and envelope.get("group_by") == "node"
     if grouped_pods:
         counts = table.get("by_node") or {}
         for node, items in counts.items():
@@ -786,8 +807,8 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
             lines.append(f"조건 없이 보면 {COUNT_NAMES.get(view, TITLES.get(view, '결과'))} {table['unfiltered_total']}{UNITS.get(view, '건')}입니다.")
         lines.append("이 조건으로 조회된 항목이 0건입니다. 수집 범위 밖이었을 수 있으니 '없었다'는 뜻은 아닙니다.")
     elif rows and type(total) is int and total > len(rows):
-        order = " (중요한 순: Pod 덤프 → 살아 있는 프로세스 → 이름 있는 파드)" if view == "pods" else ""
-        unit = "개" if grouped_indicators else "건"
+        order = " (중요한 순: Pod 덤프 → 살아 있는 프로세스 → 이름 있는 파드)" if display_view == "pods" else ""
+        unit = "개" if grouped_indicators or grouped_namespaces else "건"
         lines.append(f"전체 {total}{unit} 중 {len(rows)}{unit} 표시{order}. 나머지는 조건(종류·파드·검색어)을 붙여 물어봐 주세요.")
     if view == "namespaces" and "host" in options:
         if any("matching_pods" in row for _, row in rows):

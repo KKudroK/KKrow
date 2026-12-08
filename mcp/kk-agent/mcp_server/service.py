@@ -525,7 +525,8 @@ class Service:
 
     def _native_page(self, path, view, offset, count, *, deadline=None, **selectors):
         # An injected/legacy CLI without this method retains its existing data contract.
-        if view not in PAGED_VIEWS or not callable(getattr(type(self.cli), "show_page", None)):
+        paged = view in PAGED_VIEWS or (view == "pods" and "group_namespace" in (selectors.get("option") or ()))
+        if not paged or not callable(getattr(type(self.cli), "show_page", None)):
             return None
         if view == "sockets" and "filters" in (selectors.get("option") or ()):
             return None
@@ -612,6 +613,8 @@ class Service:
             selector(process_comm, "process_comm")
         if view=="code" and (kwargs.get("query") or unit or process_comm):
             return self._code(run_id,path,kwargs,limit,offset,unit=unit,process_comm=process_comm)
+        if view == "pods" and "group_namespace" in (options or ()):
+            return self._pod_namespaces(run_id, path, requested, kwargs, budget)
         wants_destinations = view == "conntrack" and kwargs.get("destination_counts") is True
         native = self._native_page(path, view, 0, max(limit, PAGE_ROWS), **kwargs)
         if native is not None:
@@ -686,6 +689,20 @@ class Service:
                        protect=shown_lists(view,requested))
         self.audit.save_evidence(evidence)
         return {"status":"ok","evidence":evidence}
+
+    def _pod_namespaces(self, run_id, path, requested, selectors, budget):
+        native = self._native_page(path, "pods", requested["offset"], requested["limit"], **selectors)
+        if native is None or native.get("schema") != "pod_namespaces/v1":
+            raise CLIError("kkrow did not return Kubernetes namespaces grouped from Pod observations")
+        rows = native["items"]
+        if any(not isinstance(row, dict) or not isinstance(row.get("namespace"), str)
+               or not row["namespace"].strip() or type(row.get("observations")) is not int
+               or row["observations"] < 1 for row in rows):
+            raise CLIError("kkrow returned invalid Kubernetes namespace groups")
+        evidence = shape(run_id, "pods", rows, budget or self.config.limits.result_bytes, self.roots,
+                         selector=requested, summary={"total": native["total"], "known_total": True}, raw=native)
+        self.audit.save_evidence(evidence)
+        return {"status": "ok", "evidence": evidence}
 
     def _host_network_pods(self, path, shown, node):
         """Join saved pod and host network-namespace observations on the same node."""
@@ -1171,6 +1188,8 @@ class Service:
         if view != "pod" and view not in ROW_FIELDS:
             raise ValueError("Search requires a row view")
         option_arguments(view, selectors.get("option"), **{key: selectors[key] for key in SHOW_FILTERS if key in selectors})
+        if view == "pods" and "group_namespace" in (selectors.get("option") or ()):
+            raise ValueError("Kubernetes namespace groups must be read with get_result")
         if selectors.get("value_match") is not None and not selectors.get("query"):
             raise ValueError("value_match requires an indicator query")
         section=selectors.get("section")

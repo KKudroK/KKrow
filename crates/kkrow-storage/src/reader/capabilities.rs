@@ -110,8 +110,11 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             schema: "pods/v1",
             tables: vec!["pods"],
             global_filters: vec!["--node", "--pod"],
-            command_filters: vec!["--namespace", "--state"],
-            examples: vec!["kkrow show pods --json"],
+            command_filters: vec!["--namespace", "--state", "--group-by-namespace"],
+            examples: vec![
+                "kkrow show pods --json",
+                "kkrow show pods --group-by-namespace --json",
+            ],
         },
         ShowCommandCapability {
             command: "pod",

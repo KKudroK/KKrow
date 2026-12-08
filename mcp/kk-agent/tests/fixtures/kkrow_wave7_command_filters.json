@@ -1,4 +1,5 @@
 {
+  "pods": ["--group-by-namespace"],
   "indicators": ["--scope", "--distinct"],
   "conntrack": ["--destination-scope", "--destination-ip", "--destination-match", "--destination-counts"],
   "timeline": ["--target-only", "--exclude-namespace"],

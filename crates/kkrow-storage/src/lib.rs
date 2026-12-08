@@ -53,11 +53,12 @@ pub use reader::{
     IndicatorLookupTarget, IndicatorValueMatch, IndicatorView, InputView, KernelFieldReadView,
     KernelLogView, KernelStructureDetailView, KernelStructureView, KernelTypeLayoutView,
     MemoryExtentView, MemoryGapView, MemoryRegionView, NamespaceView, NeighborView, OpenFileView,
-    Page, PeerRelationView, PipeView, PodCounts, PodDossierView, PodView, ProcessCandidateView,
-    ProcessView, QueryFilter, RelatedBlobRef, ReplicaDifferenceView, ResourceBindingView,
-    RunSummaryView, RuntimeLinkView, RuntimeObjectView, RuntimeRootView, SecretSightingView,
-    SecretView, SessionView, ShowCommandCapability, SocketFilterView, SocketOwnerView, SocketView,
-    TableCountSummary, ThreadView, TimelineEntryView, ValueMatch, VmaView, DEFAULT_READER_LIMIT,
+    Page, PeerRelationView, PipeView, PodCounts, PodDossierView, PodNamespaceView, PodView,
+    ProcessCandidateView, ProcessView, QueryFilter, RelatedBlobRef, ReplicaDifferenceView,
+    ResourceBindingView, RunSummaryView, RuntimeLinkView, RuntimeObjectView, RuntimeRootView,
+    SecretSightingView, SecretView, SessionView, ShowCommandCapability, SocketFilterView,
+    SocketOwnerView, SocketView, TableCountSummary, ThreadView, TimelineEntryView, ValueMatch,
+    VmaView, DEFAULT_READER_LIMIT,
 };
 pub use recovery::{save_file, save_file_with_limit, SaveFileResult};
 pub use writer::{

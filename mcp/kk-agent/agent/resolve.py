@@ -33,6 +33,7 @@ _OWNER = re.compile(
     re.I,
 )
 _POD_EXCLUSION = re.compile(r"파드(?:는|를|는\s*)?\s*(?:말고|빼고|제외)")
+_ROSTER_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.-]*(?:/[a-zA-Z0-9][a-zA-Z0-9.-]*)?")
 
 
 def _norm(text: str) -> str:
@@ -157,6 +158,75 @@ def choose_pod(agent, said: str):
         states = ", ".join(str(row.get("state") or "?") for row in same.values())
         note = f"같은 이름 파드 {len(same)}개({states}) 중 {best.get('state') or '첫'} 파드를 봤습니다"
     return best["uid"], best.get("label") or said, note
+
+
+def mention_scope(agent):
+    """An untyped roster may still name a real Kubernetes resource explicitly."""
+    names = {part.rstrip(".") for part in _ROSTER_NAME.findall(agent.state.get("question", ""))}
+    if not names:
+        return None, None
+    candidates = set()
+    for row in pod_rows(agent):
+        node, label = row.get("node"), row.get("label")
+        if node in names:
+            candidates.add(("node", node))
+        uid = row["uid"]
+        if uid in names:
+            candidates.add(("pod", uid))
+        if not isinstance(label, str) or "/" not in label:
+            continue
+        namespace, pod_name = label.split("/", 1)
+        if namespace in names:
+            candidates.add(("namespace", namespace))
+        if label in names:
+            candidates.add(("pod", label))
+        elif pod_name in names:
+            candidates.add(("pod", pod_name))
+    if len(candidates) > 1:
+        return None, {"status": "clarification", "message": "파드 목록을 좁힐 노드, 네임스페이스 또는 파드를 하나 지정해 주세요."}
+    if candidates:
+        kind, value = candidates.pop()
+        return {"kind": kind, "value": value}, None
+    return None, None
+
+
+def roster_selectors(agent, view, scope):
+    """Translate a typed Kubernetes scope into native selectors for one read."""
+    kind, value = scope["kind"], scope["value"]
+    name = r"(?<![a-zA-Z0-9./-])" + re.escape(value) + r"(?![a-zA-Z0-9./-])"
+    if not re.search(name, agent.state.get("question", "")):
+        return {}, {"status": "clarification", "message": "이번 조회에 적용할 노드, 네임스페이스 또는 파드 이름을 알려 주세요."}
+    if kind == "node":
+        return {"node": value}, None  # exact node ID/name resolution in the reader
+    if kind == "namespace":
+        return {"query": value}, None
+    if view == "pods" and "/" in value:
+        return {"pod": value}, None  # namespace/name selects every observed UID
+
+    rows = pod_rows(agent)
+    exact = [row for row in rows if row["uid"] == value]
+    if exact:
+        return {"pod": value}, None
+    labels = _pods(agent)
+    if (view == "pods" and not any(label.rsplit("/", 1)[-1] == value for label in labels)
+            and any(row.get("node") == value for row in rows)):
+        return {"node": value, "k8s_scope": {"kind": "node", "value": value}}, None
+    label, candidates = match(value, labels)
+    if not label:
+        return {}, _ask("pod", value, candidates, labels)
+    run_id = agent.state["run_id"]
+    truncated = (agent.state.get("catalog") or {}).get("pods_truncated", {}).get(run_id)
+    if view == "pods" and not truncated:
+        return {"pod": label}, None
+    matching = {row["uid"]: row for row in rows if row.get("label") == label}
+    if truncated or len(matching) != 1:
+        choices = ", ".join(f"{uid} ({row.get('state') or '상태 미확인'})"
+                            for uid, row in list(matching.items())[:6])
+        message = f"{label}의 조회 범위를 확인할 수 없습니다. 파드 UID를 지정해 주세요."
+        if choices:
+            message += f" 확인된 UID {choices}"
+        return {}, {"status": "clarification", "message": message}
+    return {"pod": next(iter(matching))}, None
 
 
 def said_in(said: str, question: str) -> bool:
@@ -318,16 +388,32 @@ def resolve(agent, decision):
             return decision, {"status": "clarification", "message": "분석할 덤프를 하나 골라 주세요: " + ", ".join(typed)}
         if typed:
             mentions["case"] = typed[0]
-    if decision.route == "query":
+    planned = (decision.plan or {}).get("screens", ())
+    roster_views = {"pods", "pod"}
+    roster_screens = [screen for screen in planned if isinstance(screen, dict)
+                      and screen.get("view") in roster_views] if isinstance(planned, list) else []
+    typed_scopes = [screen["k8s_scope"] for screen in roster_screens if isinstance(screen.get("k8s_scope"), dict)]
+    other_names = {scope["value"] for scope in typed_scopes if scope.get("kind") in ("node", "namespace")
+                   and isinstance(scope.get("value"), str)}
+    namespace_inventory = (len(roster_screens) == 1 and len(planned) == 1
+                           and roster_screens[0].get("group_by") == "namespace")
+    if namespace_inventory or (roster_screens and len(roster_screens) == len(planned) and (
+            typed_scopes or all(screen["view"] == "pods" for screen in roster_screens))):
+        # One screen owns this roster scope. The legacy turn-wide Pod mention
+        # matcher must not turn a node into a Pod or choose a single Pod UID.
+        mentions.pop("pod", None)
+    elif decision.route == "query":
         # A pod-like name within a quoted search phrase is not the scope of the lookup.
         scope_question = re.sub(r'"[^"\r\n]*"|\'[^\'\r\n]*\'|`[^`\r\n]*`',
                                 lambda span: " " if "파드" in span[0] else span[0], question)
+        if mentions.get("pod") in other_names:
+            mentions.pop("pod", None)
         if _POD_EXCLUSION.search(scope_question):
             return decision, {"status": "clarification", "message": "조회할 파드나 run 전체 중 어느 범위를 볼지 지정해 주세요."}
         if (mentions.get("pod") and not said_in(mentions["pod"], scope_question)) or (
                 _POD_REFERENCE.search(scope_question) and not _POD.fullmatch(mentions.get("pod", ""))):
             mentions.pop("pod", None)
-        named = list(dict.fromkeys(_NAMED_POD.findall(scope_question)))
+        named = list(dict.fromkeys(name for name in _NAMED_POD.findall(scope_question) if name not in other_names))
         if len(named) > 1:
             return decision, {"status": "clarification", "message": "조회할 파드를 하나 지정해 주세요."}
         if named:
