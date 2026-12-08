@@ -13,15 +13,18 @@ pub fn configure(width: Option<u16>) {
     );
 }
 
-pub fn width() -> usize {
+pub fn explicit_width() -> Option<usize> {
     let explicit = EXPLICIT_WIDTH.load(Ordering::Relaxed);
-    if explicit > 0 {
+    (explicit > 0).then_some(explicit)
+}
+
+pub fn width() -> usize {
+    if let Some(explicit) = explicit_width() {
         return explicit;
     }
-    std::env::var("COLUMNS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .or_else(|| terminal_size::terminal_size().map(|(w, _)| usize::from(w.0)))
+    terminal_size::terminal_size()
+        .map(|(w, _)| usize::from(w.0))
+        .or_else(|| std::env::var("COLUMNS").ok().and_then(|v| v.parse().ok()))
         .unwrap_or(120)
         .clamp(40, 500)
 }
