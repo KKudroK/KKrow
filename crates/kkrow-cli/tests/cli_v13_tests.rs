@@ -49,6 +49,68 @@ fn show_json(dir: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn goroutines_show_non_top_frames_in_json_and_on_request_in_text() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let frames = json!([
+        {"index":0, "function":"runtime.gopark", "pc":"0x10"},
+        {"index":1, "function":"main.myHandler", "pc":"0x20", "source_file":"server.go",
+         "source_line":42, "sp":"0x30", "fp":"0x40", "method":"gopclntab_pcsp", "frame_status":"valid"}
+    ]);
+    Connection::open(dir.path().join("analysis.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO goroutines(node_id,target_id,goid,top_func_name,frame_count,frames_json)
+         VALUES ('node:w1','tgt:10',7,'runtime.gopark',2,?1)",
+            [frames.to_string()],
+        )
+        .unwrap();
+
+    let args = ["goroutines", "--func", "myHandler"];
+    let page = show_json(dir.path(), &args);
+    assert_eq!(page["schema"], "goroutines/v1");
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["frames"], frames);
+    assert_eq!(page["items"][0]["frame_count"], 2);
+    let mut cmd = Command::new(bin());
+    cmd.args(["show", "-o"]).arg(dir.path()).args(args);
+    let summary = cmd.output().unwrap();
+    assert!(summary.status.success());
+    let summary = String::from_utf8(summary.stdout).unwrap();
+    assert!(summary.contains("frames=2  top=runtime.gopark"));
+    assert!(!summary.contains("main.myHandler"));
+    let detailed = cmd.arg("--frames").output().unwrap();
+    assert!(detailed.status.success());
+    let detailed = String::from_utf8(detailed.stdout).unwrap();
+    assert!(detailed.starts_with(&summary));
+    assert!(detailed.contains("#1  main.myHandler  pc=0x20  server.go:42"));
+    let agent = cmd
+        .arg("--json")
+        .env("KKROW_JSON_PROFILE", "rr-agent")
+        .output()
+        .unwrap();
+    assert!(agent.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&agent.stdout).unwrap(),
+        page["items"]
+    );
+    Connection::open(dir.path().join("analysis.db"))
+        .unwrap()
+        .execute("UPDATE goroutines SET frames_json='[]' WHERE goid=7", [])
+        .unwrap();
+    let old_catalog = Command::new(bin())
+        .args(["show", "-o"])
+        .arg(dir.path())
+        .args(["goroutines", "--frames"])
+        .output()
+        .unwrap();
+    assert!(old_catalog.status.success());
+    assert!(String::from_utf8(old_catalog.stdout)
+        .unwrap()
+        .contains("details are unavailable"));
+}
+
+#[test]
 fn daemon_core_validation_precedes_analysis_for_direct_and_case_inputs() {
     let dir = TempDir::new().unwrap();
     // One byte of physical memory in a raw LiME v1 dump.

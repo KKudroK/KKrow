@@ -1119,7 +1119,7 @@ pub fn render_call_flow(cf: &CallFlowView, col: Colorizer) {
     }
 }
 
-pub fn render_goroutines(page: &Page<GoroutineView>, col: Colorizer) {
+pub fn render_goroutines(page: &Page<GoroutineView>, col: Colorizer, show_frames: bool) {
     page_header("GOROUTINES", page, col);
     for g in &page.items {
         terminal::line(format_args!(
@@ -1132,6 +1132,31 @@ pub fn render_goroutines(page: &Page<GoroutineView>, col: Colorizer) {
             g.frame_count,
             g.top_func_name.as_deref().unwrap_or("-")
         ));
+        if show_frames {
+            let frames = g.frames.as_array().map(Vec::as_slice).unwrap_or_default();
+            if frames.is_empty() && g.frame_count > 0 {
+                terminal::line(format_args!(
+                    "    Stack frame details are unavailable in this catalog."
+                ));
+            }
+            for (position, frame) in frames.iter().enumerate() {
+                let function = frame["function"]
+                    .as_str()
+                    .or_else(|| frame["func"].as_str());
+                let file = frame["source_file"].as_str().unwrap_or("?");
+                let location = match frame["source_line"].as_u64() {
+                    Some(line) => format!("{file}:{line}"),
+                    None => file.to_owned(),
+                };
+                terminal::line(format_args!(
+                    "    #{}  {}  pc={}  {}",
+                    frame["index"].as_u64().unwrap_or(position as u64),
+                    function.unwrap_or("?"),
+                    frame["pc"].as_str().unwrap_or("?"),
+                    location,
+                ));
+            }
+        }
     }
 }
 

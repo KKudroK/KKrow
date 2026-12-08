@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+#[cfg(test)]
+mod goroutine_tests;
+
 /// Precomputed CFG/call flow + disassembly + pseudocode stored in `content_blobs`
 /// and referenced by `code_units.detail_sha256`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -800,6 +803,73 @@ pub(crate) fn store_code_units_v13(
     Ok(decoded_count)
 }
 
+// One target can have multiple runtime.g addresses for the same goid (notably zero).
+// Keep known addresses even when their stacks are missing, so an unaddressed
+// legacy record can only fill in a stack when its owner is unambiguous.
+#[derive(Default)]
+struct GoroutineStacks<'a> {
+    row_count: usize,
+    by_address: HashMap<u64, Option<&'a [Value]>>,
+    unaddressed: Option<&'a [Value]>,
+}
+
+impl<'a> GoroutineStacks<'a> {
+    fn get(&self, address: Option<u64>) -> Option<&'a [Value]> {
+        if self.row_count > 1 || self.by_address.len() > 1 {
+            return self.by_address.get(&address?).copied().flatten();
+        }
+        let addressed = self.by_address.values().next().copied().flatten();
+        // Prefer exact evidence. An empty stack must not hide recovered frames.
+        addressed
+            .filter(|s| !s.is_empty())
+            .or(self.unaddressed)
+            .or(addressed)
+    }
+}
+
+fn index_goroutine_stacks(rt: &TargetAnalysisResult) -> HashMap<(&str, i64), GoroutineStacks<'_>> {
+    let mut groups = HashMap::new();
+    for g in &rt.goroutines {
+        if let Ok(id) = g.goid.parse::<i64>() {
+            let group: &mut GoroutineStacks = groups.entry((g.target_id.as_str(), id)).or_default();
+            group.row_count += 1;
+            if let Some(addr) = g.g_address.as_deref().and_then(parse_hex_addr) {
+                group.by_address.entry(addr).or_default();
+            }
+        }
+    }
+    for rec in &rt.records {
+        if !matches!(rec.kind.as_str(), "frames" | "go_goroutine" | "goroutine") {
+            continue;
+        }
+        // Go emits an unsigned number, older producers also used strings. SQLite
+        // INTEGER is signed. Never wrap an out-of-range ID onto another row.
+        let id = &rec.payload["goid"];
+        let Some(id) = id.as_i64().or_else(|| id.as_str()?.parse().ok()) else {
+            continue;
+        };
+        let Some(group) = groups.get_mut(&(rec.target_id.as_str(), id)) else {
+            continue;
+        };
+        let Some(frames) = rec.payload["frames"].as_array() else {
+            continue;
+        };
+        let slot = match &rec.payload["g_address"] {
+            Value::Null => &mut group.unaddressed,
+            address => {
+                let Some(addr) = address.as_str().and_then(parse_hex_addr) else {
+                    continue;
+                };
+                group.by_address.entry(addr).or_default()
+            }
+        };
+        if slot.is_none_or(|old| old.len() < frames.len()) {
+            *slot = Some(frames);
+        }
+    }
+    groups
+}
+
 /// Persist all runtime entities for a `TargetAnalysisResult` directly into Schema v13:
 /// `code_units`, `code_edges`, `goroutines`, `runtime_objects`, `runtime_roots`, `runtime_links`.
 pub(crate) fn store_runtime_target_v13(
@@ -817,25 +887,9 @@ pub(crate) fn store_runtime_target_v13(
         .map(|r| (r.record_id.as_str(), r))
         .collect();
 
-    // Index goroutine full frames from `go_goroutine` records keyed by goid.
-    let mut frames_by_goid: HashMap<String, String> = HashMap::new();
-    for rec in &rt.records {
-        if rec.kind == "go_goroutine" || rec.kind == "goroutine" {
-            let goid_str = rec.payload.get("goid").and_then(|v| {
-                v.as_i64()
-                    .map(|n| n.to_string())
-                    .or_else(|| v.as_str().map(str::to_string))
-            });
-            if let Some(g) = goid_str {
-                if let Some(frames) = rec.payload.get("frames") {
-                    frames_by_goid.insert(g, frames.to_string());
-                }
-            }
-        }
-    }
-
     // 1. `goroutines`
     if !rt.goroutines.is_empty() {
+        let stacks = index_goroutine_stacks(rt);
         let mut ins_g = db.prepare_cached(
             "INSERT OR REPLACE INTO goroutines(
                 node_id, target_id, goid, g_addr_be, tid, atomicstatus, status_label,
@@ -847,11 +901,8 @@ pub(crate) fn store_runtime_target_v13(
             let Ok(goid_i64) = g.goid.parse::<i64>() else {
                 continue;
             };
-            let g_blob = g
-                .g_address
-                .as_deref()
-                .and_then(parse_hex_addr)
-                .map(addr_to_blob);
+            let g_addr = g.g_address.as_deref().and_then(parse_hex_addr);
+            let g_blob = g_addr.map(addr_to_blob);
             let pc_blob = g
                 .top_pc
                 .as_deref()
@@ -867,10 +918,9 @@ pub(crate) fn store_runtime_target_v13(
                 .as_deref()
                 .and_then(parse_hex_addr)
                 .map(addr_to_blob);
-            let frames_json = frames_by_goid
-                .get(&g.goid)
-                .map(String::as_str)
-                .unwrap_or("[]");
+            let frames = stacks[&(g.target_id.as_str(), goid_i64)].get(g_addr);
+            let frame_count = frames.map_or(g.frame_count, |f| f.len() as i64);
+            let frames_json = serde_json::to_string(frames.unwrap_or_default())?;
             ins_g.execute(params![
                 node_id,
                 g.target_id,
@@ -884,7 +934,7 @@ pub(crate) fn store_runtime_target_v13(
                 pc_blob.as_ref().map(|b| &b[..]),
                 lo_blob.as_ref().map(|b| &b[..]),
                 hi_blob.as_ref().map(|b| &b[..]),
-                g.frame_count,
+                frame_count,
                 frames_json,
             ])?;
         }
