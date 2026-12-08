@@ -8,6 +8,7 @@ use kkrow_core::api_usage::*;
 use kkrow_core::control_socket::CaptureScope;
 use kkrow_core::elf_core::{ElfCore, PodTarget};
 use kkrow_runtime::TargetAnalysisResult;
+use rayon::prelude::*;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -97,70 +98,89 @@ pub(crate) fn recover_and_store_requests_v13(
     };
     let mut reasons = Vec::new();
 
-    for rt in runtime_results {
-        let Some(target) = pod_targets.iter().find(|t| t.target_id == rt.target_id) else {
-            continue;
-        };
-        let holder =
-            crate::credentials::runtime_location(db, node_id, rt, target, scope, capture_time);
-        for record in rt.records.iter().filter(|r| r.kind == "go_api_request") {
-            match serde_json::from_value::<RequestArtifact>(record.payload.clone()) {
-                Ok(a) => b.request(a, holder.clone()),
-                Err(_) => reasons.push("typed_request_record_invalid".into()),
+    let work_items: Vec<(&TargetAnalysisResult, &PodTarget, ApiLocation)> = runtime_results
+        .iter()
+        .filter_map(|rt| {
+            let target = pod_targets.iter().find(|t| t.target_id == rt.target_id)?;
+            let holder =
+                crate::credentials::runtime_location(db, node_id, rt, target, scope, capture_time);
+            Some((rt, target, holder))
+        })
+        .collect();
+
+    let scanned: Vec<(ApiLocation, Vec<RequestArtifact>, Vec<String>)> = work_items
+        .into_par_iter()
+        .map(|(rt, target, holder)| {
+            let mut found = Vec::new();
+            let mut local_reasons = Vec::new();
+            for record in rt.records.iter().filter(|r| r.kind == "go_api_request") {
+                match serde_json::from_value::<RequestArtifact>(record.payload.clone()) {
+                    Ok(a) => found.push(a),
+                    Err(_) => local_reasons.push("typed_request_record_invalid".into()),
+                }
             }
-        }
-        match ElfCore::open(&target.core_path) {
-            Ok(core) => {
-                let mut budget = 64usize << 20;
-                let mut count = 0usize;
-                for seg in core
-                    .segments
-                    .iter()
-                    .filter(|s| s.p_flags & 2 != 0 && s.p_flags & 4 != 0)
-                {
-                    if budget == 0 || count >= 1024 {
-                        reasons.push("raw_scan_budget_exceeded".into());
-                        break;
-                    }
-                    let start = seg.p_offset as usize;
-                    let length = (seg.p_filesz as usize).min(budget);
-                    let Some(bytes) = start
-                        .checked_add(length)
-                        .and_then(|e| core.map.get(start..e))
-                    else {
-                        continue;
-                    };
-                    budget -= length;
-                    let step = (16usize << 20) - (64 << 10);
-                    for offset in (0..bytes.len()).step_by(step) {
-                        let chunk = &bytes[offset..bytes.len().min(offset + (16 << 20))];
-                        let base = seg.p_vaddr + offset as u64;
-                        let artifacts = if chunk.windows(4).any(|w| w == b"HTTP") {
-                            parse_http1_requests(chunk, base)
-                        } else {
-                            vec![]
+            match ElfCore::open(&target.core_path) {
+                Ok(core) => {
+                    let mut budget = 64usize << 20;
+                    let mut count = 0usize;
+                    let input_id = format!("core:{}", rt.target_id);
+                    for seg in core
+                        .segments
+                        .iter()
+                        .filter(|s| s.p_flags & 2 != 0 && s.p_flags & 4 != 0)
+                    {
+                        if budget == 0 || count >= 1024 {
+                            local_reasons.push("raw_scan_budget_exceeded".into());
+                            break;
+                        }
+                        let start = seg.p_offset as usize;
+                        let length = (seg.p_filesz as usize).min(budget);
+                        let Some(bytes) = start
+                            .checked_add(length)
+                            .and_then(|e| core.map.get(start..e))
+                        else {
+                            continue;
                         };
-                        for mut a in artifacts
-                            .into_iter()
-                            .chain(parse_http2_requests(chunk, base))
-                        {
+                        budget -= length;
+                        let step = (16usize << 20) - (64 << 10);
+                        for offset in (0..bytes.len()).step_by(step) {
+                            let chunk = &bytes[offset..bytes.len().min(offset + (16 << 20))];
+                            let base = seg.p_vaddr + offset as u64;
+                            let artifacts = if chunk.windows(4).any(|w| w == b"HTTP") {
+                                parse_http1_requests(chunk, base)
+                            } else {
+                                vec![]
+                            };
+                            for mut a in artifacts
+                                .into_iter()
+                                .chain(parse_http2_requests(chunk, base))
+                            {
+                                if count >= 1024 {
+                                    local_reasons.push("raw_request_budget_exceeded".into());
+                                    break;
+                                }
+                                for e in &mut a.evidence {
+                                    e.input_id = input_id.clone();
+                                }
+                                found.push(a);
+                                count += 1;
+                            }
                             if count >= 1024 {
-                                reasons.push("raw_request_budget_exceeded".into());
                                 break;
                             }
-                            for e in &mut a.evidence {
-                                e.input_id = format!("core:{}", rt.target_id);
-                            }
-                            b.request(a, holder.clone());
-                            count += 1;
-                        }
-                        if count >= 1024 {
-                            break;
                         }
                     }
                 }
+                Err(_) => local_reasons.push("core_not_readable".into()),
             }
-            Err(_) => reasons.push("core_not_readable".into()),
+            (holder, found, local_reasons)
+        })
+        .collect();
+
+    for (holder, artifacts, local_reasons) in scanned {
+        reasons.extend(local_reasons);
+        for a in artifacts {
+            b.request(a, holder.clone());
         }
     }
 

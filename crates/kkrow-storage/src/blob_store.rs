@@ -128,11 +128,18 @@ pub(crate) fn pack_payload(raw: &[u8]) -> (&'static str, Vec<u8>) {
     }
 }
 
-/// Compute SHA-256 and packed (`raw` or `lz4`) representation off-thread for parallel batch ingestion.
-pub(crate) fn pack_with_hash(raw: &[u8]) -> ([u8; 32], &'static str, Vec<u8>) {
+/// Result of off-thread blob hashing and conditional packing: `(sha256, Some((encoding, data)))`
+/// when new, or `(sha256, None)` when already present in the writer's deduplication set.
+pub(crate) type PackedBlob = ([u8; 32], Option<(&'static str, Vec<u8>)>);
+
+/// Compute SHA-256 off-thread and only compress when `hash` is not already known to `seen`.
+pub(crate) fn pack_with_hash_if_new(raw: &[u8], seen: &HashSet<[u8; 32]>) -> PackedBlob {
     let hash: [u8; 32] = Sha256::digest(raw).into();
-    let (enc, data) = pack_payload(raw);
-    (hash, enc, data)
+    if seen.contains(&hash) {
+        (hash, None)
+    } else {
+        (hash, Some(pack_payload(raw)))
+    }
 }
 
 /// Split a byte slice at 4 KiB page boundaries into contiguous `(offset, len, is_zero)` runs.
@@ -183,6 +190,10 @@ pub(crate) struct BlobWriter {
 impl BlobWriter {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn seen(&self) -> &HashSet<[u8; 32]> {
+        &self.seen
     }
 
     /// Store raw bytes into `content_blobs` (deduplicating via SHA-256 and automatically
@@ -312,6 +323,10 @@ pub fn init_v13_database(db_path: &std::path::Path) -> Result<Connection> {
          PRAGMA cache_size = -131072;",
     )?;
     conn.execute_batch(SCHEMA_V13)?;
+    // `schema_v13.sql` enables `foreign_keys = ON` for standalone DDL consumers; disable it
+    // again for bulk ingestion while `view_state = 'building'`. `seal_v13_journal` re-enables
+    // `foreign_keys = ON` and runs `PRAGMA foreign_key_check` before sealing.
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
     Ok(conn)
 }
 
@@ -374,5 +389,19 @@ mod tests {
         assert_eq!(count, 1);
         let out = read_blob_bytes(&conn, &h1).unwrap().unwrap();
         assert_eq!(out, sample);
+    }
+
+    #[test]
+    fn init_v13_database_keeps_foreign_keys_off_during_bulk_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("bulk.db");
+        let conn = init_v13_database(&db).unwrap();
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            fk, 0,
+            "bulk init must keep foreign_keys OFF until seal_v13_journal"
+        );
     }
 }

@@ -3,7 +3,7 @@
 //! read-time bit decoding or ISF parsing, and extracts attached classic/extended socket BPF filters.
 
 use crate::blob_store::{
-    addr_to_blob, pack_with_hash, parse_hex_addr, split_zero_pages, BlobWriter,
+    addr_to_blob, pack_with_hash_if_new, parse_hex_addr, split_zero_pages, BlobWriter, PackedBlob,
 };
 use anyhow::{ensure, Context, Result};
 use kkrow_core::{
@@ -87,6 +87,7 @@ pub(crate) fn save_physical_v13(
         if plans.is_empty() {
             return Ok(());
         }
+        let seen = blobs.seen();
         let stored_slices: Vec<&[u8]> = plans
             .iter()
             .filter_map(|p| match p {
@@ -94,9 +95,9 @@ pub(crate) fn save_physical_v13(
                 ExtentPlan::Direct { .. } => None,
             })
             .collect();
-        let packed: Vec<([u8; 32], &'static str, Vec<u8>)> = stored_slices
+        let packed: Vec<PackedBlob> = stored_slices
             .par_iter()
-            .map(|s| pack_with_hash(s))
+            .map(|s| pack_with_hash_if_new(s, seen))
             .collect();
         let mut packed_iter = packed.into_iter();
         for plan in plans.drain(..) {
@@ -126,9 +127,13 @@ pub(crate) fn save_physical_v13(
                     source_offset,
                     slice,
                 } => {
-                    let (hash, enc, data) =
+                    let (hash, packed_opt) =
                         packed_iter.next().expect("packed count matches stored");
-                    let sha = blobs.put_prepacked(db, hash, enc, slice.len(), &data)?;
+                    let sha = if let Some((enc, data)) = packed_opt {
+                        blobs.put_prepacked(db, hash, enc, slice.len(), &data)?
+                    } else {
+                        hash
+                    };
                     ins_extent.execute(params![
                         node_id,
                         LIME_INPUT_ID,
@@ -1010,6 +1015,8 @@ fn save_file_extents_v13(
     node_id: &str,
     report: &KernelAnalysisReport,
 ) -> Result<()> {
+    const FILE_PACK_BATCH: usize = 128;
+
     let case = &report.kernel.case;
     let mut ins_file = db.prepare_cached(
         "INSERT OR REPLACE INTO files(
@@ -1023,6 +1030,59 @@ fn save_file_extents_v13(
             byte_length, content_sha256, read_error
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
+
+    struct PendingExt<'a> {
+        file_id: &'a str,
+        foff: i64,
+        pblob: [u8; 8],
+        soff: Option<i64>,
+        blen: i64,
+        slice: Option<&'a [u8]>,
+        rerr: Option<&'static str>,
+    }
+
+    let flush_extents = |pending: &mut Vec<PendingExt<'_>>,
+                         blobs: &mut BlobWriter,
+                         ins_ext: &mut rusqlite::CachedStatement<'_>|
+     -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let seen = blobs.seen();
+        let slices: Vec<&[u8]> = pending.iter().filter_map(|p| p.slice).collect();
+        let packed: Vec<PackedBlob> = slices
+            .par_iter()
+            .map(|s| pack_with_hash_if_new(s, seen))
+            .collect();
+        let mut packed_iter = packed.into_iter();
+        for ext in pending.drain(..) {
+            let csha = if let Some(slice) = ext.slice {
+                let (hash, packed_opt) = packed_iter.next().expect("packed count matches slices");
+                let sha = if let Some((enc, data)) = packed_opt {
+                    blobs.put_prepacked(db, hash, enc, slice.len(), &data)?
+                } else {
+                    hash
+                };
+                Some(sha)
+            } else {
+                None
+            };
+            ins_ext.execute(params![
+                node_id,
+                ext.file_id,
+                ext.foff,
+                &ext.pblob[..],
+                ext.soff,
+                ext.blen,
+                csha.as_ref().map(|h| &h[..]),
+                ext.rerr,
+            ])?;
+        }
+        Ok(())
+    };
+
+    let mut pending_exts: Vec<PendingExt<'_>> = Vec::with_capacity(FILE_PACK_BATCH * 2);
+    let mut slices_in_batch = 0usize;
 
     for f in &report.dcache_files {
         let ino_blob = parse_hex_addr(&f.inode_address).map(addr_to_blob);
@@ -1038,7 +1098,7 @@ fn save_file_extents_v13(
         let mut sorted_exts = f.extents.clone();
         sorted_exts.sort_by_key(|e| e.file_offset);
 
-        let mut ext_rows = Vec::new();
+        let mut file_exts = Vec::new();
         for ext in &sorted_exts {
             let mut rel = 0u64;
             while rel < ext.length {
@@ -1049,7 +1109,6 @@ fn save_file_extents_v13(
                     .filter(|r| r.status == RangeStatus::Selected)
                     .and_then(|r| r.payload_offset?.checked_add(phys - r.start));
                 if let Some(slice) = case.slice_physical(phys, want) {
-                    let sha = blobs.put_bytes(db, slice)?;
                     if let Some(ref mut h) = full_hasher {
                         let foff = ext.file_offset.saturating_add(rel);
                         if foff == hashed_up_to {
@@ -1061,24 +1120,26 @@ fn save_file_extents_v13(
                             hashed_up_to += take as u64;
                         }
                     }
-                    ext_rows.push((
-                        ext.file_offset.saturating_add(rel) as i64,
-                        addr_to_blob(phys),
-                        source_off.map(|v| v as i64),
-                        slice.len() as i64,
-                        Some(sha),
-                        None::<String>,
-                    ));
+                    file_exts.push(PendingExt {
+                        file_id: f.file_id.as_str(),
+                        foff: ext.file_offset.saturating_add(rel) as i64,
+                        pblob: addr_to_blob(phys),
+                        soff: source_off.map(|v| v as i64),
+                        blen: slice.len() as i64,
+                        slice: Some(slice),
+                        rerr: None,
+                    });
                     rel += slice.len() as u64;
                 } else {
-                    ext_rows.push((
-                        ext.file_offset.saturating_add(rel) as i64,
-                        addr_to_blob(phys),
-                        source_off.map(|v| v as i64),
-                        want as i64,
-                        None,
-                        Some("physical_bytes_unavailable".to_string()),
-                    ));
+                    file_exts.push(PendingExt {
+                        file_id: f.file_id.as_str(),
+                        foff: ext.file_offset.saturating_add(rel) as i64,
+                        pblob: addr_to_blob(phys),
+                        soff: source_off.map(|v| v as i64),
+                        blen: want as i64,
+                        slice: None,
+                        rerr: Some("physical_bytes_unavailable"),
+                    });
                     rel += want as u64;
                 }
             }
@@ -1105,19 +1166,19 @@ fn save_file_extents_v13(
             issues_json,
         ])?;
 
-        for (foff, pblob, soff, blen, csha, rerr) in ext_rows {
-            ins_ext.execute(params![
-                node_id,
-                f.file_id,
-                foff,
-                &pblob[..],
-                soff,
-                blen,
-                csha.as_ref().map(|h| &h[..]),
-                rerr,
-            ])?;
+        for ext in file_exts {
+            let has_slice = ext.slice.is_some();
+            pending_exts.push(ext);
+            if has_slice {
+                slices_in_batch += 1;
+                if slices_in_batch >= FILE_PACK_BATCH {
+                    flush_extents(&mut pending_exts, blobs, &mut ins_ext)?;
+                    slices_in_batch = 0;
+                }
+            }
         }
     }
+    flush_extents(&mut pending_exts, blobs, &mut ins_ext)?;
     Ok(())
 }
 
