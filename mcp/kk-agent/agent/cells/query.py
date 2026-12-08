@@ -1213,8 +1213,17 @@ def run(agent, decision):
             _record(agent, decision, "fixed", screens[0]["view"], {})
             return lookup.compare_runs(agent, plan["compare"], screens[0])
     first = screens[0]
+    ranked_indicators = (len(screens) == 1 and plan["need"] == SHOW and plan.get("ask") not in ("count", "exists")
+                         and first["view"] == "indicators" and "with_reputation" in (first.get("option") or ()))
+    if ranked_indicators:
+        # A reputation rank is per indicator value. Native distinct rows still
+        # include observation counts and source summaries for each value.
+        first["option"] = list(dict.fromkeys([*first["option"], "distinct"]))
     _record(agent, decision, plan["mode"], first["view"],
             {key: first[key] for key in query_fixed.FIXED_SELECTORS if first.get(key)})
+    if ranked_indicators:
+        from . import indicator_status
+        return indicator_status.show_ranked(agent, first)
     result = query_fixed.run(agent, decision, infer_pid=False) if len(screens) == 1 else query_fixed.run_screens(agent, screens)
     if len(screens) == 1 and first["view"] == "code":
         result = lookup.clarify_code_candidates(result, question)

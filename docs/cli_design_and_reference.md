@@ -1,6 +1,8 @@
-# rrudrok CLI 설계 기준과 명령어 명세 (Schema v13)
+# KKrow CLI 설계 기준과 명령어 명세 (Schema v13)
 
-`rrudrok`은 Kubernetes 노드 커널 메모리(`KernelDump`: LiME·ISF)와 파드 프로세스 메모리(`PodDump`: ELF Core·manifest)를 `analyze` 단계에서 한 번 분석해 단일 SQLite 파일(`analysis.db`)에 모두 저장한다. 모든 분석·복호화·코드 복원·행위 판정은 `analyze`에서 끝나며, `show` 명령은 저장된 DB를 읽기 전용으로 조회하고 정렬해 출력할 뿐 추가 분석을 수행하지 않는다.
+`kkrow`는 Kubernetes 노드 커널 메모리(`KernelDump`: LiME·ISF)와 파드 프로세스 메모리(`PodDump`: ELF Core·manifest)를 `analyze` 단계에서 한 번 분석해 단일 SQLite 파일(`analysis.db`)에 모두 저장한다. 모든 분석·복호화·코드 복원·행위 판정은 `analyze`에서 끝나며, `show` 명령은 저장된 DB를 읽기 전용으로 조회하고 정렬해 출력할 뿐 추가 분석을 수행하지 않는다.
+
+이 문서는 분석기 CLI를 설명한다. 자연어 조회에 사용하는 고정 화면 설명과 모델 지침은 [kk-agent 문서](../mcp/kk-agent/README.md)를 참고한다.
 
 ---
 
@@ -8,7 +10,7 @@
 
 1. **사각지대 없는 51/51 테이블 직접 조회**: 행위(`activities`)나 교차 연결로 묶이지 않은 단독 데이터라도 Schema v13의 물리 테이블 51개 전부를 `show` 하위 명령으로 직접 조회할 수 있다. 복원된 함수 목록·역어셈블·의사코드·호출 그래프(`code_units`, `code_edges`)도 별도 연결 없이 바로 열람할 수 있다.
 2. **MCP·자동화 친화 인터페이스**:
-   - `rrudrok show capabilities --json`을 호출하면 전체 `show` 명령어, 허용되는 전역·전용 필터, JSON 출력 구조, 51개 테이블 대응표를 스스로 반환한다.
+   - `kkrow show capabilities --json`을 호출하면 설치한 바이너리의 전체 `show` 명령어, 허용되는 전역·전용 필터, JSON 출력 구조, 51개 테이블 대응표가 나온다.
    - 모든 목록 조회의 `--json` 출력은 동일한 페이지네이션 봉투(`items`, `total`, `limit`, `offset`, `has_more`, `filters`)를 사용한다.
    - 해당 명령에 적용할 수 없는 전역 필터(예: 노드 전역 테이블에 `--pid` 지정)를 넘기면 조용히 무시하지 않고 `unsupported_filter` 구조화 오류와 허용 필터 목록을 돌려준다.
    - `show find <QUERY>`로 DB 전체에서 키워드·IP·경로·심볼·주소를 찾고, `show entity <KIND> <ID>`로 한 대상에 연결된 행위·원문 바이트·복원 코드를 한 번에 따라간다.
@@ -21,29 +23,29 @@
 
 | 명령어 | 역할 | 주요 옵션 |
 |---|---|---|
-| `rrudrok init [PATH]` | 노드별 입력 경로를 적는 `case.json` 템플릿 생성 (기본 `case.json`, 기존 파일 보존) | - |
-| `rrudrok use <OUT_DIR>` | 현재 작업 폴더에 기본 결과 디렉터리(`.rrudrok.json`) 저장 | - |
-| `rrudrok analyze` | 단일·다중 노드 덤프를 분석해 독립 실행 가능한 Schema v13 `analysis.db` 생성 (내부 자동 LZ4 압축, 별도 압축 옵션 없음) | `--case <FILE>`, `-o/--out <DIR>`, `--check-inputs`, `--verify-hashes`, `--skip-aead-core-scan`, `--timeout <SEC>`, `--kernel-dump`, `--isf`, `--pod-manifest`, `--pod-core-dir`, `--container-core-manifest`, `--daemon-core`, `--control-socket-path` |
-| `rrudrok ioc --key` | 숨김 입력으로 현재 OS 사용자의 VirusTotal API 키 등록 또는 교체 | - |
-| `rrudrok ioc search` | 선택한 분석 DB에서 공인 IP와 공개 도메인을 찾아 VirusTotal 평판 저장 | `-o/--out <DIR\|DB_PATH>` |
-| `rrudrok show [SUBCOMMAND]` | 저장된 Schema v13 증거·복원 코드·행위 프로비넌스를 읽기 전용으로 조회 (하위 명령 생략 시 `summary`) | 아래 공통 옵션 및 43개 하위 명령 참고 |
+| `kkrow init [PATH]` | 노드별 입력 경로를 적는 `case.json` 템플릿 생성 (기본 `case.json`, 기존 파일 보존) | - |
+| `kkrow use <OUT_DIR>` | 현재 작업 폴더에 기본 결과 디렉터리(`.kkrow.json`) 저장 | - |
+| `kkrow analyze` | 단일·다중 노드 덤프를 분석해 독립 실행 가능한 Schema v13 `analysis.db` 생성 (내부 자동 LZ4 압축, 별도 압축 옵션 없음) | `--case <FILE>`, `-o/--out <DIR>`, `--check-inputs`, `--verify-hashes`, `--skip-aead-core-scan`, `--timeout <SEC>`, `--kernel-dump`, `--isf`, `--pod-manifest`, `--pod-core-dir`, `--container-core-manifest`, `--daemon-core`, `--control-socket-path` |
+| `kkrow ioc --key` | 숨김 입력으로 현재 OS 사용자의 VirusTotal API 키 등록 또는 교체 | - |
+| `kkrow ioc search` | 선택한 분석 DB에서 공인 IP와 공개 도메인을 찾아 VirusTotal 평판 저장 | `-o/--out <DIR\|DB_PATH>` |
+| `kkrow show [SUBCOMMAND]` | 저장된 Schema v13 증거·복원 코드·행위 프로비넌스를 읽기 전용으로 조회 (하위 명령 생략 시 `summary`) | 아래 공통 옵션 및 43개 하위 명령 참고 |
 
-공통 출력 옵션은 `--json`, `--quiet`, `--width <40..500>`이다. `rrudrok --mcp` 대화창을 열면 하늘색 캐릭터가 표시된다.
+공통 출력 옵션은 `--json`, `--quiet`, `--width <40..500>`이다. `kkrow mcp`는 대화형 조회를 연다.
 
 - `--skip-aead-core-scan`: Pod Core 전체의 정렬 간격 AEAD 암호문 탐색만 생략한다. 페이지 캐시·포인터 기반 암호문 검사, 세션, 자격 증명, 행위 분석은 그대로 수행한다.
 
 ### 네트워크 IoC 평판
 
-- `rrudrok ioc --key`는 사용자 터미널에서만 키를 숨김 입력받는다. 등록 키는 macOS Keychain, Windows Credential Manager 또는 Linux Secret Service에 저장한다. Linux 대화형 검색에서 저장소에 접근할 수 없으면 해당 검색에만 사용할 키를 숨김 입력받을 수 있다.
-- `rrudrok ioc search`는 명시한 `-o`, `RRUDROK_OUT`, `rrudrok use`로 선택한 결과, 현재 폴더의 `analysis.db` 순으로 대상 DB를 결정한다. 조회 대상은 기존 관측의 정규화된 공인 IP와 공개 도메인이다. URL에서는 공개 호스트만 추출한다.
+- `kkrow ioc --key`는 사용자 터미널에서만 키를 숨김 입력받는다. 등록 키는 macOS Keychain, Windows Credential Manager 또는 Linux Secret Service에 저장한다. Linux 대화형 검색에서 저장소에 접근할 수 없으면 해당 검색에만 사용할 키를 숨김 입력받을 수 있다.
+- `kkrow ioc search`는 명시한 `-o`, `KKROW_OUT` 또는 이전 이름 `RRUDROK_OUT`, `kkrow use`로 선택한 결과, 현재 폴더의 `analysis.db` 순으로 대상 DB를 결정한다. 조회 대상은 기존 관측의 정규화된 공인 IP와 공개 도메인이다. URL에서는 공개 호스트만 추출한다.
 - 성공 응답의 판정 집계, 분석 시각, 조회 시각은 같은 DB의 `ioc_reputation`에 즉시 기록한다. 지표 종류와 정규화 값이 같은 성공 결과가 이미 있으면 재검색에서 건너뛴다. HTTP 404는 저장 없이 넘어가므로 다음 검색의 후보가 될 수 있다. 인증 오류나 요청 한도에 도달하면 검색을 중단하고 남은 건수를 표시한다.
-- `rrudrok show indicators --kind domain` 또는 `--kind ip`는 URL에서 찾은 호스트까지 포함하고 각 관측의 원본 값과 출처를 보존한다. JSON은 정규화한 대상에 `lookup_target`, 저장된 결과에 `reputation`을 사용한다. 평판이 없으면 `reputation` 필드를 생략하고, 악성 판정 0건은 숫자 `0`으로 표시한다. 조회는 API 키와 네트워크 없이 동작한다.
+- `kkrow show indicators --kind domain` 또는 `--kind ip`는 URL에서 찾은 호스트까지 포함하고 각 관측의 원본 값과 출처를 보존한다. JSON은 정규화한 대상에 `lookup_target`, 저장된 결과에 `reputation`을 사용한다. 평판이 없으면 `reputation` 필드를 생략하고, 악성 판정 0건은 숫자 `0`으로 표시한다. 조회는 API 키와 네트워크 없이 동작한다.
 
 ---
 
 ## 3. `show` 공통 옵션
 
-- **결과 지정**: `-o/--out <DIR|DB_PATH>` (생략 시 `rrudrok use`로 저장한 기본 폴더 사용; `show capabilities`는 결과 폴더 없이도 동작)
+- **결과 지정**: `-o/--out <DIR|DB_PATH>`. `kkrow use`로 기본 폴더를 고를 수 있고, `show capabilities`에는 결과 폴더가 필요 없다.
 - **페이지네이션**: `--limit <N>` (텍스트 기본 20, JSON 기본 50), `--offset <N>` (기본 0), `--all` (건수 제한 해제)
 - **범위 필터**: `--node <NODE>`, `--pod <POD>`, `--pid <PID>`, `--target-id <ID>` (명령별 허용 범위는 `show capabilities --json`에서 확인)
 - **상세 출력**: `--detail` (저장된 상세 JSON·근거·복원 본문 포함)
@@ -74,7 +76,7 @@
 
 | 명령어 | 주요 테이블 | 전용 옵션 |
 |---|---|---|
-| `show pods` | `pods` (복원된 활성·종료 파드 목록, IP, 네임스페이스, 상태) | `--namespace`, `--state` |
+| `show pods` | `pods` (활성·종료 파드 목록 또는 파드에서 관측된 Kubernetes 네임스페이스별 집계) | `--namespace`, `--state`, `--group-by-namespace` |
 | `show pod <SELECTOR>` | 단일 파드의 프로세스·소켓·세션·시크릿·드리프트·피어·행위 통합 요약 | - |
 | `show host-accesses` | `host_accesses` (호스트 네임스페이스 공유, 호스트 마운트, 제어 소켓 접근) | `--kind`, `--severity` |
 | `show secrets` | `secrets`, `secret_sightings` (복구된 원문 시크릿·JWT·소유자 불일치·발견 위치) | `--kind`, `--mismatch-only`, `--cross-pod`, `--cross-node`, `--sightings` |
@@ -100,7 +102,7 @@
 | `show files` | `files`, `file_extents` (페이지 캐시 파일, 물리 오프셋, 덤프 없이 파일 추출 `--save-to`) | `--file-id`, `--path`, `--fs-type`, `--unlinked-only`, `--cached-only`, `--extents`, `--save-to <DIR>`, `--max-bytes <N>` |
 | `show pipes` | `pipes` (커널 파이프 링 버퍼 미읽음·잔존 바이트) | `--non-empty` |
 | `show sockets` | `sockets`, `socket_owners`, `socket_filters` (소켓, 1:N 소유자, `TIME_WAIT`, kTLS, 부착 BPF 필터) | `--protocol`, `--state`, `--ip`, `--port`, `--timewait-only`, `--ktls-only`, `--filters` |
-| `show conntrack` | `conntrack` (Netfilter 연결 추적 튜플 및 NAT 변환) | `--protocol`, `--ip`, `--port`, `--translated-only` |
+| `show conntrack` | `conntrack` (Netfilter 연결 추적 튜플 및 NAT 변환, 원래 목적지 기준 필터 및 집계) | `--protocol`, `--ip`, `--port`, `--translated-only`, `--destination-scope`, `--destination-ip`, `--destination-match <prefix\|contains\|eq>`, `--destination-counts` (JSON 전용) |
 | `show neighbors` | `neighbors` (커널 ARP/NDP 이웃 테이블) | `--ip`, `--mac`, `--dev`, `--state` |
 | `show buffers` | `data_buffers` (`socket_skb`, `pipe_unread`, `pipe_residual`, `syscall_buf`, `tty_buf`, `stdio_buf`, `control_socket`) | `--kind`, `--direction`, `--state`, `--search` |
 | `show log` | `kernel_log` (커널 `dmesg`/`printk` 링 버퍼 메시지) | `--level`, `--since-seq`, `--search` |
@@ -131,7 +133,7 @@
 | 명령어 | 주요 테이블 | 전용 옵션 |
 |---|---|---|
 | `show sessions` | `sessions` (평문 HTTP, 128비트 인증 태그 검증 TLS/AEAD 복호화 세션, CRI gRPC/HTTP2, DB, SSH) | `--protocol`, `--source-kind`, `--direction`, `--state`, `--decrypted-only`, `--search` |
-| `show indicators` | `indicators`의 원본 관측(`sha256`, `ip`, `domain`, `url`) 및 선택 테이블 `ioc_reputation`의 저장 평판 | `--kind`, `--value` |
+| `show indicators` | `indicators`의 원본 관측(`sha256`, `ip`, `domain`, `url`) 및 선택 테이블 `ioc_reputation`의 저장 평판 | `--kind`, `--value`, `--value-match <prefix\|contains\|eq>`, `--scope <public\|private\|link_local\|loopback\|other>`, `--distinct`, `--with-reputation` |
 | `show activities` | `activities`, `activity_evidence` (KAIROS 9종 기본 동사 `start`, `close`, `clone`, `open`, `exec`, `read`, `write`, `send`, `receive` 기준 `[Subject] -> Verb(+Data) -> [Object]` 행위와 근거 체인) | `--verb`, `--subject`, `--object`, `--subject-kind`, `--object-kind`, `--state`, `--certainty`, `--with-data-only`, `--evidence` |
 | `show timeline` | `activities`, `kernel_log` (`residual` → `retained` → `in_progress` 시간순 이벤트 흐름) | `--state`, `--include-log` |
 
@@ -141,22 +143,25 @@
 
 ```shell
 # 1. MCP·분석가용 전체 기능과 51개 테이블 대응표 확인
-rrudrok show capabilities --json
+kkrow show capabilities --json
+
+# 파드 목록을 Kubernetes 네임스페이스별로 묶는다.
+kkrow show pods --group-by-namespace
 
 # 2. 객관적 근거로 기록된 행위와 원천 근거 체인(activity_evidence + evidence_chain) 조회
-rrudrok show activities --verb send --with-data-only --evidence --detail --json
+kkrow show activities --verb send --with-data-only --evidence --detail --json
 
 # 3. 키워드·IP·함수명으로 DB 전체 교차 검색 후 개별 엔티티 추적
-rrudrok show find 10.43.0.1 --json
-rrudrok show entity activity 1 --detail --json
+kkrow show find 10.43.0.1 --json
+kkrow show entity activity 1 --detail --json
 
 # 4. 복원된 함수의 의사코드·역어셈블·호출 그래프 직접 열람 (행위 연계 여부와 무관)
-rrudrok show code --name main --dialect go
-rrudrok show code main.main --view pseudocode
-rrudrok show flow main.main --direction both --depth 2 --json
+kkrow show code --name main --dialect go
+kkrow show code main.main --view pseudocode
+kkrow show flow main.main --direction both --depth 2 --json
 
 # 5. 원본 덤프 없이 저장된 원문 바이트 읽기 및 페이지 캐시 파일 추출
-rrudrok show bytes --sha256 <HEX_PREFIX> --length 256 --format utf8
-rrudrok show bytes --input lime:primary --addr 0x1000 --length 64 --format hex
-rrudrok show files --file-id <FILE_ID> --save-to ./extracted
+kkrow show bytes --sha256 <HEX_PREFIX> --length 256 --format utf8
+kkrow show bytes --input lime:primary --addr 0x1000 --length 64 --format hex
+kkrow show files --file-id <FILE_ID> --save-to ./extracted
 ```

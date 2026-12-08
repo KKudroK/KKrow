@@ -699,7 +699,10 @@ class AnswerNode:
             return lead + "\n\n" + body, source
         if (plan and plan.get("need") == "show" and not plan.get("intent")
                 and result.get("code_question") != "purpose"):
-            self.lead = lead_answer(question, plan, result)
+            if (leadable and not result.get("message") and not result.get("answer_findings")
+                    and (lead := lead_answer(question, plan, result))):
+                self.lead = lead
+                return lead + "\n\n" + body, source
             return body, source
         if (answer := self._model_answer(question, result)) is not None:
             self.lead = answer

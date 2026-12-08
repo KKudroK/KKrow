@@ -20,7 +20,10 @@ from urllib.parse import urlsplit
 from .audit import AuditStore
 from .code_flow import project_code_flow
 from .config import Config, confined, identifier
-from .digest import ALL_POD_LISTS, POD_LISTS, native_pod_counts, order, page, pod_label, pod_part, shown_lists, summarize
+from .digest import (
+    ALL_POD_LISTS, POD_LISTS, is_saved_reputation_view, native_pod_counts, order, page, pod_label,
+    pod_part, shown_lists, summarize,
+)
 from .rrudrok_cli import CLIError, CLITimeout, GLOBAL_FILTERS, SHOW_FILTERS, RrudrokCLI, error_text, option_arguments, selector
 from .shaping import bounded, canonical, digest, redact, shape, view_metadata
 
@@ -633,20 +636,22 @@ class Service:
                     if current is None or current["total"] != native["total"]:
                         raise CLIError("rrudrok list changed while querying")
                     full = current["items"]
-                    shown = page(view, full, 0, limit)
+                    shown = page(view, full, 0, limit, options=options)
                 else:
-                    shown = page(view, full[offset:offset + limit], 0, limit)
+                    shown = page(view, full[offset:offset + limit], 0, limit, options=options)
             else:
-                shown = page(view, full, offset, limit)
+                shown = page(view, full, offset, limit, options=options)
         else:
             try:
                 full=self.cli.show(path,view,limit=limit,offset=0,all=True,**kwargs)
                 table=summarize(view,full,requested)
-                shown=page(view,pod_part(full,kwargs.get("section")) if view=="pod" else full,offset,limit)
+                shown = page(view, pod_part(full, kwargs.get("section")) if view == "pod" else full,
+                             offset, limit, options=options)
             except CLIError as exc:
                 if "raw result limit" not in str(exc):raise
                 full=self.cli.show(path,view,limit=limit,offset=offset,**kwargs)
-                shown=page(view,pod_part(full,kwargs.get("section")) if view=="pod" else full,0,limit)
+                shown = page(view, pod_part(full, kwargs.get("section")) if view == "pod" else full,
+                             0, limit, options=options)
                 table={**summarize(view,full,requested),"partial":True}
                 if view == "pods":
                     table.pop("pod_counts", None)
@@ -672,6 +677,7 @@ class Service:
         filtered = kwargs.get("kind") or kwargs.get("query")
         legacy_list = native is None and isinstance(full,list) and not table.get("partial")
         if (filtered and view != "find" and not socket_filters and not wants_destinations
+                and not is_saved_reputation_view(view, options)
                 and (legacy_list or table.get("total") == 0)):
             # Native pages already have an exact total; probe only a definitive zero.
             # Legacy views retain the comparison when the bounded probe fits.
@@ -1187,8 +1193,9 @@ class Service:
         if type(limit) is not int or not 1<=limit<=MAX_FIND_ROWS:raise ValueError("Invalid row limit")
         if view != "pod" and view not in ROW_FIELDS:
             raise ValueError("Search requires a row view")
-        option_arguments(view, selectors.get("option"), **{key: selectors[key] for key in SHOW_FILTERS if key in selectors})
-        if view == "pods" and "group_namespace" in (selectors.get("option") or ()):
+        options = selectors.get("option")
+        option_arguments(view, options, **{key: selectors[key] for key in SHOW_FILTERS if key in selectors})
+        if view == "pods" and "group_namespace" in (options or ()):
             raise ValueError("Kubernetes namespace groups must be read with get_result")
         if selectors.get("value_match") is not None and not selectors.get("query"):
             raise ValueError("value_match requires an indicator query")
@@ -1212,7 +1219,7 @@ class Service:
         native_selectors = self._push_search(view,where,selectors)
         full, complete = self._scan_list(path,view,**native_selectors)
         if isinstance(full,list):
-            rows=[(view,r) for r in order(view,full) if isinstance(r,dict)]
+            rows = [(view, row) for row in order(view, full, options=options) if isinstance(row, dict)]
         elif isinstance(full,dict):
             rows=[]
             for key in keys:

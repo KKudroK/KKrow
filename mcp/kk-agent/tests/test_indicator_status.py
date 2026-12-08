@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock
 
 from agent.answer import AnswerNode
-from agent.cells.indicator_status import run
+from agent.cells.indicator_status import run, show_ranked
 
 
 class StatusAgent:
@@ -78,3 +78,44 @@ class IndicatorStatusTests(unittest.TestCase):
         self.assertIsNone(result["indicator_status"]["with_reputation"])
         self.assertTrue(result["checked_response"])
         self.assertIn("수 미확인", result["message"])
+
+    def test_empty_rank_counts_observations_with_only_the_reputation_filter_removed(self):
+        agent = StatusAgent({"total": 0, "digest": {"unfiltered_total": 0}}, {"total": 4})
+        screen = {"view": "indicators", "kind": "ip", "scope": "public", "node": "worker-a",
+                  "option": ["with_reputation", "distinct"]}
+
+        result = show_ranked(agent, screen)
+
+        self.assertEqual(result["indicator_status"], {"observed": 4, "with_reputation": 0, "distinct": True})
+        self.assertEqual(len(result["evidence"]), 2)
+        ranked, observed = [args for _, args in agent.calls]
+        self.assertEqual(observed, {**ranked, "option": ["distinct"]})
+        self.assertEqual(ranked["pod"], "pod-one")
+        self.assertEqual(ranked["node"], "worker-a")
+        answer, _ = AnswerNode(agent).compose("공인 IP 위험도 순서대로 보여 줘", result)
+        self.assertTrue(answer.startswith(result["checked_lead"] + "\n\n"))
+        self.assertIn("공인 IP 지표 4개", answer)
+        self.assertIn("저장된 평판이 0개", answer)
+        self.assertIn("위험도 순위를 매길 수 없습니다", answer)
+        self.assertNotIn("조건 없이 보면", answer)
+        agent.model.chat.assert_not_called()
+
+    def test_nonempty_rank_uses_only_the_ranked_read(self):
+        agent = StatusAgent({"total": 3, "digest": {"partial": True, "known_total": True}})
+        screen = {"view": "indicators", "kind": "ip", "scope": "public",
+                  "option": ["with_reputation", "distinct"]}
+
+        result = show_ranked(agent, screen)
+
+        self.assertEqual(len(agent.calls), 1)
+        self.assertIn("공인 IP 지표 3개", result["checked_lead"])
+        self.assertIn("의심 판정 수", result["checked_lead"])
+
+    def test_partial_rank_is_unknown_without_probing_for_an_explanation(self):
+        agent = StatusAgent({"total": 0, "digest": {"partial": True}})
+
+        result = show_ranked(agent, {"view": "indicators", "option": ["with_reputation"]})
+
+        self.assertEqual(result["status"], "limited")
+        self.assertEqual(len(agent.calls), 1)
+        self.assertIn("전체 저장 평판 건수는 확인하지 못했습니다", result["checked_lead"])

@@ -258,7 +258,11 @@ def _filter_digest(rows):
     }
 
 
-def order(view: str, rows: list) -> list:
+def is_saved_reputation_view(view: str, options) -> bool:
+    return view == "indicators" and "with_reputation" in (options or ())
+
+
+def order(view: str, rows: list, *, options=None) -> list:
     """Important rows first, so the first page shows them. Stable otherwise.
     RS01 (12-02, v13): 442 of 546 drift rows were host_persistence_config;
     the memfd and identity rows were behind them."""
@@ -273,6 +277,8 @@ def order(view: str, rows: list) -> list:
     if view in ("host-accesses", "host_accesses", "diff", "replica_differences"):
         return sorted(rows, key=lambda r: _SEVERITY_RANK.get(str(r.get("severity")).lower(), 5) if isinstance(r, dict) else 9)
     if view == "indicators":
+        if is_saved_reputation_view(view, options):
+            return rows  # The analyzer ranks saved reports before paginating.
         return sorted(rows, key=_indicator_key)
     if view == "sockets":
         signatures = Counter(signature for row in rows if (signature := _filter_signature(row)) is not None)
@@ -501,10 +507,10 @@ def _nodes(rows):
 
 
 # ---- the page that is shown ------------------------------------------------
-def page(view: str, data, offset: int, limit: int):
+def page(view: str, data, offset: int, limit: int, *, options=None):
     """The shown slice of an ordered full result. Dict results page each list."""
     if isinstance(data, list):
-        return order(view, data)[offset:offset + limit]
+        return order(view, data, options=options)[offset:offset + limit]
     if isinstance(data, dict):
         out = {}
         for key, value in data.items():

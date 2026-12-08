@@ -302,7 +302,9 @@ kkrow mcp --run rs01_s3 --debug
 
 ### `show` 하위 명령 43개와 주요 필터
 
-모든 `show` 명령은 `--json`, `--node`, `--pod`, `--pid`, `--target-id`, `--limit`, `--offset`, `--all`, `--detail` 공통 옵션을 지원하며, 허용되지 않는 필터는 오류로 안내합니다. 지원하는 전체 명령과 옵션 표는 DB 없이 `kkrow show capabilities --json`으로 확인할 수 있습니다.
+`show`의 출력과 페이지는 `--json`, `--limit`, `--offset`, `--all`, `--detail`로 조정합니다. 범위 필터 `--node`, `--pod`, `--pid`, `--target-id`는 명령별로 허용됩니다. 예를 들어 `show pods`는 `--node`와 `--pod`를 받고, `show conntrack`은 `--node`를 받습니다. 설치한 바이너리의 전체 명령과 필터는 DB 없이 `kkrow show capabilities --json`으로 확인할 수 있습니다.
+
+자연어 조회에서는 [kk-agent 설명서](mcp/kk-agent/README.md)의 고정 모델 안내와 앱에 매핑된 기능을 사용합니다. 아래 표는 분석기 CLI의 조회 범위를 설명합니다.
 
 | 영역 | 하위 명령 |
 |---|---|
@@ -315,8 +317,11 @@ kkrow mcp --run rs01_s3 --debug
 | 원문 메모리·ISF | `memory`, `structure`, `bytes` |
 | 행위·지표 | `sessions`, `indicators`, `activities`, `timeline` |
 
-주요 전용 필터:
-- **`indicators`**: `--kind <ip|domain|url|sha256>`, `--scope <public|private|link_local|loopback>`, `--distinct`, `--with-reputation`, `--value <SUBSTR>`
+주요 전용 필터
+
+- **`pods`**의 `--group-by-namespace`는 관측된 파드를 Kubernetes 네임스페이스별로 묶습니다. `show namespaces`는 Linux 커널 네임스페이스를 조회합니다.
+- **`indicators`**에서 지표 종류는 `--kind <ip|domain|url|sha256>`, IP 범위는 `--scope <public|private|link_local|loopback|other>`로 지정합니다. 저장 평판만 보려면 `--with-reputation`을 붙이고, 값은 `--value <VALUE>`와 `--value-match <prefix|contains|eq>`로 찾습니다. `--distinct`는 같은 지표를 묶습니다.
+- **`conntrack`**에서 원래 목적지는 `--destination-scope`, `--destination-ip`, `--destination-match <prefix|contains|eq>`로 좁힙니다. `--destination-counts --json`은 목적지별 건수를 포함합니다.
 - **`sockets`**: `--protocol`, `--state`, `--ip`, `--port`, `--timewait-only`, `--ktls-only`, `--filters`
 - **`timeline`, `activities`, `processes`, `files`**: 대상 파드(Core 수집 파드) 우선 정렬, `--target-only`, 반복 가능한 `--exclude-namespace <NS>`
 - **`bindings`**: `--runtime go`, `--resource-kind socket`, `--object-backed`, `--comm <PROCESS_NAME>`

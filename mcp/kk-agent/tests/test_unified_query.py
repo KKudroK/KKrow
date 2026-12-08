@@ -142,6 +142,22 @@ class UnifiedQueryTests(unittest.TestCase):
         self.assertEqual(result["indicator_status"], {"observed": 8, "with_reputation": 3, "distinct": False})
         self.model.chat.assert_called_once()
 
+    def test_reputation_list_ranks_values_and_reports_unranked_coverage(self):
+        self.model.chat.return_value = self.routing({"need": "show", "screens": [{
+            "view": "indicators", "kind": "ip", "scope": "public", "scope_text": "공인 IP",
+            "option": ["with_reputation"],
+        }]})
+        self.service.call.side_effect = lambda name, args: observed(
+            args, [], matched=0 if "with_reputation" in args.get("option", ()) else 4)
+
+        result = self.agent.handle("공인 IP 위험도 높은 순서대로 보여줘")
+
+        ranked, observations = [call.args[1] for call in self.service.call.call_args_list]
+        self.assertEqual(ranked, {**observations, "option": ["with_reputation", "distinct"]})
+        self.assertIn("공인 IP 지표 4개", result["answer_lead"])
+        self.assertTrue(result["message"].startswith(result["answer_lead"]))
+        self.model.chat.assert_called_once()
+
     def test_unknown_pod_option_cannot_display_unfiltered_pods(self):
         self.model.chat.side_effect = [
             self.routing({"need": "show", "screens": [{"view": "pods", "option": ["filters"]}]}),

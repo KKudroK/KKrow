@@ -1,9 +1,8 @@
 """Schema v13 compatibility between kkrow and rr-agent.
 
 The fixture is the trimmed `show capabilities --json` output from revision
-27204e2. When kkrow drops a command or a filter, these tests fail before an analyst
-gets a wrong screen. tests/test_v13.py::LiveTests runs the real binary on the
-seed database when both are present (KKROW_BIN, KKROW_SEED_OUT)."""
+27204e2. Set KKROW_BIN to validate the same contract against the actual binary
+without a database. LiveTests also runs queries when KKROW_SEED_OUT is set."""
 import json
 import os
 import tempfile
@@ -25,25 +24,43 @@ CAPS = json.loads((Path(__file__).parent / "fixtures" / "rrudrok_capabilities_27
 COMMANDS = {c["command"]: c for c in CAPS["commands"]}
 
 
+def assert_mapped_views(test, commands):
+    for view in sorted(set(manual.VIEWS) | set(rrudrok_cli.COMMANDS)):
+        test.assertIn(view, commands)
+
+
+def assert_mapped_flags(test, command_filters):
+    for view, bindings in rrudrok_cli.COMMANDS.items():
+        flags = {flag for flag in bindings.values() if flag and flag != rrudrok_cli.POSITIONAL}
+        flags.update(args[0] for args in rrudrok_cli.OPTIONS.get(view, {}).values())
+        if view in rrudrok_cli.PORT_VIEWS:
+            flags.add("--port")
+        missing = flags.difference(command_filters[view])
+        test.assertFalse(missing, f"show {view}: missing {sorted(missing)}")
+    test.assertIn("--view", command_filters["code"])
+
+
+def assert_global_filters(test, global_filters):
+    # The wrapper currently maps node, pod and PID, but not target-id.
+    for view, allowed in rrudrok_cli.GLOBAL_FILTERS.items():
+        actual = set(global_filters[view]) & {"node", "pod", "pid"}
+        test.assertEqual(set(allowed), actual, view)
+    for view in manual.POD_VIEWS:
+        test.assertIn("pod", global_filters[view], view)
+
+
 class ContractTests(unittest.TestCase):
     def test_every_screen_the_model_may_choose_exists(self):
-        self.assertTrue(set(manual.VIEWS) <= set(COMMANDS))
-        self.assertTrue(set(rrudrok_cli.COMMANDS) <= set(COMMANDS))
+        assert_mapped_views(self, COMMANDS)
 
     def test_every_flag_rr_agent_passes_exists(self):
-        commands = {row["command"]: row for row in integrated_capabilities()["commands"]}
-        for view, flags in rrudrok_cli.COMMANDS.items():
-            for selector, flag in flags.items():
-                if flag and flag != rrudrok_cli.POSITIONAL:
-                    self.assertIn(flag, commands[view]["command_filters"], f"{view} {selector}")
-        self.assertIn("--view", COMMANDS["code"]["command_filters"])
+        flags = {row["command"]: row["command_filters"] for row in integrated_capabilities()["commands"]}
+        assert_mapped_flags(self, flags)
 
     def test_global_filters_match_capabilities(self):
-        for view, allowed in rrudrok_cli.GLOBAL_FILTERS.items():
-            live = {f.lstrip("-") for f in COMMANDS[view]["global_filters"]} - {"target-id"}
-            self.assertEqual(set(allowed), live, view)
-        for view in manual.POD_VIEWS:
-            self.assertIn("--pod", COMMANDS[view]["global_filters"], view)
+        global_flags = {view: {flag.lstrip("-") for flag in spec["global_filters"]}
+                        for view, spec in COMMANDS.items()}
+        assert_global_filters(self, global_flags)
         for view in ("summary", "nodes", "log"):
             self.assertNotIn(view, manual.POD_VIEWS)
 
@@ -230,13 +247,22 @@ CLI_BIN = os.environ.get("KKROW_BIN") or os.environ.get("RRUDROK_BIN")
 SEED_OUT = os.environ.get("KKROW_SEED_OUT") or os.environ.get("RRUDROK_SEED_OUT")
 
 
+@unittest.skipUnless(CLI_BIN, "kkrow binary is required")
+class LiveCapabilityTests(unittest.TestCase):
+    def test_binary_exposes_the_mapped_show_contract(self):
+        catalog = KkrowCLI(CLI_BIN).capabilities()
+        self.assertEqual(catalog["schema_version"], 13)
+        commands = catalog["commands"]
+        assert_mapped_views(self, commands)
+        assert_mapped_flags(self, {view: spec["filters"] for view, spec in commands.items()})
+        assert_global_filters(self, {view: spec["global"] for view, spec in commands.items()})
+
+
 @unittest.skipUnless(CLI_BIN and SEED_OUT, "kkrow binary and seed database are required")
 class LiveTests(unittest.TestCase):
     def test_every_rr_agent_command_answers_on_the_seed(self):
         cli = KkrowCLI(CLI_BIN)
-        caps = cli.capabilities()
-        self.assertEqual(caps["schema_version"], 13)
-        self.assertTrue(set(rrudrok_cli.COMMANDS) <= set(caps["commands"]))
+        cli.use_capabilities(cli.capabilities())
         out = Path(SEED_OUT)
         for view in manual.VIEWS:
             if view in ("pod", "find"):
