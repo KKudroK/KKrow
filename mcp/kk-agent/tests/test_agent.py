@@ -198,7 +198,7 @@ class AgentTests(unittest.TestCase):
             client.opener.open.return_value.__enter__.return_value = response
             self.assertEqual(client.chat([], {"type": "object"}), "{}")
             sent = json.loads(client.opener.open.call_args.args[0].data)
-            self.assertFalse(sent["think"])
+            self.assertTrue(sent["think"])  # [model] reasoning defaults to medium (12-08)
             self.assertFalse(sent["stream"])
             self.assertEqual(sent["format"], {"type": "object"})
 

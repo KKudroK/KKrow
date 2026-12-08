@@ -121,6 +121,17 @@ def _validated_loopback_host(host: str) -> str:
     return cleaned
 
 
+# How long the model thinks before it answers ([model] reasoning). "off" is the
+# CPU-era transport: no thinking, the answer channel straight away.
+REASONING_LEVELS = ("off", "low", "medium", "high")
+# Tokens the model may spend thinking before its JSON answer.
+_THINKING_TOKENS = {"low": 768, "medium": 2048, "high": 4096}
+# A thinking turn ends at the first Harmony marker: the app writes the answer
+# header itself, so the model never chooses a tool recipient (see raw_harmony).
+_THINKING_STOP = ["<|end|>", "<|return|>", "<|call|>", "<|start|>", "<|channel|>"]
+_THINKING_BYTES = 32 * 1024
+
+
 class OllamaClient:
     def __init__(self, config):
         self.config = config
@@ -132,10 +143,18 @@ class OllamaClient:
         # the application requests JSON rather than native tools. In Ollama
         # 0.40.18 that goes through a tool-argument JSON parser and can fail
         # before the application receives any content. Raw generation skips
-        # that parser; the app supplies only a final-channel text continuation.
+        # that parser; the app writes every channel header itself.
         self.raw_harmony = config.name.split(":", 1)[0] == "gpt-oss"
+        # 12-08: with "off" the model wrote the JSON with no thinking at all and
+        # mixed up a PID with a name and "이거" with the whole pod. On a GPU the
+        # extra thinking tokens cost seconds, so the model thinks by default.
+        self.reasoning = getattr(config, "reasoning", "medium")
+        if self.reasoning not in REASONING_LEVELS:
+            raise ValueError("Ollama reasoning must be one of: " + ", ".join(REASONING_LEVELS))
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         self.last_stats = None
+        # The model's thinking for the last answer (local only, never shown or sent on).
+        self.last_reasoning = None
         self.memory_gate = None
         self.memory_notice = lambda _: None
         self.small_batch = False
@@ -184,15 +203,25 @@ class OllamaClient:
                                  "options": self._options(num_predict=1)})
         return loaded
 
-    @staticmethod
-    def _harmony_prompt(messages):
-        return OllamaClient._harmony_prefix(messages) + "<|start|>assistant<|channel|>final<|message|>"
+    def _harmony_prompt(self, messages):
+        """The prompt of the first generation: the thinking turn, or the answer when reasoning is off."""
+        channel = "final" if self.reasoning == "off" else "analysis"
+        return self._harmony_prefix(messages) + f"<|start|>assistant<|channel|>{channel}<|message|>"
 
-    @staticmethod
-    def _harmony_prefix(messages):
+    def _harmony_prefix(self, messages):
         """Rendered messages only, without the generation start: an exact
-        prefix of every prompt that continues them."""
+        prefix of every prompt that continues them.
+
+        With reasoning on, the Harmony system message carries the reasoning
+        level and the app's instructions go to the developer message, where
+        gpt-oss is trained to read them. With reasoning off the old layout
+        (instructions in the system message) stays unchanged."""
         parts = []
+        if self.reasoning != "off":
+            parts.append("<|start|>system<|message|>Knowledge cutoff: 2024-06\n\n"
+                         f"Reasoning: {self.reasoning}\n\n"
+                         "# Valid channels: analysis, commentary, final. Channel must be included for every message."
+                         "<|end|>")
         for message in messages:
             if (not isinstance(message, dict) or set(message) != {"role", "content"}
                     or message["role"] not in ("system", "user", "assistant")
@@ -202,6 +231,9 @@ class OllamaClient:
             # channel. Preserve it as visible text, never as a special token.
             content = message["content"].replace("<|", "< |")
             role = message["role"]
+            if role == "system" and self.reasoning != "off":
+                parts.append(f"<|start|>developer<|message|># Instructions\n\n{content}<|end|>")
+                continue
             header = role + ("<|channel|>final" if role == "assistant" else "")
             parts.append(f"<|start|>{header}<|message|>{content}<|end|>")
         return "".join(parts)
@@ -236,83 +268,71 @@ class OllamaClient:
         with self.memory_gate.admit("model", notice=self.memory_notice):
             return self._chat(messages, schema)
 
-    def _chat(self, messages, schema):
-        payload = {"model": self.config.name, "messages": messages, "stream": False,
-                   "think": False, "keep_alive": self.keep_alive,
-                   "options": self._options(num_predict=1024)}
-        if schema is not None:
-            payload["format"] = schema
-        url = self.url
-        if self.raw_harmony:
-            payload.pop("messages")
-            payload["raw"] = True
-            payload["prompt"] = self._harmony_prompt(messages)
-            # Thinking would need a different channel protocol. This transport
-            # intentionally requests the final channel only.
-            url = self.generate_url
+    def _send(self, url, payload) -> dict:
+        """One completed Ollama response body (an object), or ModelError."""
         request = urllib.request.Request(url, json.dumps(payload).encode(),
                                          {"Content-Type": "application/json"})
-        try:
-            # Only a completed model response can lead to tool execution. A
-            # stateless generation may retry one transient HTTP failure; never
-            # retry malformed successful responses or client/request errors.
-            for attempt in range(2):
+        # Only a completed model response can lead to tool execution. A
+        # stateless generation may retry one transient HTTP failure; never
+        # retry malformed successful responses or client/request errors.
+        for attempt in range(2):
+            try:
+                with self.opener.open(request, timeout=self.timeout_s) as response:
+                    raw = response.read(2 * 1024 * 1024 + 1)
+                break
+            except urllib.error.HTTPError as exc:
+                status = exc.code
                 try:
-                    with self.opener.open(request, timeout=self.timeout_s) as response:
-                        raw = response.read(2 * 1024 * 1024 + 1)
-                    break
-                except urllib.error.HTTPError as exc:
-                    status = exc.code
-                    try:
-                        code, detail = self._error_detail(exc.read(8192))
-                    finally:
-                        exc.close()
-                    if attempt == 0 and code == "http" and status in (500, 502, 503, 504):
-                        continue
-                    raise ModelError(f"Ollama HTTP {status}: {detail}", code=code) from None
-            if len(raw) > 2 * 1024 * 1024:
-                raise ModelError("Ollama response exceeded 2 MiB")
-            body = json.loads(raw)
-            if not isinstance(body, dict):
-                raise ModelError("Ollama response is not an object", code="invalid_response")
-            # Sizes and timings only (never content), for router evaluation.
-            self.last_stats = {key: body.get(key) for key in (
-                "prompt_eval_count", "prompt_eval_duration", "eval_count", "eval_duration", "total_duration")
-                if isinstance(body.get(key), int)}
-            if "error" in body:
-                code, detail = self._error_detail(json.dumps(body).encode())
-                raise ModelError(detail, code=code)
-            if body.get("done") is False:
-                raise ModelError("Ollama response is incomplete", code="incomplete")
-            if body.get("done_reason") == "length":
-                raise ModelError("모델 출력이 토큰 한도에서 잘렸습니다.", code="token_limit")
+                    code, detail = self._error_detail(exc.read(8192))
+                finally:
+                    exc.close()
+                if attempt == 0 and code == "http" and status in (500, 502, 503, 504):
+                    continue
+                raise ModelError(f"Ollama HTTP {status}: {detail}", code=code) from None
+        if len(raw) > 2 * 1024 * 1024:
+            raise ModelError("Ollama response exceeded 2 MiB")
+        body = json.loads(raw)
+        if not isinstance(body, dict):
+            raise ModelError("Ollama response is not an object", code="invalid_response")
+        if "error" in body:
+            code, detail = self._error_detail(json.dumps(body).encode())
+            raise ModelError(detail, code=code)
+        if body.get("done") is False:
+            raise ModelError("Ollama response is incomplete", code="incomplete")
+        return body
+
+    @staticmethod
+    def _stats(body, prefix=""):
+        # Sizes and timings only (never content), for router evaluation.
+        return {prefix + key: body.get(key) for key in (
+            "prompt_eval_count", "prompt_eval_duration", "eval_count", "eval_duration", "total_duration")
+            if isinstance(body.get(key), int)}
+
+    def _think(self, prefix: str) -> str:
+        """The thinking turn: the model reasons in the analysis channel and stops before answering."""
+        body = self._send(self.generate_url, {
+            "model": self.config.name, "prompt": prefix + "<|start|>assistant<|channel|>analysis<|message|>",
+            "raw": True, "stream": False, "think": False, "keep_alive": self.keep_alive,
+            "options": self._options(num_predict=_THINKING_TOKENS[self.reasoning], stop=_THINKING_STOP)})
+        # A thinking turn cut at its token budget is still usable: the answer
+        # turn reads what was thought so far.
+        if body.get("done") is not True or body.get("done_reason") not in ("stop", "length"):
+            raise ModelError("Ollama raw response is incomplete", code="incomplete")
+        if body.get("tool_calls"):
+            raise ModelError("Unexpected native tool call", code="tool_protocol")
+        thinking = body.get("response")
+        if not isinstance(thinking, str):
+            raise ValueError("response is not text")
+        thinking = thinking.split("<|", 1)[0].encode("utf-8")[:_THINKING_BYTES].decode("utf-8", errors="ignore")
+        self.last_stats = self._stats(body, "thinking_")
+        return thinking.strip()
+
+    def _chat(self, messages, schema):
+        self.last_reasoning = None
+        try:
             if self.raw_harmony:
-                if body.get("done") is not True or body.get("done_reason") != "stop":
-                    raise ModelError("Ollama raw response is incomplete", code="incomplete")
-                if body.get("tool_calls"):
-                    raise ModelError("Unexpected native tool call", code="tool_protocol")
-                content = body["response"]
-            else:
-                if not isinstance(body.get("message"), dict):
-                    raise ModelError("Ollama response has no message", code="invalid_response")
-                if body["message"].get("tool_calls"):
-                    raise ModelError("Unexpected native tool call", code="tool_protocol")
-                content = body["message"]["content"]
-            if not isinstance(content, str):
-                raise ValueError("message.content is not text")
-            if len(content.encode("utf-8")) > 8192:
-                raise ModelError("Ollama content exceeded the 8 KiB generation budget")
-            if self.raw_harmony:
-                if content.endswith("<|return|>"):
-                    content = content[:-len("<|return|>")]
-                if "<|" in content:
-                    raise ModelError("Unexpected Harmony channel or recipient", code="tool_protocol")
-                if schema is not None:
-                    # Application consumers still enforce their own schema.
-                    # Never reinterpret Python, tool calls or partial JSON as
-                    # a successful structured answer.
-                    json.loads(content)
-            return content
+                return self._chat_harmony(messages, schema)
+            return self._chat_messages(messages, schema)
         except TimeoutError:
             raise ModelError("Ollama 응답 대기 시간이 초과됐습니다.", code="timeout") from None
         except urllib.error.URLError as exc:
@@ -321,6 +341,76 @@ class OllamaClient:
             raise ModelError("Ollama 서버에 연결하지 못했습니다.", code="connection") from None
         except (OSError, ValueError, KeyError) as exc:
             raise ModelError(f"Ollama 응답을 읽을 수 없습니다: {type(exc).__name__}", code="invalid_response") from None
+
+    def _chat_harmony(self, messages, schema):
+        """Raw Harmony: the app writes each channel header, the model only continues it.
+
+        With reasoning on this takes two generations: the model thinks in the
+        analysis channel (stopping at its end), then writes the JSON answer in
+        the final channel under the schema. The schema never constrains the
+        thinking, and the model never reaches a tool recipient."""
+        prefix = self._harmony_prefix(messages)
+        self.last_stats = {}
+        if self.reasoning == "off":
+            prompt = prefix + "<|start|>assistant<|channel|>final<|message|>"
+        else:
+            thinking = self._think(prefix)
+            self.last_reasoning = thinking
+            prompt = (prefix + "<|start|>assistant<|channel|>analysis<|message|>" + thinking.replace("<|", "< |")
+                      + "<|end|><|start|>assistant<|channel|>final<|message|>")
+        payload = {"model": self.config.name, "prompt": prompt, "raw": True, "stream": False, "think": False,
+                   "keep_alive": self.keep_alive, "options": self._options(num_predict=1024)}
+        if schema is not None:
+            payload["format"] = schema
+        body = self._send(self.generate_url, payload)
+        self.last_stats = {**self.last_stats, **self._stats(body)}
+        if body.get("done_reason") == "length":
+            raise ModelError("모델 출력이 토큰 한도에서 잘렸습니다.", code="token_limit")
+        if body.get("done") is not True or body.get("done_reason") != "stop":
+            raise ModelError("Ollama raw response is incomplete", code="incomplete")
+        if body.get("tool_calls"):
+            raise ModelError("Unexpected native tool call", code="tool_protocol")
+        content = body["response"]
+        if not isinstance(content, str):
+            raise ValueError("response is not text")
+        if len(content.encode("utf-8")) > 8192:
+            raise ModelError("Ollama content exceeded the 8 KiB generation budget")
+        if content.endswith("<|return|>"):
+            content = content[:-len("<|return|>")]
+        if "<|" in content:
+            raise ModelError("Unexpected Harmony channel or recipient", code="tool_protocol")
+        if schema is not None:
+            # Application consumers still enforce their own schema.
+            # Never reinterpret Python, tool calls or partial JSON as
+            # a successful structured answer.
+            json.loads(content)
+        return content
+
+    def _chat_messages(self, messages, schema):
+        """Other models (Qwen and others) through Ollama's chat endpoint; thinking comes back separately."""
+        thinking = self.reasoning != "off"
+        budget = 1024 + (_THINKING_TOKENS[self.reasoning] if thinking else 0)
+        payload = {"model": self.config.name, "messages": messages, "stream": False,
+                   "think": thinking, "keep_alive": self.keep_alive,
+                   "options": self._options(num_predict=budget)}
+        if schema is not None:
+            payload["format"] = schema
+        body = self._send(self.url, payload)
+        self.last_stats = self._stats(body)
+        if body.get("done_reason") == "length":
+            raise ModelError("모델 출력이 토큰 한도에서 잘렸습니다.", code="token_limit")
+        if not isinstance(body.get("message"), dict):
+            raise ModelError("Ollama response has no message", code="invalid_response")
+        if body["message"].get("tool_calls"):
+            raise ModelError("Unexpected native tool call", code="tool_protocol")
+        content = body["message"]["content"]
+        if not isinstance(content, str):
+            raise ValueError("message.content is not text")
+        if len(content.encode("utf-8")) > 8192:
+            raise ModelError("Ollama content exceeded the 8 KiB generation budget")
+        if isinstance(body["message"].get("thinking"), str):
+            self.last_reasoning = body["message"]["thinking"][:_THINKING_BYTES]
+        return content
 
 
 @dataclass

@@ -164,7 +164,7 @@ def main(argv=None):
               "evaluation": "deterministic_offline_baseline" if args.offline else "ollama_router",
               "llm_exercised": not args.offline and any("error" not in row for row in rows),
               "model": None if args.offline else cfg.model.name,
-              "model_options": None if args.offline else {"think": False, "temperature": cfg.model.temperature, "num_ctx": cfg.model.num_ctx},
+              "model_options": None if args.offline else {"reasoning": cfg.model.reasoning, "temperature": cfg.model.temperature, "num_ctx": cfg.model.num_ctx},
               "corpus_sha256": hashlib.sha256(raw).hexdigest(),
               "confidence_threshold": cfg.model.confidence_threshold,
               "metrics": metrics, "questions": rows}

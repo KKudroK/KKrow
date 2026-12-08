@@ -26,34 +26,6 @@ from agent.state import initial_state  # noqa: E402
 from scripts.scenario_plan import FIXTURE, REPHRASED, _check, integrated_capabilities  # noqa: E402
 
 
-class ThinkingClient(OllamaClient):
-    """/api/chat with gpt-oss reasoning on (think=low|medium|high), schema-constrained.
-
-    Production uses raw final-channel generation (router.OllamaClient); this
-    is only for comparing accuracy and time."""
-
-    def __init__(self, config, think):
-        super().__init__(config)
-        self.raw_harmony = False
-        self.think = think
-
-    def chat(self, messages, schema=None):
-        import urllib.request
-        payload = {"model": self.config.name, "messages": messages, "stream": False, "think": self.think,
-                   "keep_alive": self.keep_alive, "options": self._options(num_predict=4096)}
-        if schema is not None:
-            payload["format"] = schema
-        request = urllib.request.Request(self.url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
-        with self.opener.open(request, timeout=self.timeout_s) as response:
-            body = json.loads(response.read(4 * 1024 * 1024))
-        self.last_stats = {key: body.get(key) for key in (
-            "prompt_eval_count", "prompt_eval_duration", "eval_count", "eval_duration", "total_duration")
-            if isinstance(body.get(key), int)}
-        if "error" in body or not isinstance(body.get("message"), dict):
-            raise ModelError("Ollama error", code="http")
-        return body["message"]["content"]
-
-
 def _items(sets):
     for label, path in (("original", FIXTURE), ("rephrased", REPHRASED)):
         if label not in sets:
@@ -69,17 +41,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="gpt-oss:20b")
     parser.add_argument("--host", default="http://127.0.0.1:11434")
-    parser.add_argument("--num-ctx", type=int, default=8192)
+    parser.add_argument("--num-ctx", type=int, default=16384)
     parser.add_argument("--timeout", type=int, default=300)
-    parser.add_argument("--think", choices=("off", "low", "medium", "high"), default="off")
+    parser.add_argument("--think", choices=("off", "low", "medium", "high"), default="medium")
     parser.add_argument("--sets", default="original,rephrased")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
 
+    # The production transport: with --think other than off the model thinks in
+    # the analysis channel first, then answers under the schema (router.OllamaClient).
     config = SimpleNamespace(name=args.model, host=args.host, temperature=0, num_ctx=args.num_ctx,
-                             timeout_s=args.timeout, keep_alive=-1)
-    client = OllamaClient(config) if args.think == "off" else ThinkingClient(config, args.think)
+                             timeout_s=args.timeout, keep_alive=-1, reasoning=args.think)
+    client = OllamaClient(config)
     router = Router(client)
     capabilities = integrated_capabilities()
     loaded = time.monotonic()

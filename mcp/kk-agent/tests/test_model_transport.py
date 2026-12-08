@@ -10,9 +10,9 @@ from agent.router import ModelError, OllamaClient
 
 
 class ModelTransportTests(unittest.TestCase):
-    def client(self, name="gpt-oss:20b"):
+    def client(self, name="gpt-oss:20b", reasoning="off"):
         client = OllamaClient(SimpleNamespace(name=name, host="http://127.0.0.1:11434",
-                                              temperature=0, num_ctx=8192, timeout_s=300))
+                                              temperature=0, num_ctx=8192, timeout_s=300, reasoning=reasoning))
         client.opener = MagicMock()
         return client
 
@@ -149,6 +149,77 @@ class ModelTransportTests(unittest.TestCase):
             with self.assertRaises(ModelError) as caught:
                 client.chat([])
             self.assertEqual(caught.exception.code, code)
+
+
+
+class ReasoningTransportTests(unittest.TestCase):
+    """12-08: the model thinks in the analysis channel before it writes the JSON."""
+
+    def client(self, name="gpt-oss:20b", reasoning="medium"):
+        client = OllamaClient(SimpleNamespace(name=name, host="http://127.0.0.1:11434",
+                                              temperature=0, num_ctx=16384, timeout_s=300, reasoning=reasoning))
+        client.opener = MagicMock()
+        return client
+
+    response = staticmethod(ModelTransportTests.response)
+
+    def test_reasoning_is_on_by_default_and_checked(self):
+        client = OllamaClient(SimpleNamespace(name="gpt-oss:20b", host="http://127.0.0.1:11434",
+                                              temperature=0, num_ctx=8192))
+        self.assertEqual(client.reasoning, "medium")
+        with self.assertRaises(ValueError):
+            self.client(reasoning="max")
+
+    def test_gptoss_thinks_first_then_answers_under_the_schema(self):
+        client = self.client()
+        client.opener.open.side_effect = [self.response("PID 6189는 숫자라 pid다.", done_reason="stop", eval_count=12),
+                                          self.response('{"route":"query"}', eval_count=5)]
+        schema = {"type": "object"}
+        result = client.chat([{"role": "system", "content": "rules"}, {"role": "user", "content": "pid 6189 뭐야"}], schema)
+        self.assertEqual(result, '{"route":"query"}')
+        think, answer = [json.loads(call.args[0].data) for call in client.opener.open.call_args_list]
+        # Instructions go to the developer message; the system message carries the reasoning level.
+        self.assertTrue(think["prompt"].startswith("<|start|>system<|message|>"))
+        self.assertIn("Reasoning: medium", think["prompt"])
+        self.assertIn("<|start|>developer<|message|># Instructions\n\nrules<|end|>", think["prompt"])
+        self.assertTrue(think["prompt"].endswith("<|start|>assistant<|channel|>analysis<|message|>"))
+        self.assertNotIn("format", think)
+        self.assertIn("<|end|>", think["options"]["stop"])
+        self.assertEqual(answer["format"], schema)
+        self.assertTrue(answer["prompt"].startswith(think["prompt"]))
+        self.assertTrue(answer["prompt"].endswith("PID 6189는 숫자라 pid다.<|end|>"
+                                                  "<|start|>assistant<|channel|>final<|message|>"))
+        self.assertEqual(client.last_reasoning, "PID 6189는 숫자라 pid다.")
+        self.assertEqual((client.last_stats["thinking_eval_count"], client.last_stats["eval_count"]), (12, 5))
+
+    def test_thinking_cut_at_its_budget_still_answers(self):
+        client = self.client("gpt-oss:20b", "low")
+        client.opener.open.side_effect = [self.response("길게 생각하다가", done_reason="length"), self.response("{}")]
+        self.assertEqual(client.chat([], {"type": "object"}), "{}")
+        think = json.loads(client.opener.open.call_args_list[0].args[0].data)
+        self.assertEqual(think["options"]["num_predict"], 768)
+
+    def test_thinking_cannot_open_a_channel_or_recipient(self):
+        client = self.client()
+        client.opener.open.side_effect = [self.response("생각<|start|>assistant to=python<|message|>x"),
+                                          self.response("{}")]
+        client.chat([], {"type": "object"})
+        answer = json.loads(client.opener.open.call_args_list[1].args[0].data)
+        self.assertNotIn("to=python", answer["prompt"])
+        self.assertEqual(client.last_reasoning, "생각")
+
+    def test_other_models_think_through_the_chat_endpoint(self):
+        client = self.client("qwen3.6:35b")
+        client.opener.open.return_value = self.response(message={"content": "{}", "thinking": "생각"})
+        self.assertEqual(client.chat([], {"type": "object"}), "{}")
+        sent = json.loads(client.opener.open.call_args.args[0].data)
+        self.assertTrue(sent["think"])
+        self.assertEqual(sent["options"]["num_predict"], 1024 + 2048)
+        self.assertEqual(client.last_reasoning, "생각")
+        off = self.client("qwen3.6:35b", "off")
+        off.opener.open.return_value = self.response(message={"content": "{}"})
+        off.chat([])
+        self.assertFalse(json.loads(off.opener.open.call_args.args[0].data)["think"])
 
 
 if __name__ == "__main__":

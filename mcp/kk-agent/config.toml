@@ -10,11 +10,12 @@ reports = "./data/reports"
 state = "./data/state"
 
 [model]
-name = "gpt-oss:20b" # r7i.xlarge CPU profile (MoE: 3.6B active of 21B); lighter test model: qwen3:0.6b
+name = "gpt-oss:20b" # g6e.2xlarge GPU profile (L40S 48 GB); lighter test model: qwen3:0.6b
 host = "http://127.0.0.1:11434"
 temperature = 0
-num_ctx = 8192
-timeout_s = 180 # CPU inference; maximum 300.
+num_ctx = 16384 # room for the router prompt plus the model's thinking (8192 on the old CPU profile)
+reasoning = "medium" # the model thinks before each answer: off | low | medium | high (off = CPU-era, no thinking)
+timeout_s = 180 # maximum 300.
 keep_alive = -1 # keep the model loaded between questions (-1 = never unload; or "30m")
 confidence_threshold = 0.6
 model_answer = true # every question: the model answers from what came back and asks for more rows when it needs them (false: code writes counts only)
