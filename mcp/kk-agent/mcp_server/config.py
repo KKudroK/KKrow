@@ -39,6 +39,9 @@ class Config:
     runs: dict = field(default_factory=dict)
     memory: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(
         reserve_mib=1536, analysis_mib=8192, dedicated_ollama=False, max_parallel_nodes=None))
+    # How questions are answered: "react" (the model reads tools step by step,
+    # agent/react.py) or "classic" (router → screens plan → cells).
+    agent: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(mode="react"))
 
     @classmethod
     def load(cls, source: str | Path) -> "Config":
@@ -60,7 +63,7 @@ class Config:
                     raise ValueError("Dump, run, report and state directories must not overlap")
         # GPU profile (g6e: L40S 48 GB): the model thinks before it answers
         # (reasoning), and the thinking needs room next to the router prompt.
-        model = dict(name="gpt-oss:20b",host="http://127.0.0.1:11434",temperature=0,num_ctx=16384,confidence_threshold=0.6,
+        model = dict(name="gpt-oss:20b",host="http://127.0.0.1:11434",temperature=0,num_ctx=32768,confidence_threshold=0.6,
                      model_answer=True,reasoning="medium")
         model.update(raw.get("model", {}))
         if model["reasoning"] not in ("off", "low", "medium", "high"):
@@ -95,5 +98,9 @@ class Config:
                 setattr(config.memory, key, value)
             else:
                 raise ValueError(f"Invalid memory policy: {key}")
+        agent = raw.get("agent", {})
+        if set(agent) - {"mode"} or agent.get("mode", "react") not in ("react", "classic"):
+            raise ValueError("agent.mode must be react or classic")
+        config.agent.mode = agent.get("mode", "react")
         return config
 

@@ -263,7 +263,7 @@ Environment="OLLAMA_HOST=127.0.0.1:11434"
 Environment="OLLAMA_NO_CLOUD=1"
 Environment="OLLAMA_NUM_PARALLEL=1"
 Environment="OLLAMA_MAX_LOADED_MODELS=1"
-Environment="OLLAMA_CONTEXT_LENGTH=16384"
+Environment="OLLAMA_CONTEXT_LENGTH=32768"
 Environment="OLLAMA_KEEP_ALIVE=-1"
 MemoryMax=$RR_SETUP_OLLAMA_MEMORY
 CPUQuota=$((RR_SETUP_OLLAMA_CPUS * 100))%
@@ -310,7 +310,7 @@ target = app/'config.server.toml'
 quote = lambda s: '"' + str(s).replace('\\','\\\\').replace('"','\\"') + '"'
 text = '[paths]\nrrudrok = '+quote(os.environ['RR_AGENT_SETUP_RR'])+'\n'
 text += ''.join(name+' = '+quote(data/name)+'\n' for name in ('dumps','runs','reports','state'))
-text += '\n[model]\nname = '+quote(os.environ['RR_AGENT_SETUP_MODEL'])+'\nhost = "http://127.0.0.1:11434"\ntemperature = 0\nnum_ctx = 16384\nreasoning = "medium"\nconfidence_threshold = 0.6\n'
+text += '\n[model]\nname = '+quote(os.environ['RR_AGENT_SETUP_MODEL'])+'\nhost = "http://127.0.0.1:11434"\ntemperature = 0\nnum_ctx = 32768\nreasoning = "medium"\nconfidence_threshold = 0.6\n'
 try:
     with target.open('x',encoding='utf-8') as f:f.write(text)
     target.chmod(0o600)

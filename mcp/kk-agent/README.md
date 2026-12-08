@@ -74,6 +74,16 @@ kkrow> 보고서 pdf로 만들어 줘
 
 `/case`, `/use`, `/pod`는 대화의 선택을 바꾼다. 새 세션에서는 다시 선택한다. `/clear`로 초기화하고 `/quit`으로 종료한다.
 
+## 질문 처리: ReAct (기본, `[agent] mode = "react"`)
+
+승인 대기·`/` 명령·기호만 있는 입력을 뺀 모든 질문은 한 반복을 탄다(`agent/react.py`, 12-08). 모델이 생각한 뒤 도구 하나(또는 되묻기·답)를 고르고, 앱은 인자 형식만 검사해 실행한 결과(관측: 행, 조건에 맞는 건수, 끝까지 읽었는지)를 돌려준다. 모델은 관측을 보고 다음 조회를 정한다. 질문 문구로 화면을 고르거나 조건을 넣고 빼는 코드는 이 경로에 없다.
+
+- 도구: `rows`(화면 행; `where` 조건 eq·ne·prefix·contains·cidr·gt·lt·ge·le·under·basename, `sort`, `group_by`, `offset`), `process`, `code`, `fragments`, `delivery`, `behavior`, `open`(앞의 근거 다시 열기), `server_status`, `list_dumps`, `list_runs`, `audit`, `analysis_status`, `select_run`·`select_pod`·`select_case`, `start_analysis`(승인 후 시작, 턴이 멈춤), `build_report`, `ask`, `answer`.
+- 끝나는 기준은 횟수가 아니다. 모델이 답하거나 되물으면 끝난다. 같은 조회는 다시 실행하지 않고 알려 주며, 두 번 연속 새 근거가 없으면 답하라고 알린다. 대화가 길어지면 오래된 관측은 한 줄로 접고(근거 ID로 다시 열 수 있음), 안전 상한(15번)에 닿으면 읽은 것으로 답하게 한 뒤 "계속"으로 이어 갈 수 있다.
+- 답은 인용(근거 ID와 값)과 함께 낸다. 앱은 인용한 값과 문장 속 IP·PID가 읽은 근거에 있는지, '없다'의 근거가 끝까지 읽은 결과인지 확인한다. 틀리면 이유를 붙여 다시 쓰게 하고(2번), 그래도 틀리면 확인되지 않은 값을 밝혀 보여 준다. 문장을 몰래 지우지 않는다.
+- 다음 턴은 최근 6턴(질문, 첫 답, 무엇을 조회했는지)을 실제 대화로 본다.
+- `[agent] mode = "classic"`은 아래의 라우터 → 조회 계획 → 칸 경로다.
+
 온라인 CLI에서 자연어 질문은 맥락 메모를 읽는 라우터를 먼저 거친다. 라우터는 `query`에서 조회 계획을 함께 고르고, 다른 경로에서는 작업을 고른다. `/use`, `/pod` 같은 CLI 명령은 앱이 처리한다. rrudrok `show` 화면과 허용되는 `kind`·`query`·`section`·`option`은 `agent/manual.py`에 정의한다.
 
 질문의 뜻은 모델이 정한다. 라우터가 한 번의 호출로 칸과 조회 계획(대상 프로세스 `target`, 화면·kind·query·option, 질문 형태 `ask`, 비교할 run `compare`)을 고르고, 코드는 그 계획을 **검사만** 한다. 화면에 없는 조건, 질문과 메모에 없는 검색어, 직전 질문에서 새어 들어온 조건만 빼고, 질문이 직접 말한 화면은 모델의 화면 옆에 더한다.
@@ -120,7 +130,7 @@ python cli.py --config ./config.toml --offline --run previous-w1 --once "전체 
 
 `--mcp`는 실제 Python MCP SDK의 stdio 서버에 연결한다. 기본 모드는 동일한 서비스 구현을 프로세스 안에서 호출한다. 두 모드의 승인과 조회 정책은 같다. MCP 서버는 외부 HTTP 포트를 열지 않는다.
 
-`gpt-oss` 모델은 `/api/generate`의 `raw=true`로 Harmony 프롬프트를 앱이 직접 쓴다. `[model] reasoning`(기본 `medium`, `off`·`low`·`high`)이 켜져 있으면 앱의 지시는 developer 메시지에, 추론 수준은 system 메시지에 넣고, 모델이 analysis 채널에서 먼저 생각한 뒤(첫 호출, 채널 표시에서 멈춤) final 채널에 스키마에 맞는 JSON을 쓴다(두 번째 호출). `off`는 생각 없이 final 채널부터 쓰는 이전 방식이다. 생각이 들어갈 자리가 필요해 `num_ctx` 기본값은 16384다. JSON 스키마는 답에만 전달하며, 모델이 출력한 코드는 기존 CodeAct 검증과 Docker 경로를 거친다. 이 경로는 Ollama가 텍스트를 내장 `python` 호출로 해석하다 HTTP 500을 반환한 문제를 피하기 위한 것이다. 다른 모델(Qwen 등)은 `/api/chat`을 사용하고, reasoning이 켜져 있으면 `think=true`로 보낸다. 오류 메시지는 시간 초과, 토큰 잘림, 도구 호출 해석 오류를 구분한다.
+`gpt-oss` 모델은 `/api/generate`의 `raw=true`로 Harmony 프롬프트를 앱이 직접 쓴다. `[model] reasoning`(기본 `medium`, `off`·`low`·`high`)이 켜져 있으면 앱의 지시는 developer 메시지에, 추론 수준은 system 메시지에 넣고, 모델이 analysis 채널에서 먼저 생각한 뒤(첫 호출, 채널 표시에서 멈춤) final 채널에 스키마에 맞는 JSON을 쓴다(두 번째 호출). `off`는 생각 없이 final 채널부터 쓰는 이전 방식이다. 대화형 반복과 생각이 들어갈 자리가 필요해 `num_ctx` 기본값은 32768이다. JSON 스키마는 답에만 전달하며, 모델이 출력한 코드는 기존 CodeAct 검증과 Docker 경로를 거친다. 이 경로는 Ollama가 텍스트를 내장 `python` 호출로 해석하다 HTTP 500을 반환한 문제를 피하기 위한 것이다. 다른 모델(Qwen 등)은 `/api/chat`을 사용하고, reasoning이 켜져 있으면 `think=true`로 보낸다. 오류 메시지는 시간 초과, 토큰 잘림, 도구 호출 해석 오류를 구분한다.
 
 2026-11-25 수정은 로컬 회귀 테스트 후 EC2에도 배포했다. 실제 `gpt-oss:20b` 재실험에서 모델 요청 4회가 HTTP 200이었고, Docker 실행과 `sessions` 조회는 성공했다. 후속 생성은 1,024토큰에 걸려 최종 조사를 완료하지 못했다. 토큰·시간·Docker 제한은 유지하며, EC2는 다시 중지했다.
 

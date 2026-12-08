@@ -69,6 +69,11 @@ class InvestigationAgent:
         self.scoped_process_evidence = scoped_process_evidence and not offline
         self.model = model_client if model_client is not None else None if offline else OllamaClient(service.config.model)
         self.router = Router(self.model, offline=offline)
+        # [agent] mode = "react": every question goes through the step-by-step loop
+        # (agent/react.py); "classic" keeps router → screens plan → cells.
+        mode = getattr(getattr(getattr(service, "config", None), "agent", None), "mode", "classic")
+        from .react import ReactLoop
+        self.react = ReactLoop(self) if mode == "react" and not offline and self.model is not None else None
         self.answer = AnswerNode(self)
         self.state: AgentState = initial_state()
         self.session_id = uuid.uuid4().hex
@@ -185,7 +190,11 @@ class InvestigationAgent:
                 from . import code_followup
                 if (followup := code_followup.answer(self, question)) is not None:
                     return self._finish(question, followup)
-            if self._graph is None:
+            if self.react is not None:
+                memo.load_catalog(self)  # real run names and states for the situation line
+                self.state["route"] = "react"
+                result = self.react.run(question)
+            elif self._graph is None:
                 result = self._execute(question)
             else:
                 snapshot = self._invoke_graph({"question": question, "decision": {}, "result": {}})
@@ -519,6 +528,9 @@ class InvestigationAgent:
         if self.offline or self.model is None or not hasattr(self.model, "warm"):
             return False
         try:
+            if self.react is not None:
+                from .react import REACT_SYSTEM
+                return self.model.warm(prefix=[{"role": "system", "content": REACT_SYSTEM}])
             return self.model.warm(prefix=Router.prefix())
         except TypeError:  # a client without prefix support
             return self.model.warm()

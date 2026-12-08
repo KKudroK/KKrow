@@ -341,11 +341,14 @@ runs = "./runs"
 reports = "./reports"
 state = "./state"
 
+[agent]
+mode = "react"             # react: 모델이 도구를 하나씩 골라 조사 | classic: 라우터 → 조회 계획
+
 [model]
 placement = "local"         # 원격 서울 EC2 사용 시 "remote" + [model.ssm] 설정
 name = "gpt-oss:20b"
 host = "http://127.0.0.1:11434"
-num_ctx = 16384             # 라우터 지시문 + 모델의 생각(reasoning)이 들어갈 자리
+num_ctx = 32768             # 단계별 조회 대화 + 모델의 생각(reasoning)이 들어갈 자리
 reasoning = "medium"        # 답하기 전에 생각: off | low | medium | high
 temperature = 0
 timeout_s = 300
