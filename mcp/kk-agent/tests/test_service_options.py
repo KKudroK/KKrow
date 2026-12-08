@@ -220,6 +220,22 @@ class ScenarioServiceOptions(unittest.TestCase):
                     self.assertEqual(service.cli.show.call_args.kwargs[key], value)
                     self.assertEqual(result["evidence"]["selector"][key], value)
 
+    def test_offset_budget_and_the_fields_a_screen_has(self):
+        rows = [{"indicator_kind": "ip", "indicator_value": f"10.0.0.{n}", "ip_scope": "private"} for n in range(200)]
+        service = self.service(rows)
+        page = service.find_rows("r1", "indicators", limit=100000, offset=150, budget=200000)
+        self.assertEqual(page["matched"], 200)
+        self.assertEqual([r["indicator_value"] for r in page["evidence"]["data"]][:2], ["10.0.0.150", "10.0.0.151"])
+        self.assertEqual(len(page["evidence"]["data"]), 50)  # no 50-row cap: these are simply the last 50
+        whole = service.find_rows("r1", "indicators", limit=100000, budget=200000)
+        self.assertEqual(len(whole["evidence"]["data"]), 200)
+        for bad in ({"offset": -1}, {"budget": 10}, {"limit": 0}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                service.find_rows("r1", "indicators", **bad)
+        with self.assertRaises(ValueError) as unknown:
+            service.find_rows("r1", "indicators", where={"risk": "high"})
+        self.assertIn("indicator_value", str(unknown.exception))  # the error names the fields that exist
+
     def test_structured_search_cannot_match_hidden_preview(self):
         service = self.service([{"node_id": "node-a", "content_preview": "opaque-example"}])
         result = service.find_rows("r1", "buffers", where={"content_preview": "opaque-example"})

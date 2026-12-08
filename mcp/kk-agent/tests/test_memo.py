@@ -198,8 +198,9 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(agent.state["memo"]["last_pod"]["label"], "lab/billing")
         self.assertEqual(agent.targets["evidence_ids"], [E1])
         self.assertEqual(agent.targets["items"][0]["label"].split()[0], "drift:51")
-        router_calls = [m for m in self.model.messages if m[-1]["content"].startswith("[메모]")]
+        router_calls = [m for m in self.model.messages if m[-1]["content"].startswith(("[메모]", "[앞 대화]"))]
         second = router_calls[1][-1]["content"]
+        self.assertTrue(second.startswith("[앞 대화]\n분석가: 변조 흔적 보여 줘\n"))
         self.assertIn("#2 변조 흔적 drift:51 comm=python3 pod=lab/billing", second)
         self.assertIn("[직전 질문] 변조 흔적 보여 줘", second)
         self.assertTrue(second.endswith("[질문] 두 번째 거 왜 그런지 파 봐"))

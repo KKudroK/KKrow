@@ -15,6 +15,13 @@ text (at most MEMO_BUDGET bytes) instead of raw history:
 Only identity fields of tool rows reach the memo (ids, process names, pods),
 each cut to a short length with paths and secrets masked. Tool payloads and
 model prose never do.
+
+Next to the memo the router reads [앞 대화] (dialogue_text, 12-08): the last
+DIALOGUE_TURNS turns whole, each with the question, the answer the analyst
+read and what was looked up for it. The memo keeps what code resolves (#번호,
+the current subject, the selection); the dialogue is what the model itself
+said ("이미 완료됐다고?", "그중에 …"). Result rows stay out of it: an old row
+must not pass for this turn's result.
 """
 from __future__ import annotations
 
@@ -23,6 +30,11 @@ import re
 from mcp_server.rrudrok_cli import OPTION_LIMIT
 
 MEMO_BUDGET = 1536
+DIALOGUE_TURNS = 4
+DIALOGUE_QUESTION_CHARS = 600
+# One answer as the analyst read it. Answers are a few sentences; a longer one
+# is cut here with a note rather than squeezing the turns before it.
+DIALOGUE_ANSWER_CHARS = 4000
 MAX_ITEMS = 10  # = screens.ROWS: every numbered screen row can be pointed at
 # Case, run and pod names are written whole: the router may copy them, and a
 # name cut to "…" matches nothing (2026-11-29: a 51-character run name cut at
@@ -241,6 +253,83 @@ def update(state: dict, question: str, decision, result: dict, message: str, sou
     # A question asked back, an error or an approval prompt keeps the last list.
     if items or status not in ("clarification", "error", "approval_required"):
         memo["items"] = items
+
+
+def _said(value, limit: int, *, typed=False) -> str:
+    """Text whole up to limit. An answer keeps paths and URLs (inside the dump
+    they are the evidence, 12-01 RS04); only this server's folders and secrets
+    are masked. What the analyst typed is masked as in [직전 질문] (typed)."""
+    from .router import safe_evidence, safe_text
+    mask = safe_text if typed else safe_evidence
+    lines = mask(str(value or "")).replace("\r", "").replace("<|", "< |").split("\n")
+    text = "\n".join(re.sub(r"[ \t]+", " ", _CTRL.sub(" ", line)).strip() for line in lines).strip()
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text if len(text) <= limit else text[:limit] + " …(이하 생략)"
+
+
+def reads(result: dict, decision=None) -> str:
+    """What one turn looked up: screen, conditions, rows found, how far it was read."""
+    from .screens import TITLES
+    evidence = result.get("evidence")
+    envelopes = [evidence] if isinstance(evidence, dict) else evidence if isinstance(evidence, list) else []
+    parts = []
+    for env in [env for env in envelopes if isinstance(env, dict) and env.get("view")][:4]:
+        selector = env.get("selector") if isinstance(env.get("selector"), dict) else {}
+        digest = env.get("digest") if isinstance(env.get("digest"), dict) else {}
+        conditions = [f"{key}={selector[key]}" for key in ("kind", "query", "section", "pid", "node")
+                      if selector.get(key) not in (None, "", [], {})]
+        if selector.get("option"):
+            conditions.append("option=" + "+".join(str(o) for o in selector["option"]))
+        if selector.get("where"):
+            conditions.append("where=" + ",".join(f"{k}={v}" for k, v in selector["where"].items()))
+        text = TITLES.get(env["view"], env["view"]) + (f"({', '.join(conditions)})" if conditions else "")
+        if type(digest.get("total")) is int:
+            text += f" → {digest['total']}건"
+        if digest.get("partial") and not digest.get("known_total"):
+            text += "(끝까지 읽지 못함)"
+        parts.append(text)
+    if not parts and decision is not None and getattr(decision, "action", None):
+        parts.append(f"{decision.route}/{decision.action}")
+    status = result.get("status")
+    if status in ("error", "not_ready", "denied"):
+        parts.append(_STATUS.get(status, status))
+    return _said(" / ".join(parts), 400)
+
+
+def note_turn(state: dict, question: str, result: dict, message: str, decision=None, *, same_turn=False) -> None:
+    """Keep this turn whole for [앞 대화]; slash commands are not part of the conversation."""
+    if result.get("command"):
+        return
+    memo = state.setdefault("memo", empty())
+    turns = memo.setdefault("dialogue", [])
+    lead = result.get("answer_lead")
+    if isinstance(lead, str) and lead.strip():
+        answer = lead
+    elif result.get("status") in ("clarification", "error", "approval_required", "denied", "cancelled"):
+        answer = message  # the app's own words (a question back, an error, an approval prompt)
+    else:
+        # No written answer: what the analyst saw was the result screen, and its
+        # rows are tool output, which never goes into the router's prompt.
+        answer = "(글로 쓴 답 없이 결과 화면만 보였습니다)"
+    turn = {"question": _said(question, DIALOGUE_QUESTION_CHARS, typed=True),
+            "answer": _said(answer, DIALOGUE_ANSWER_CHARS), "reads": reads(result, decision)}
+    if same_turn and turns:
+        turns[-1] = {**turns[-1], "answer": turn["answer"], "reads": turn["reads"] or turns[-1].get("reads", "")}
+    else:
+        turns.append(turn)
+    del turns[:-DIALOGUE_TURNS]
+
+
+def dialogue_text(state: dict) -> str:
+    """[앞 대화]: oldest first, one block per turn."""
+    turns = [turn for turn in ((state.get("memo") or {}).get("dialogue") or []) if isinstance(turn, dict)]
+    blocks = []
+    for turn in turns[-DIALOGUE_TURNS:]:
+        block = f"분석가: {turn.get('question', '')}\n답: {turn.get('answer') or '(답 없음)'}"
+        if turn.get("reads"):
+            block += f"\n조회: {turn['reads']}"
+        blocks.append(block)
+    return "\n---\n".join(blocks)
 
 
 def reset_screen(state: dict) -> None:

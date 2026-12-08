@@ -10,7 +10,7 @@ from mcp_server.rrudrok_cli import SHOW_FILTERS
 from .approve import approval_prompt
 from .evidence import semantic_selector
 from .presentation import render_result
-from .router import safe_text
+from .router import safe_evidence, safe_text
 
 _REFERENCE = re.compile(r"(?<![A-Za-z0-9])(?:[DCS]-[A-Za-z0-9_-]+|E-[a-f0-9]{16})(?![A-Za-z0-9])")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -151,29 +151,22 @@ _ANSWER_SYSTEM = (
     "0건인 조회는 어떤 조건으로 봤는지 말한다. 근거 번호(E-로 시작)는 쓰지 않는다.\n"
     + ANSWER_POLICY
 )
-_MORE_RULE = (
-    "화면마다 앞의 행 일부만 보인다. 보이는 행과 전체 건수로 답할 수 있으면 more를 빈 배열로 두고 답한다. "
-    "질문이 묻는 항목을 다 말하려면 뒤의 행이 꼭 있어야 할 때만 answer를 비우고 more에 아래 '더 볼 수 있는 화면'의 "
-    "번호를 넣는다. 그러면 다음 10행을 받는다."
-)
 _PURPOSE_RULE = (
     "이번 질문은 이 함수가 무슨 함수인지 묻는다. 첫 문장에서 '이 함수는 ~하는 함수로 해석됩니다'처럼 해석을 말하고, "
     "그렇게 본 근거인 호출하는 함수와 문자열을 짧게 든다. 함수 이름만으로 해석하지 않는다. "
     "변수에 무엇이 대입되는지 줄 단위로 설명하지 않는다. 근거가 부족하면 그렇다고 말한다."
 )
-# More rows are offered only when the question asks for every item. On 12-04 (EC2) the
-# model asked for more pods on "파드 목록 보여 줘" in both runs (209 s, 285 s) and
-# answered with the extra rows instead of the question.
-_ASKS_ALL = re.compile(r"전부|모두|모든|빠짐\s*없이|다\s*(?:보여|알려|찾아|나열|말해)|\ball\b|\bevery", re.I)
 _ANSWER_SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"],
                   "additionalProperties": False}
-_MORE_SCHEMA = {"type": "object",
-                "properties": {"answer": {"type": "string"}, "more": {"type": "array", "items": {"type": "integer"}}},
-                "required": ["answer", "more"], "additionalProperties": False}
-_MAX_PAGES = 5           # a guard against a loop; the context window usually ends paging first
+# 12-08: the model gets every row of every screen that fits in its context,
+# up front. More rows used to come only when the question said 전부/모두/all
+# (_ASKS_ALL), ten at a time; "45로 시작하는 ip" ([10]~[13]) never said so and
+# the model never saw the rows it had to pick from.
+ANSWER_RETRIES = 2       # times an answer with values not in the results goes back with them
 _ANSWER_TOKENS = 1500    # room left in the context window for the answer itself
+_THINKING_TOKENS = 4096  # and for the model's thinking before it (reasoning medium: up to 2048)
 _CHARS_PER_TOKEN = 2.5   # a safe estimate for Korean text mixed with addresses and paths
-_PAGE_CHARS = 2000       # about one more block of ten rows
+_REST_MARGIN = 3000      # characters kept free for the answer check's messages
 _GET_KEYS = ("pod", "kind", "query", "section", "option", "pid", "node", "detail", "unit", "process_comm", *SHOW_FILTERS)
 _FIND_KEYS = ("where", "fields", "pod", "kind", "query", "section", "option", "pid", "node", *SHOW_FILTERS)
 _COUNT = re.compile(r"(?<![0-9.:])(\d{1,7})\s*(?:건|개|곳|명|종)")
@@ -219,64 +212,49 @@ def _envelopes(result: dict) -> list[dict]:
     return [env for env in envelopes if isinstance(env, dict)]
 
 
-def more_pages(result: dict, run_id) -> list[dict]:
-    """Screens with rows past the ones shown, numbered for the model's 'more'."""
-    if result.get("status") not in ("ok", "limited") or not run_id:
-        return []
-    from .screens import display_rows
-    pages = []
-    for env in _envelopes(result):
-        digest = env.get("digest") if isinstance(env.get("digest"), dict) else {}
-        shown = len(display_rows(env)) if isinstance(env.get("data"), list) else 0
-        total = digest.get("total")
-        if (shown and type(total) is int and total > shown and isinstance(env.get("selector"), dict)
-                and env.get("run_id") == run_id and env.get("view") not in ("pod", "summary")):
-            pages.append({"n": len(pages) + 1, "env": env, "seen": shown, "total": total})
-    return pages
+def answer_problems(text, results: str, question: str) -> list[str]:
+    """Each value in the answer that the results do not carry, one line each.
 
-
-def checked_answer(text, results: str, question: str) -> tuple[str | None, int]:
-    """The model's answer without the sentences whose values are not in the results.
-
-    Only those sentences go, and the reply says how many: a count read off a
-    row number ("8건" among 128, 12-04) must not reach the analyst."""
+    12-08 ([09]): sentences with such values used to be removed in silence; on
+    "위험도 높은 순으로" all nine went and only the heading was left. Now the
+    model gets these lines back and writes the answer again (answer node)."""
     if not isinstance(text, str) or not text.strip():
-        return None, 0
+        return ["답이 비어 있습니다."]
     haystack = f"{results}\n{question}"
     lowered = haystack.lower()
     counts = {int(n) for n in _COUNT.findall(haystack)}
-    out_lines, dropped = [], 0
-    for raw_line in safe_text(text.strip().translate(_DASHES)).splitlines():
-        marker = _MARKER.match(raw_line)
-        marker = marker.group(0) if marker else ""
-        kept = []
-        for sentence in _SENTENCE.split(raw_line[len(marker):]):
-            if not sentence.strip():
+    problems = []
+    lines = text.strip().translate(_DASHES).splitlines()
+    sentences = [part for line in lines for part in _SENTENCE.split(_MARKER.sub("", line, count=1))]
+    for sentence in sentences:
+        if not sentence.strip():
+            continue
+        if found := _REFERENCE.search(sentence):
+            problems.append(f"'{found.group(0)}': 근거 번호는 앱이 답 아래에 붙입니다.")
+            continue
+        if found := _STRONG.search(sentence):
+            problems.append(f"'{found.group(0)}': 결과에 이 단정의 근거가 없습니다.")
+            continue
+        word = next((word for word, keys in _CLAIMS.items()
+                     if word in sentence.lower() and not any(k in lowered for k in (word, *keys))), None)
+        if word:
+            problems.append(f"'{word}': 결과에 이 단정의 근거가 없습니다.")
+            continue
+        count = next((n for n in _COUNT.findall(sentence) if int(n) not in counts), None)
+        if count is not None:
+            problems.append(f"'{count}건/개': 결과에 없는 건수입니다.")
+            continue
+        for token in _FACT.findall(sentence):
+            if token.upper() in _GENERIC:
                 continue
-            bad = bool(_REFERENCE.search(sentence) or _STRONG.search(sentence))
-            bad = bad or any(word in sentence.lower() and not any(k in lowered for k in (word, *keys))
-                             for word, keys in _CLAIMS.items())
-            bad = bad or any(int(n) not in counts for n in _COUNT.findall(sentence))
-            for token in [] if bad else _FACT.findall(sentence):
-                if token.upper() in _GENERIC:
-                    continue
-                if token.replace(".", "").isdigit():
-                    found = re.search(r"(?<![0-9.])" + re.escape(token) + r"(?![0-9])", haystack)
-                else:
-                    found = token.lower() in lowered
-                if not found:
-                    bad = True
-                    break
-            if bad:
-                dropped += 1
+            if token.replace(".", "").isdigit():
+                found = re.search(r"(?<![0-9.])" + re.escape(token) + r"(?![0-9])", haystack)
             else:
-                kept.append(sentence)
-        if kept:
-            out_lines.append(marker + " ".join(kept))
-        elif not raw_line.strip():
-            out_lines.append("")  # a list item with nothing left goes whole, number and all
-    answer = re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
-    return (answer or None), dropped
+                found = token.lower() in lowered
+            if not found:
+                problems.append(f"'{token}': 결과에 없는 값입니다.")
+                break
+    return list(dict.fromkeys(problems))
 
 
 _MODEL_ERRORS = {
@@ -568,42 +546,77 @@ class AnswerNode:
             return []
         return list(fixed) if isinstance(fixed, list) else []
 
-    def _next_rows(self, page: dict) -> str | None:
-        """The next ten rows of one screen, read again from rrudrok."""
-        from .screens import ROWS, TITLES, line
-        env, view = page["env"], page["env"].get("view")
-        selector = env["selector"]
-        limits = getattr(getattr(getattr(self.agent.service, "config", None), "limits", None), "max_rows", 100)
-        limits = limits if type(limits) is int and limits > 0 else 100
+    def _fetch_rows(self, env: dict, start: int, budget: int) -> list[dict]:
+        """Rows of one screen from position start, read again from rrudrok in one call."""
+        from mcp_server.service import MAX_FIND_BYTES, MAX_FIND_ROWS, MAX_PAGE_ROWS
+        selector, view = env["selector"], env.get("view")
+        budget = max(1024, min(budget, MAX_FIND_BYTES))
         if "where" in selector:
-            # find_rows has no offset: ask for more rows and keep the new ones.
-            limit = min(page["seen"] + ROWS, limits)
-            if limit <= page["seen"]:
-                return None
             args = {key: selector[key] for key in _FIND_KEYS if selector.get(key) not in (None, "", [], {})}
-            args.update(run_id=env["run_id"], view=view, limit=limit)
-            found, skip = self.agent.call("find_rows", args), page["seen"]
+            args.update(run_id=env["run_id"], view=view, offset=start, limit=MAX_FIND_ROWS, budget=budget)
+            found = self.agent.call("find_rows", args)
         else:
-            offset = selector.get("offset") if type(selector.get("offset")) is int else 0
             args = {key: selector[key] for key in _GET_KEYS if selector.get(key) not in (None, "", [], {})}
-            args.update(run_id=env["run_id"], view=view, limit=ROWS, offset=offset + page["seen"])
-            found, skip = self.agent.call("get_result", args), 0
+            args.update(run_id=env["run_id"], view=view, offset=start, limit=MAX_PAGE_ROWS, budget=budget)
+            found = self.agent.call("get_result", args)
         new = found.get("evidence") if isinstance(found, dict) else None
         data = new.get("data") if isinstance(new, dict) else None
-        rows = [row for row in data[skip:] if isinstance(row, dict)][:ROWS] if isinstance(data, list) else []
-        if not rows:
-            return None
-        first, page["seen"] = page["seen"] + 1, page["seen"] + len(rows)
-        head = (f"■ {TITLES.get(view, view)} 추가 행 {first}~{page['seen']}번째 "
-                f"(전체 {page['total']}건 중 {page['seen']}건 봄, 화면 {page['n']})")
-        return "\n".join([head, *(f"· {line(view, row)}" for row in rows)])
+        return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
+    def _rest_rows(self, result: dict, room: int) -> tuple[str, list[str]]:
+        """(rows after the ones each screen shows, as many as fit in room characters;
+        one line per screen on how much of it the model read).
+
+        A screen shows its first ten rows to the analyst; the model reads on
+        from there, from the rows already in the result and then from rrudrok."""
+        from .screens import TITLES, display_rows, line
+        run_id = self.agent.state.get("run_id")
+        envelopes = [env for env in _envelopes(result) if isinstance(env.get("data"), list)]
+        blocks, notes = [], []
+        for index, env in enumerate(envelopes):
+            view = env.get("view")
+            digest = env.get("digest") if isinstance(env.get("digest"), dict) else {}
+            title = TITLES.get(view, view)
+            if digest.get("partial") and not digest.get("known_total"):
+                notes.append(f"{title}: rrudrok 조회가 끝까지 가지 못해 전체 건수를 확인하지 못했습니다.")
+            total, shown = digest.get("total"), len(display_rows(env))
+            if (type(total) is not int or total <= shown or view in ("pod", "summary", "code")
+                    or env.get("run_id") != run_id or not isinstance(env.get("selector"), dict)):
+                continue
+            share = max(room, 0) // (len(envelopes) - index)
+            used, lines = 0, []
+            pending = [row for row in env["data"][shown:] if isinstance(row, dict)]
+            base = env["selector"].get("offset") if type(env["selector"].get("offset")) is int else 0
+            while shown + len(lines) < total and used < share:
+                if not pending:
+                    try:
+                        pending = self._fetch_rows(env, base + shown + len(lines), (share - used) * 3)
+                    except Exception:  # noqa: BLE001 - the answer goes on with the rows already read
+                        pending = []
+                    if not pending:
+                        break
+                text = "· " + line(view, pending.pop(0))
+                if used + len(text) + 1 > share:
+                    break
+                lines.append(text)
+                used += len(text) + 1
+            room -= used
+            seen = shown + len(lines)
+            if lines:
+                blocks.append(f"■ {title} {shown + 1}~{seen}번째 행 (전체 {total}건)\n" + "\n".join(lines))
+            if seen < total:
+                notes.append(f"{title}: 전체 {total}건 중 {seen}건까지 읽었습니다(모델 입력 한도).")
+            elif lines:
+                notes.append(f"{title}: 화면의 {shown}건 밖 행까지 전체 {total}건을 읽었습니다.")
+        return "\n\n".join(blocks), notes
 
     def _model_answer(self, question: str, result: dict, shown: str) -> tuple[str, str] | None:
-        """(answer, rows the model asked for) written by the model from what came back.
+        """(answer, '') written by the model from what came back.
 
-        The model reads everything the analyst will see. A screen shows its
-        first rows; when the answer needs later ones, the model asks for them
-        and gets ten more at a time, as long as the context window has room."""
+        The model reads everything the analyst will see, and the rows after
+        the ones each screen shows, as many as fit in its context (12-08). An
+        answer with values the results do not carry goes back with those
+        values (ANSWER_RETRIES times); after that it is shown with them named."""
         model, config = self._model()
         shown = _ANSI.sub("", shown or "").strip()
         if model is None or not shown:
@@ -611,69 +624,46 @@ class AnswerNode:
         context = getattr(config, "num_ctx", 8192)
         context = context if type(context) is int and context > 0 else 8192
         prefix = self._prefix(question)
-        room = int((context - _ANSWER_TOKENS) * _CHARS_PER_TOKEN) - _chars(prefix)
+        room = int((context - _ANSWER_TOKENS - _THINKING_TOKENS) * _CHARS_PER_TOKEN) - _chars(prefix)
         if room < 3000:
-            prefix, room = [], int((context - _ANSWER_TOKENS) * _CHARS_PER_TOKEN)
-        from .screens import TITLES
-        pages = more_pages(result, self.agent.state.get("run_id")) if _ASKS_ALL.search(str(question)) else []
-        rule = ""
-        if pages:
-            rule = "\n\n" + _MORE_RULE + "\n더 볼 수 있는 화면:\n" + "\n".join(
-                f"{page['n']}) {TITLES.get(page['env'].get('view'), page['env'].get('view'))} "
-                f"전체 {page['total']}건 중 {page['seen']}건 봄" for page in pages)
-        if result.get("code_question") == "purpose":
-            rule += "\n\n" + _PURPOSE_RULE
+            prefix, room = [], int((context - _ANSWER_TOKENS - _THINKING_TOKENS) * _CHARS_PER_TOKEN)
+        rule = "\n\n" + _PURPOSE_RULE if result.get("code_question") == "purpose" else ""
         material = answer_input(question, getattr(self.agent, "query_plan", None), result, shown,
                                 room - len(_ANSWER_SYSTEM) - len(rule) - 20)
+        step = getattr(self.agent, "step", None)
+        step = step if callable(step) else (lambda text: None)
+        rest, notes = self._rest_rows(result, room - len(_ANSWER_SYSTEM) - len(rule) - len(material) - _REST_MARGIN)
+        if rest:
+            material += "\n\n[화면 뒤의 행] 화면에는 앞의 행만 보인다. 아래는 그 뒤의 행이다.\n" + rest
+        if notes:
+            material += "\n\n[읽은 범위]\n" + "\n".join(f"- {note}" for note in notes)
         messages = ([*prefix, {"role": "user", "content": "[답변]\n" + _ANSWER_SYSTEM + rule + "\n\n" + material}]
                     if prefix else [{"role": "system", "content": _ANSWER_SYSTEM + rule},
                                     {"role": "user", "content": material}])
-        step = getattr(self.agent, "step", None)
-        step = step if callable(step) else (lambda text: None)
-        step("찾은 결과로 답변 쓰는 중 (모델)")
-        seen, extras, answer = shown, [], None
-        for _ in range(_MAX_PAGES + 1):
-            open_pages = [page for page in pages if page["seen"] < page["total"]]
-            can_more = bool(open_pages) and len(extras) < _MAX_PAGES and (
-                (_chars(messages) + _PAGE_CHARS * len(open_pages)) / _CHARS_PER_TOKEN + _ANSWER_TOKENS <= context)
+        seen = "\n".join([shown, rest, *notes])
+        answer, problems = None, []
+        for attempt in range(ANSWER_RETRIES + 1):
+            step("찾은 결과로 답변 쓰는 중 (모델)" if not attempt else f"확인되지 않은 값을 고쳐 다시 쓰는 중 (모델, {attempt}번째)")
             try:
-                raw = model.chat(messages, _MORE_SCHEMA if can_more else _ANSWER_SCHEMA)
+                raw = model.chat(messages, _ANSWER_SCHEMA)
                 reply = json.loads(raw)
             except Exception:  # noqa: BLE001 - any model failure falls back to the code-written text
                 return None
-            if not isinstance(reply, dict):
+            if not isinstance(reply, dict) or not isinstance(reply.get("answer"), str) or not reply["answer"].strip():
                 return None
-            answer = reply.get("answer")
-            # An answer already written is the answer: more rows only when it is empty
-            # (12-04: the model wrote a long answer and asked for more in the same reply).
-            asked = (reply.get("more") if can_more and isinstance(reply.get("more"), list)
-                     and not (isinstance(answer, str) and answer.strip()) else [])
-            wanted = [page for page in open_pages if page["n"] in asked]
-            if not wanted:
+            answer = safe_evidence(reply["answer"].strip().translate(_DASHES))
+            problems = answer_problems(answer, seen, str(question))
+            if not problems:
                 break
-            blocks = []
-            for page in wanted:
-                step(f"결과 뒤쪽 행 더 보는 중 (화면 {page['n']}, {page['seen'] + 1}번째부터)")
-                try:
-                    block = self._next_rows(page)
-                except Exception:  # noqa: BLE001 - the answer goes on with the rows already seen
-                    block = None
-                if block:
-                    blocks.append(block)
-            if not blocks:
-                pages = []  # nothing more came back: answer from what was seen
-            extras.extend(blocks)
-            follow = "\n\n".join(blocks) or "추가 행을 가져오지 못했습니다."
-            seen += "\n" + follow
             messages = [*messages, {"role": "assistant", "content": raw},
-                        {"role": "user", "content": "[추가 행]\n" + follow
-                         + "\n\n지금까지 본 행으로 답한다. 더 필요하면 more에 화면 번호를 넣는다."}]
-        answer, dropped = checked_answer(answer, seen, str(question))
-        if not answer:
-            return None
-        if dropped:
-            answer += f"\n※ 결과에서 확인되지 않는 값이 들어간 문장 {dropped}개는 뺐습니다."
-        return answer, "\n\n".join(extras)
+                        {"role": "user", "content": "[답 확인] 앱이 이번 결과에서 확인하지 못한 것:\n- "
+                         + "\n- ".join(problems)
+                         + "\n다시 쓴 답에도 남으면 그 값은 확인되지 않았다는 표시와 함께 분석가에게 보인다."}]
+        if problems:
+            answer += "\n※ 결과에서 확인되지 않은 값: " + "; ".join(problems)
+        if notes:
+            answer += "\n" + "\n".join(f"※ {note}" for note in notes)
+        return answer, ""
 
     # ---- entry point -------------------------------------------------
     def compose(self, question: str, result: dict) -> tuple[str, str]:

@@ -13,7 +13,7 @@ state = "./data/state"
 name = "gpt-oss:20b" # g6e.2xlarge GPU profile (L40S 48 GB); lighter test model: qwen3:0.6b
 host = "http://127.0.0.1:11434"
 temperature = 0
-num_ctx = 16384 # room for the router prompt plus the model's thinking (8192 on the old CPU profile)
+num_ctx = 65536 # router prompt, the last turns, result rows and the model's thinking (8192 on the old CPU profile)
 reasoning = "medium" # the model thinks before each answer: off | low | medium | high (off = CPU-era, no thinking)
 timeout_s = 180 # maximum 300.
 keep_alive = -1 # keep the model loaded between questions (-1 = never unload; or "30m")

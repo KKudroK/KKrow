@@ -519,6 +519,10 @@ def _shown_text(agent) -> str:
     if code := last_code(state):
         parts.append(str(code.get("name") or ""))
     parts += [str(claim.get("label") or "") for claim in previous_receipt(state)]
+    # [앞 대화] (12-08): a search word from an earlier answer or its lookup has a basis too
+    # ("그중에 sockets에서 나온 거" after "45로 시작하는 ip").
+    parts += [f"{turn.get('answer') or ''} {turn.get('reads') or ''}"
+              for turn in ((state.get("memo") or {}).get("dialogue") or ()) if isinstance(turn, dict)]
     return " ".join(part for part in parts if part)
 
 
@@ -991,10 +995,9 @@ def run(agent, decision):
     result = query_fixed.run(agent, decision, infer_pid=False) if len(screens) == 1 else query_fixed.run_screens(agent, screens)
     if len(screens) == 1 and first["view"] == "code":
         result = lookup.clarify_code_candidates(result, question)
-    if len(screens) == 1 and first["view"] == "indicators" and plan["need"] == SHOW:
-        from ..answer import lead_answer
-        if lead := lead_answer(question, plan, result):
-            result = dict(result, checked_lead=lead)
+    # 12-08 ([08], [10]~[13]): an indicator list used to get a code-written
+    # lead ("지표 2774건, 첫 항목은 …") and no model answer; the model now
+    # answers it from the rows like every other screen.
     if plan.get("adjusted") and result.get("status") == "ok":
         result = dict(result, adjusted=plan["adjusted"])
     return _answer_evidence(agent, decision, plan, result)
