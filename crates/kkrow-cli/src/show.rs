@@ -734,7 +734,7 @@ pub enum ShowView {
     Entity {
         /// Entity kind (process, pod, file, socket, pipe, buffer, session, secret, drift, code_unit, goroutine, object, activity, structure, indicator, anomaly, carved, host_access, peer_relation)
         kind: String,
-        /// Entity identifier
+        /// Entity identifier (goroutine: <target>:<goid>@<g_addr> when ambiguous)
         id: String,
     },
 

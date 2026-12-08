@@ -1296,7 +1296,7 @@ impl RuntimeChainIndex {
                             let g = &self.goroutines[gi];
                             push_ev(EvidenceItem {
                                 source_table: "goroutines",
-                                source_key: format!("{tid_str}:{}", g.goid),
+                                source_key: format!("{tid_str}:{}@{:#x}", g.goid, g.g_addr),
                                 node_id: q.node_id.to_string(),
                                 input_id: Some(format!("core:{tid_str}")),
                                 address_be: Some(g.g_addr_be.clone()),

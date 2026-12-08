@@ -450,16 +450,23 @@ impl AnalysisReader {
         // 10. goroutines & runtime_objects
         {
             let mut sql = String::from(
-                "SELECT node_id, target_id, goid, top_func_name, status_label
-                 FROM goroutines WHERE (
+                "SELECT g.node_id, g.target_id, g.goid, g.top_func_name, g.status_label,
+                        g.g_addr_be, EXISTS (
+                            SELECT 1 FROM goroutines other
+                            WHERE other.node_id = g.node_id AND other.target_id = g.target_id
+                              AND other.goid = g.goid AND other.g_addr_be IS NOT g.g_addr_be
+                        )
+                 FROM goroutines g WHERE (
                    lower(COALESCE(top_func_name, '')) LIKE '%' || lower(?) || '%'
                    OR lower(frames_json) LIKE '%' || lower(?) || '%'
                    OR lower(COALESCE(waitreason, '')) LIKE '%' || lower(?) || '%'
                  )",
             );
             let mut p: Vec<SqlVal> = (0..3).map(|_| SqlVal::from(q.to_string())).collect();
-            add_node_pod(&mut sql, &mut p, "node_id", None);
-            sql.push_str(&format!(" LIMIT {per_table_cap}"));
+            add_node_pod(&mut sql, &mut p, "g.node_id", None);
+            sql.push_str(&format!(
+                " ORDER BY g.node_id, g.target_id, g.goid, g.g_addr_be LIMIT {per_table_cap}"
+            ));
             let mut stmt = self.conn.prepare(&sql)?;
             let mut rows = stmt.query(params_from_iter(p))?;
             while let Some(r) = rows.next()? {
@@ -468,7 +475,13 @@ impl AnalysisReader {
                 let goid: i64 = r.get(2)?;
                 let tf: Option<String> = r.get(3)?;
                 let st: Option<String> = r.get(4)?;
-                let eid = format!("{tid}:{goid}");
+                let eid = if r.get::<_, bool>(6)? {
+                    let address = opt_addr_hex(r.get(5)?);
+                    format!("{tid}:{goid}@{}", address.as_deref().unwrap_or("unknown"))
+                } else {
+                    format!("{tid}:{goid}")
+                };
+                let suggested_command = format!("kkrow show entity goroutine {eid} --node {nid}");
                 hits.push(FindHitView {
                     entity_kind: "goroutine".to_string(),
                     source_table: "goroutines".to_string(),
@@ -478,7 +491,7 @@ impl AnalysisReader {
                     match_field: "goroutine".to_string(),
                     preview: st,
                     content_sha256: None,
-                    suggested_command: format!("kkrow show entity goroutine {eid}"),
+                    suggested_command,
                 });
             }
         }
@@ -974,30 +987,41 @@ impl AnalysisReader {
                 entity_val = serde_json::to_value(&detail)?;
             }
             "goroutine" => {
-                // Accept `<target_id>:<goid>` or bare `<goid>`.
-                let (tid_opt, goid): (Option<&str>, i64) = if let Some((t, g)) =
-                    clean_id.rsplit_once(':')
-                {
-                    (
-                        Some(t),
-                        g.parse()
-                            .map_err(|_| anyhow::anyhow!("Invalid goroutine id '{clean_id}'"))?,
-                    )
+                let (target, selector) = clean_id
+                    .rsplit_once(':')
+                    .map_or((None, clean_id), |(target, selector)| {
+                        (Some(target), selector)
+                    });
+                let (id, address) = if let Some((id, address)) = selector.split_once('@') {
+                    let address = if address == "unknown" {
+                        None
+                    } else {
+                        let addr = parse_hex_addr(address).ok_or_else(|| {
+                            anyhow::anyhow!("Invalid goroutine address '{address}'")
+                        })?;
+                        Some(format!("{addr:#x}"))
+                    };
+                    (id, Some(address))
                 } else {
-                    (
-                        None,
-                        clean_id
-                            .parse()
-                            .map_err(|_| anyhow::anyhow!("Invalid goroutine id '{clean_id}'"))?,
-                    )
+                    (selector, None)
                 };
+                let goid: i64 = id
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Invalid goroutine id '{clean_id}'"))?;
                 let mut g_filter = base_filter.clone();
-                g_filter.target_id = tid_opt.map(str::to_string);
+                g_filter.target_id = target.map(str::to_string);
                 g_filter.limit = Some(0);
-                let gs = self.goroutines(&g_filter, None, None, None)?.items;
-                let Some(g) = gs.into_iter().find(|x| x.goid == goid) else {
+                let mut matches = self
+                    .goroutines(&g_filter, None, None, None)?
+                    .items
+                    .into_iter()
+                    .filter(|g| g.goid == goid && address.as_ref().is_none_or(|a| g.g_addr == *a));
+                let Some(g) = matches.next() else {
                     bail!("Goroutine '{clean_id}' not found");
                 };
+                if matches.next().is_some() {
+                    bail!("Goroutine '{clean_id}' is ambiguous. Use <target>:<goid>@<address> (or @unknown) and --node.");
+                }
                 node_id_out = Some(g.node_id.clone());
                 if let Some(ref tf) = g.top_func_name {
                     related_code = self

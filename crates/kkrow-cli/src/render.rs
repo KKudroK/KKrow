@@ -1123,14 +1123,15 @@ pub fn render_goroutines(page: &Page<GoroutineView>, col: Colorizer, show_frames
     page_header("GOROUTINES", page, col);
     for g in &page.items {
         terminal::line(format_args!(
-            "  [{}] target={}  goid={}  status={}  wait={}  frames={}  top={}",
+            "  [{}] target={}  goid={}  status={}  wait={}  frames={}  top={}  g_addr={}",
             g.node_id,
             g.target_id,
             g.goid,
             g.status_label.as_deref().unwrap_or("-"),
             g.waitreason.as_deref().unwrap_or("-"),
             g.frame_count,
-            g.top_func_name.as_deref().unwrap_or("-")
+            g.top_func_name.as_deref().unwrap_or("-"),
+            g.g_addr.as_deref().unwrap_or("unknown")
         ));
         if show_frames {
             let frames = g.frames.as_array().map(Vec::as_slice).unwrap_or_default();

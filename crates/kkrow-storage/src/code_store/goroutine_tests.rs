@@ -35,6 +35,7 @@ fn matches_stack_owners_and_legacy_records_without_reusing_ambiguous_evidence() 
         goroutine(10, Some("0x10")),
         goroutine(11, None),
         goroutine(11, Some("0xe")),
+        goroutine(12, None),
         goroutine(-1, None),
     ];
     let rt = TargetAnalysisResult {
@@ -65,6 +66,10 @@ fn matches_stack_owners_and_legacy_records_without_reusing_ambiguous_evidence() 
                 "frames",
                 json!({"goid":11, "g_address":"0xe", "frames":["e"]}),
             ),
+            record(
+                "frames",
+                json!({"goid":12, "g_address":"0xf", "frames":["legacy-addressed"]}),
+            ),
             EvidenceRecordItem {
                 target_id: "other".into(),
                 ..record("frames", json!({"goid":9, "frames":["foreign"]}))
@@ -87,13 +92,12 @@ fn matches_stack_owners_and_legacy_records_without_reusing_ambiguous_evidence() 
     assert_eq!(stack(10, Some(0x10)), None);
     assert_eq!(stack(11, None), None);
     assert_eq!(stack(11, Some(14)).unwrap(), &[json!("e")]);
+    assert_eq!(stack(12, None).unwrap(), &[json!("legacy-addressed")]);
     assert_eq!(stack(-1, None), None);
 }
 
-#[test]
-fn persists_go_frames_for_goroutines_objects_and_activity_evidence() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let db = Connection::open(dir.path().join("analysis.db"))?;
+fn goroutine_catalog(path: &std::path::Path) -> Result<Connection> {
+    let db = Connection::open(path.join("analysis.db"))?;
     db.execute_batch(SCHEMA_V13)?;
     db.execute_batch(
         "INSERT INTO analysis_runs(run_id,schema_version,tool_version,mode,started_at,finished_at,overall_status,view_state)
@@ -105,6 +109,13 @@ fn persists_go_frames_for_goroutines_objects_and_activity_evidence() -> Result<(
          INSERT INTO processes(node_id,process_key,lifecycle,host_pid,target_id,comm)
          VALUES ('node','p','live',1,'server','server');",
     )?;
+    Ok(db)
+}
+
+#[test]
+fn persists_go_frames_for_goroutines_objects_and_activity_evidence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = goroutine_catalog(dir.path())?;
     let frames: Vec<_> = [
         "runtime.gopark",
         "syscall.openat",
@@ -167,5 +178,110 @@ fn persists_go_frames_for_goroutines_objects_and_activity_evidence() -> Result<(
     )?;
     assert_eq!(objects.total, 1);
     assert_eq!(objects.items[0].fields_json.as_ref(), Some(&payload));
+    Ok(())
+}
+
+#[test]
+fn same_goid_preserves_each_address_and_resolves_it_in_search_and_details() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = goroutine_catalog(dir.path())?;
+    let rows = vec![
+        GoroutineRowRecord {
+            top_func_name: Some("main.first".into()),
+            ..goroutine(0, Some("0xA"))
+        },
+        goroutine(0, Some("0xb")),
+        goroutine(0, None),
+        GoroutineRowRecord {
+            top_func_name: Some("main.stale".into()),
+            ..goroutine(0, Some("0x000a"))
+        },
+        goroutine(0, None),
+        goroutine(7, Some("0xd")),
+        goroutine(7, Some("0X0D")),
+    ];
+    let rt = TargetAnalysisResult {
+        target_id: "server".into(),
+        goroutines: rows,
+        records: vec![
+            record(
+                "frames",
+                json!({"goid":0,"g_address":"0xa","frames":[{"function":"main.first"},{"function":"main.onlyInStack"}]}),
+            ),
+            record(
+                "frames",
+                json!({"goid":0,"frames":[{"function":"main.ambiguous"}]}),
+            ),
+            record(
+                "goroutine",
+                json!({"goid":7,"frames":[{"function":"main.legacy"}]}),
+            ),
+        ],
+        ..Default::default()
+    };
+    store_runtime_target_v13(&db, &mut BlobWriter::new(), "node", "core", &rt)?;
+    let shorter_observation = TargetAnalysisResult {
+        target_id: "server".into(),
+        goroutines: vec![goroutine(0, Some("0xa"))],
+        records: vec![record(
+            "frames",
+            json!({"goid":0,"g_address":"0xa","frames":[{"function":"main.shorter"}]}),
+        )],
+        ..Default::default()
+    };
+    store_runtime_target_v13(
+        &db,
+        &mut BlobWriter::new(),
+        "node",
+        "core",
+        &shorter_observation,
+    )?;
+
+    let reader = AnalysisReader::open(dir.path())?;
+    let filter = QueryFilter {
+        limit: Some(0),
+        ..Default::default()
+    };
+    let rows = reader.goroutines(&filter, None, None, None)?;
+    assert_eq!(rows.total, 4);
+    assert_eq!(
+        rows.items
+            .iter()
+            .map(|r| (r.goid, r.g_addr.as_deref(), r.frame_count))
+            .collect::<Vec<_>>(),
+        [
+            (0, None, 0),
+            (0, Some("0xa"), 2),
+            (0, Some("0xb"), 0),
+            (7, Some("0xd"), 1)
+        ]
+    );
+    assert_eq!(rows.items[1].top_func_name.as_deref(), Some("main.first"));
+    assert!(reader
+        .entity(Some("node"), "goroutine", "server:0")
+        .is_err());
+    let entity = reader.entity(Some("node"), "goroutine", "server:0@0X000A")?;
+    assert_eq!(entity.entity["frames"][1]["function"], "main.onlyInStack");
+    assert_eq!(
+        reader
+            .entity(Some("node"), "goroutine", "server:0@unknown")?
+            .entity["g_addr"],
+        Value::Null
+    );
+    assert_eq!(
+        reader.entity(None, "goroutine", "7")?.entity["frames"][0]["function"],
+        "main.legacy"
+    );
+    let hits = reader.find(&filter, "onlyInStack")?;
+    let hit = hits
+        .items
+        .iter()
+        .find(|h| h.entity_kind == "goroutine")
+        .unwrap();
+    assert_eq!(hit.entity_id, "server:0@0xa");
+    assert_eq!(
+        hit.suggested_command,
+        "kkrow show entity goroutine server:0@0xa --node node"
+    );
     Ok(())
 }

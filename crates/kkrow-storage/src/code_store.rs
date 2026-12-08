@@ -808,14 +808,15 @@ pub(crate) fn store_code_units_v13(
 // legacy record can only fill in a stack when its owner is unambiguous.
 #[derive(Default)]
 struct GoroutineStacks<'a> {
-    row_count: usize,
     by_address: HashMap<u64, Option<&'a [Value]>>,
     unaddressed: Option<&'a [Value]>,
+    addressed_row: bool,
+    unaddressed_row: bool,
 }
 
 impl<'a> GoroutineStacks<'a> {
     fn get(&self, address: Option<u64>) -> Option<&'a [Value]> {
-        if self.row_count > 1 || self.by_address.len() > 1 {
+        if self.by_address.len() > 1 || (self.addressed_row && self.unaddressed_row) {
             return self.by_address.get(&address?).copied().flatten();
         }
         let addressed = self.by_address.values().next().copied().flatten();
@@ -832,9 +833,11 @@ fn index_goroutine_stacks(rt: &TargetAnalysisResult) -> HashMap<(&str, i64), Gor
     for g in &rt.goroutines {
         if let Ok(id) = g.goid.parse::<i64>() {
             let group: &mut GoroutineStacks = groups.entry((g.target_id.as_str(), id)).or_default();
-            group.row_count += 1;
             if let Some(addr) = g.g_address.as_deref().and_then(parse_hex_addr) {
+                group.addressed_row = true;
                 group.by_address.entry(addr).or_default();
+            } else {
+                group.unaddressed_row = true;
             }
         }
     }
@@ -891,11 +894,28 @@ pub(crate) fn store_runtime_target_v13(
     if !rt.goroutines.is_empty() {
         let stacks = index_goroutine_stacks(rt);
         let mut ins_g = db.prepare_cached(
-            "INSERT OR REPLACE INTO goroutines(
+            "INSERT INTO goroutines(
                 node_id, target_id, goid, g_addr_be, tid, atomicstatus, status_label,
                 waitreason, top_func_name, top_pc_be, stack_lo_be, stack_hi_be,
                 frame_count, frames_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT DO UPDATE SET
+                tid = COALESCE(excluded.tid, goroutines.tid),
+                atomicstatus = COALESCE(excluded.atomicstatus, goroutines.atomicstatus),
+                status_label = COALESCE(excluded.status_label, goroutines.status_label),
+                waitreason = COALESCE(excluded.waitreason, goroutines.waitreason),
+                top_func_name = CASE WHEN excluded.frames_json = goroutines.frames_json
+                    THEN COALESCE(excluded.top_func_name, goroutines.top_func_name) ELSE excluded.top_func_name END,
+                top_pc_be = CASE WHEN excluded.frames_json = goroutines.frames_json
+                    THEN COALESCE(excluded.top_pc_be, goroutines.top_pc_be) ELSE excluded.top_pc_be END,
+                stack_lo_be = COALESCE(excluded.stack_lo_be, goroutines.stack_lo_be),
+                stack_hi_be = COALESCE(excluded.stack_hi_be, goroutines.stack_hi_be),
+                frame_count = CASE
+                    WHEN json_array_length(excluded.frames_json) > 0 THEN excluded.frame_count
+                    ELSE MAX(excluded.frame_count, goroutines.frame_count)
+                END,
+                frames_json = excluded.frames_json
+             WHERE json_array_length(excluded.frames_json) >= json_array_length(goroutines.frames_json)",
         )?;
         for g in &rt.goroutines {
             let Ok(goid_i64) = g.goid.parse::<i64>() else {
@@ -903,9 +923,16 @@ pub(crate) fn store_runtime_target_v13(
             };
             let g_addr = g.g_address.as_deref().and_then(parse_hex_addr);
             let g_blob = g_addr.map(addr_to_blob);
-            let pc_blob = g
-                .top_pc
-                .as_deref()
+            let frames = stacks[&(g.target_id.as_str(), goid_i64)].get(g_addr);
+            let first = frames.and_then(|f| f.first());
+            // A later observation of the same g can report a shorter stack.
+            // Use the selected stack's top frame so those rows remain coherent.
+            let top_func = first
+                .and_then(|f| f.get("function").or_else(|| f.get("func")))
+                .map_or(g.top_func_name.as_deref(), Value::as_str);
+            let pc_blob = first
+                .and_then(|f| f.get("pc"))
+                .map_or(g.top_pc.as_deref(), Value::as_str)
                 .and_then(parse_hex_addr)
                 .map(addr_to_blob);
             let lo_blob = g
@@ -918,7 +945,6 @@ pub(crate) fn store_runtime_target_v13(
                 .as_deref()
                 .and_then(parse_hex_addr)
                 .map(addr_to_blob);
-            let frames = stacks[&(g.target_id.as_str(), goid_i64)].get(g_addr);
             let frame_count = frames.map_or(g.frame_count, |f| f.len() as i64);
             let frames_json = serde_json::to_string(frames.unwrap_or_default())?;
             ins_g.execute(params![
@@ -930,7 +956,7 @@ pub(crate) fn store_runtime_target_v13(
                 g.atomicstatus,
                 g.status_label.as_deref(),
                 g.waitreason.as_deref(),
-                g.top_func_name.as_deref(),
+                top_func,
                 pc_blob.as_ref().map(|b| &b[..]),
                 lo_blob.as_ref().map(|b| &b[..]),
                 hi_blob.as_ref().map(|b| &b[..]),
