@@ -1154,12 +1154,12 @@ fn recover_server_requests(
         };
         let slot = heap.slot_at(response.addr);
         let allocated = slot.and_then(|(span, i)| span.allocated(i));
-        let may_be_current = slot.is_none() || allocated == Some(true);
-        // An independently typed root in an allocated slot can have a missing
-        // transport page. Only inferred heap objects and residual bytes need
-        // the additional checks used for carving.
+        let inferred = obj.holder.starts_with("mspan:");
+        let allocation_unknown = slot.is_some() && allocated.is_none();
+        // Independently typed roots do not need the structural checks used to
+        // identify inferred heap slots or known residual bytes.
         if slot.is_some()
-            && (!may_be_current || obj.holder.starts_with("mspan:"))
+            && (inferred || allocated == Some(false))
             && (self_offset.is_some_and(|off| {
                 response
                     .addr
@@ -1175,10 +1175,12 @@ fn recover_server_requests(
         let proto = string(core, cat, req, "Proto");
         let handler_done = atomic_value(core, cat, response, "handlerDone").map(|n| n != 0);
         let conn_state = atomic_value(core, cat, conn, "curState").map(|n| n as u8);
-        // On close-after-reply serve returns before clearing curReq.
-        let active = may_be_current
+        // curReq can survive close-after-reply and an HTTP hijack.
+        let active = allocated != Some(false)
+            && (!allocation_unknown
+                || (!inferred && handler_done == Some(false) && conn_state == Some(1)))
             && handler_done != Some(true)
-            && !matches!(conn_state, Some(2 | 4))
+            && !matches!(conn_state, Some(2 | 3 | 4))
             && current == Some(response.addr)
             && matches!(proto.as_deref(), Some("HTTP/1.0" | "HTTP/1.1"));
         let rwc = field(core, cat, conn, "rwc");
@@ -1306,22 +1308,20 @@ fn recover_http_clients(
             if http_method(core, cat, cur).is_none() {
                 continue;
             }
-            // Inbound requests also have a parsed URL. An outbound copy may
-            // retain RemoteAddr, but the transport requires an empty RequestURI.
-            let uri = string(core, cat, cur, "RequestURI");
-            if uri.as_ref().is_some_and(|s| !s.is_empty()) {
-                continue;
-            }
-            if string(core, cat, cur, "RemoteAddr").is_some_and(|s| !s.is_empty()) {
+            // A reverse proxy's direct RoundTrip can retain RequestURI and
+            // RemoteAddr. Those fields also occur on incoming requests, so an
+            // absolute URL and a unique observed transport link are required.
+            if ["RequestURI", "RemoteAddr"]
+                .iter()
+                .any(|field| string(core, cat, cur, field).is_some_and(|value| !value.is_empty()))
+            {
                 let url = field(core, cat, cur, "URL").and_then(|c| resolve(core, cat, c));
-                if uri.as_deref() != Some("")
-                    || !url.is_some_and(|u| {
-                        matches!(
-                            string(core, cat, u, "Scheme").as_deref(),
-                            Some("http" | "https")
-                        ) && string(core, cat, u, "Host").is_some_and(|h| is_valid_http_host(&h))
-                    })
-                {
+                if !url.is_some_and(|u| {
+                    matches!(
+                        string(core, cat, u, "Scheme").as_deref(),
+                        Some("http" | "https")
+                    ) && string(core, cat, u, "Host").is_some_and(|h| is_valid_http_host(&h))
+                }) {
                     continue;
                 }
                 require_transport.insert(cur.addr);
@@ -1333,19 +1333,71 @@ fn recover_http_clients(
     let mut matched_reqs = HashSet::new();
 
     if let Some(pty) = persist_ty {
-        for obj in objects.iter().filter(|o| o.type_name == "http.persistConn") {
-            if !seen_persist.insert(obj.address) {
+        let connections: Vec<_> = objects
+            .iter()
+            .filter(|o| o.type_name == "http.persistConn" && seen_persist.insert(o.address))
+            .filter_map(|obj| {
+                let cursor = Cursor {
+                    addr: obj.address,
+                    typ: pty.addr,
+                };
+                let conn = field(core, cat, cursor, "conn")
+                    .and_then(|conn| extract_conn_details(core, cat, conn))?;
+                Some((cursor, conn))
+            })
+            .collect();
+        let connection_addrs: HashSet<_> = connections.iter().map(|(conn, _)| conn.addr).collect();
+        let requests: HashMap<_, _> = client_reqs.iter().map(|&req| (req.addr, req)).collect();
+        let mut by_connection = HashMap::<u64, Option<(u64, u64)>>::new();
+        let mut matches_by_request = HashMap::<u64, usize>::new();
+        let mut persist_goids = HashMap::<u64, Option<u64>>::new();
+        let mut stack_requests = HashSet::new();
+        let mut stack_connections = HashSet::new();
+        let active_stacks = if connections.is_empty() {
+            &[][..]
+        } else {
+            stacks
+        };
+        for &(goid, lo, hi, sp) in active_stacks {
+            if sp < lo || sp >= hi || hi - sp > 256 << 10 {
                 continue;
             }
-            let pcur = Cursor {
-                addr: obj.address,
-                typ: pty.addr,
-            };
-            let cd =
-                field(core, cat, pcur, "conn").and_then(|c| extract_conn_details(core, cat, c));
-            let Some(details) = cd else {
+            let Some(bytes) = core.read_virt(sp, (hi - sp) as usize) else {
                 continue;
             };
+            stack_requests.clear();
+            stack_connections.clear();
+            for bytes in bytes.chunks_exact(8) {
+                let addr = u64::from_le_bytes(bytes.try_into().unwrap());
+                if connection_addrs.contains(&addr) {
+                    stack_connections.insert(addr);
+                }
+                if requests.contains_key(&addr) {
+                    stack_requests.insert(addr);
+                }
+            }
+            for &conn in &stack_connections {
+                persist_goids
+                    .entry(conn)
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(Some(goid));
+            }
+            if stack_connections.is_empty() || stack_requests.is_empty() {
+                continue;
+            }
+            for &request in &stack_requests {
+                *matches_by_request.entry(request).or_default() += stack_connections.len();
+            }
+            let unique =
+                (stack_requests.len() == 1).then(|| (*stack_requests.iter().next().unwrap(), goid));
+            for &conn in &stack_connections {
+                by_connection
+                    .entry(conn)
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(unique);
+            }
+        }
+        for (pcur, details) in connections {
             if let Some(taddr) = details
                 .tls
                 .as_ref()
@@ -1359,18 +1411,13 @@ fn recover_http_clients(
                 client_fds_emitted.insert(fd);
             }
 
-            let persist_stacks = find_stack_refs(core, stacks, &[obj.address]);
-            let persist_goid = (persist_stacks.len() == 1).then(|| persist_stacks[0].0);
+            let persist_goid = persist_goids.remove(&pcur.addr).flatten();
 
-            // Match an outbound `http.Request` referenced alongside this persistConn on a goroutine stack.
-            let mut linked_req: Option<(Cursor, Option<u64>)> = None;
-            for &rc in &client_reqs {
-                let both = find_stack_refs(core, stacks, &[obj.address, rc.addr]);
-                if both.len() == 1 {
-                    linked_req = Some((rc, Some(both[0].0)));
-                    break;
-                }
-            }
+            let linked_req = by_connection
+                .remove(&pcur.addr)
+                .flatten()
+                .filter(|(request, _)| matches_by_request[request] == 1)
+                .map(|(request, goid)| (requests[&request], goid));
             let (method, url_str, host, headers, body_info, req_addr, goid, state) =
                 if let Some((rc, rg)) = linked_req {
                     matched_reqs.insert(rc.addr);
@@ -1390,7 +1437,7 @@ fn recover_http_clients(
                         },
                         body,
                         Some(format!("{:#x}", rc.addr)),
-                        rg.or(persist_goid),
+                        Some(rg),
                         "current",
                     )
                 } else {
@@ -1408,7 +1455,7 @@ fn recover_http_clients(
             let mut rec = json!({
                 "record_kind": "http_persist_conn",
                 "tls_state_address": tls_state,
-                "connection_address": format!("{:#x}", obj.address),
+                "connection_address": format!("{:#x}", pcur.addr),
                 "request_address": req_addr,
                 "request_state": state,
                 "conn_kind": details.conn_kind,
@@ -3005,6 +3052,7 @@ mod tests {
         add_field(&mut cat, 6, "curState", 25, 72);
         for (ty, done, state, fd, current) in [
             (24, 0, 1, 5, true),
+            (24, 0, 3, 5, false),
             (24, 1, 4, 5, false),
             (24, 1, 1, 5, false),
             (24, 0, 4, 5, false),
@@ -3048,6 +3096,62 @@ mod tests {
                 row["stack_references"].as_array().unwrap().len(),
                 usize::from(current)
             );
+        }
+    }
+
+    #[test]
+    fn typed_active_response_does_not_require_an_observed_allocation_bit() {
+        let (mut file, mut cat, objects) = fixture();
+        for (id, kind) in [(90, KIND_UINT32), (91, KIND_UINT64)] {
+            let mut scalar = cat.types[&16].clone();
+            scalar.addr = id;
+            scalar.kind = kind;
+            cat.types.insert(id, scalar);
+        }
+        add_field(&mut cat, 1, "handlerDone", 90, 16);
+        add_field(&mut cat, 6, "curState", 91, 72);
+        put_words(
+            &mut file,
+            &[(0x10110, 0), (0x10348, (1_700_000_000 << 8) | 1)],
+        );
+        let core = ElfCore::open(file.path()).unwrap();
+        let stacks = [(7, 0x11000, 0x11100, 0x11000)];
+        let ambiguous_stacks = [stacks[0], (8, 0x11000, 0x11100, 0x11000)];
+        for (holder, bitmap, handler_stack, expected, goid) in [
+            ("test", None, &stacks[..], true, Some(7)),
+            ("test", None, &[][..], true, None),
+            ("test", None, &ambiguous_stacks[..], true, None),
+            ("mspan:0x15080", None, &stacks[..], false, None),
+            ("test", Some(vec![0]), &stacks[..], false, None),
+        ] {
+            let heap = LiveHeapIndex {
+                spans: vec![LiveSpanRecord {
+                    span_va: 0x15080,
+                    start: 0x10100,
+                    end: 0x10200,
+                    freeindex: 0,
+                    nelems: 1,
+                    alloc_bitmap: bitmap,
+                    spanclass: 20,
+                    elemsize: 128,
+                    limit: 0x10180,
+                    large_type: 0,
+                }],
+            };
+            let mut response = objects[0].clone();
+            response.holder = holder.into();
+            let (rows, _, fds, _) =
+                recover_server_requests(&core, &cat, &[response], handler_stack, &heap);
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(
+                row["request_state"],
+                if expected { "current" } else { "not_current" }
+            );
+            assert_eq!(row["fd"].as_u64(), expected.then_some(5));
+            assert_eq!(row["goid"].as_u64(), goid);
+            assert_eq!(fds.contains(&5), expected);
+            assert_eq!(row["observed_fd"], 5);
         }
     }
 
@@ -3217,6 +3321,8 @@ mod tests {
         // persistConn @ 0x11000 -> conn iface (*tls.Conn @ 0x11100) -> net.UnixConn @ 0x11200 -> net.netFD @ 0x11300
         put_u64(&mut mem, 0x11000, 0x15100); // iface tab for *tls.Conn
         put_u64(&mut mem, 0x11008, 0x11100);
+        put_u64(&mut mem, 0x11020, 0x15100);
+        put_u64(&mut mem, 0x11028, 0x11100);
         // tls.Conn @ 0x11100: conn iface (+0) = (*net.UnixConn), isClient (+16)=1, serverName (+24), vers (+40)=0x0304, cipherSuite (+42)=0x1301
         put_u64(&mut mem, 0x11100, 0x15110); // iface tab for *net.UnixConn
         put_u64(&mut mem, 0x11108, 0x11200);
@@ -3243,15 +3349,19 @@ mod tests {
         // Outbound http.Request @ 0x11500: Method(+0), URL(+16)
         put_str(&mut mem, 0x11500, 0x16100, "POST");
         put_u64(&mut mem, 0x11510, 0x11600);
+        put_str(&mut mem, 0x11518, 0x16180, "/original/beacon");
         // A forwarded request may retain the caller's RemoteAddr.
         put_str(&mut mem, 0x11528, 0x16160, "10.0.0.2:4567");
         put_str(&mut mem, 0x11600, 0x16110, "https");
         put_str(&mut mem, 0x11610, 0x16120, "updates.example.net");
         put_str(&mut mem, 0x11620, 0x16140, "/beacon");
+        mem.copy_within(0x11500 - base..0x11540 - base, 0x11700 - base);
 
         // Stack for goid 11 @ 0x17000 references both persistConn (0x11000) and client Request (0x11500)
         put_u64(&mut mem, 0x17010, 0x11000);
         put_u64(&mut mem, 0x17018, 0x11500);
+        put_u64(&mut mem, 0x17020, 0x11700);
+        put_u64(&mut mem, 0x17028, 0x11020);
 
         let mut elf = vec![0u8; 0x1000];
         elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -3446,6 +3556,8 @@ mod tests {
         assert_eq!(res.clients.len(), 1);
         let cl = &res.clients[0];
         assert_eq!(cl["record_kind"], "http_persist_conn");
+        assert_eq!(cl["request_state"], "current");
+        assert_eq!(cl["request_address"], "0x11500");
         assert_eq!(cl["method"], "POST");
         assert_eq!(cl["url"], "https://updates.example.net/beacon");
         assert_eq!(cl["fd"], 9);
@@ -3455,6 +3567,20 @@ mod tests {
         );
         assert_eq!(cl["tls"]["server_name"], "updates.example.net");
         assert_eq!(cl["goid"], 11);
+        let stacks = [(11, 0x17000, 0x17100, 0x17000)];
+        let unmatched = recover_all(&core, &cat, &objects[1..], &stacks, &[]);
+        assert!(unmatched.clients.is_empty());
+        for (object, address, count) in [(1, 0x11700, 1), (0, 0x11020, 2)] {
+            let mut ambiguous = objects.clone();
+            let mut duplicate = ambiguous[object].clone();
+            duplicate.address = address;
+            ambiguous.push(duplicate);
+            let rows = recover_all(&core, &cat, &ambiguous, &stacks, &[]).clients;
+            assert_eq!(rows.len(), count);
+            assert!(rows
+                .iter()
+                .all(|row| row["request_state"] == "retained" && row["request_address"].is_null()));
+        }
 
         assert_eq!(res.cri_objects.len(), 1);
         assert_eq!(res.cri_objects[0]["cri_method_kind"], "ExecSyncRequest");
