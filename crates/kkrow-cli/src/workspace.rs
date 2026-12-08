@@ -4,7 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use kkrow_core::capture::DumpCase;
 use kkrow_core::elf_core::{
     load_container_core_manifest, load_pod_manifest_detailed, parse_strict_pod_uuid,
-    validate_elf_core_file,
+    validate_elf_core_file, MissingPodCore,
 };
 use kkrow_storage::{AnalysisReader, NodeInputSpec};
 use serde::{Deserialize, Serialize};
@@ -104,7 +104,10 @@ pub fn clean_display_path(path: &Path) -> String {
     }
 }
 
-pub fn load_case(path: &Path, verify_hashes: bool) -> Result<(CaseFile, Vec<NodeInputSpec>)> {
+pub fn load_case(
+    path: &Path,
+    verify_hashes: bool,
+) -> Result<(CaseFile, Vec<NodeInputSpec>, Vec<MissingPodCore>)> {
     let resolved_case_path;
     let path = if path.is_dir() {
         resolved_case_path = path.join("case.json");
@@ -149,7 +152,7 @@ pub fn load_case(path: &Path, verify_hashes: bool) -> Result<(CaseFile, Vec<Node
             ..Default::default()
         })
         .collect::<Vec<_>>();
-    validate_specs(&specs)?;
+    let missing_cores = validate_specs(&specs)?;
     if let Some(metadata_path) = case.snapshot_metadata.as_mut() {
         let requested = resolve(base, metadata_path);
         *metadata_path = fs::canonicalize(&requested)
@@ -180,14 +183,16 @@ pub fn load_case(path: &Path, verify_hashes: bool) -> Result<(CaseFile, Vec<Node
             "snapshot_node requires snapshot_metadata"
         );
     }
-    Ok((case, specs))
+    Ok((case, specs, missing_cores))
 }
 
 /// Reject ambiguous node attribution before creating any output.
-pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
+pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<Vec<MissingPodCore>> {
     let mut nodes = HashSet::new();
     let mut manifests = HashSet::new();
+    let mut missing_cores = Vec::new();
     for spec in specs {
+        let missing_start = missing_cores.len();
         let mut target_ids = HashSet::new();
         let kernel = DumpCase::open(&spec.kernel_dump_dir, false)?;
         if !nodes.insert(kernel.source_node_name().to_ascii_lowercase()) {
@@ -208,11 +213,17 @@ pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
                 bail!("Duplicate PodDump manifest: {}", path.display());
             }
             let pod = load_pod_manifest_detailed(path, &spec.pod_core_dirs, false)?;
-            for target in &pod.targets {
-                if !target_ids.insert(target.target_id.clone()) {
-                    bail!("Duplicate Core target identity: {}", target.target_id);
+            for target_id in pod
+                .targets
+                .iter()
+                .map(|target| &target.target_id)
+                .chain(pod.missing_cores.iter().map(|core| &core.target_id))
+            {
+                if !target_ids.insert(target_id.clone()) {
+                    bail!("Duplicate Core target identity: {target_id}");
                 }
             }
+            missing_cores.extend(pod.missing_cores);
             if let Some(boot) = pod.boot_id.as_deref().filter(|s| !s.is_empty()) {
                 let kboot = kernel.source_boot_id();
                 if !kboot.is_empty() && !boot.eq_ignore_ascii_case(kboot) {
@@ -265,6 +276,13 @@ pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
                 );
             }
             for target in targets {
+                let identity = format!("{}:{}", target.host_pid, target.starttime_ticks);
+                if missing_cores[missing_start..]
+                    .iter()
+                    .any(|core| core.target_id == identity)
+                {
+                    bail!("Duplicate Core target identity: {identity}");
+                }
                 if !target_ids.insert(target.target_id.clone()) {
                     bail!("Duplicate Core target identity: {}", target.target_id);
                 }
@@ -279,7 +297,7 @@ pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
             })?;
         }
     }
-    Ok(())
+    Ok(missing_cores)
 }
 
 pub fn init_case(path: &Path) -> Result<()> {

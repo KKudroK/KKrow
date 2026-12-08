@@ -208,7 +208,10 @@ pub(crate) fn write_single_node_v13(
         boot_id: outcome.boot_id,
         kernel_release: outcome.kernel_release,
         capture_policy: outcome.capture_policy,
-        post_analysis_hash_verified: p.verify_hashes,
+        post_analysis_hash_verified: p.verify_hashes
+            && p.pod_manifests
+                .iter()
+                .all(|manifest| manifest.missing_cores.is_empty()),
         record_count: outcome.record_count,
         warning_count: outcome.warning_count,
         error_count: outcome.error_count,
@@ -327,11 +330,14 @@ pub(crate) fn ingest_node_into_v13(
     for m in p.pod_manifests {
         manifest_warnings.extend(m.warnings.iter().cloned());
     }
+    let missing_cores = p.pod_manifests.iter().flat_map(|m| &m.missing_cores);
+    let missing_core_count = missing_cores.clone().count();
     let overall_status = if kernel_status == "failed" && runtime_status == "failed" {
         "failed"
     } else if kernel_status == "partial"
         || matches!(runtime_status, "partial" | "failed")
         || !manifest_warnings.is_empty()
+        || missing_core_count > 0
     {
         "partial"
     } else {
@@ -2113,7 +2119,7 @@ pub(crate) fn ingest_node_into_v13(
         }
     }
 
-    let mut warning_count = manifest_warnings.len();
+    let mut warning_count = manifest_warnings.len() + missing_core_count;
     let mut error_count = 0usize;
     {
         let mut stmt_diag = db.prepare_cached(
@@ -2128,6 +2134,21 @@ pub(crate) fn ingest_node_into_v13(
                 "poddump_manifest",
                 Option::<String>::None,
                 msg
+            ])?;
+        }
+        for core in missing_cores {
+            stmt_diag.execute(params![
+                node_id,
+                "input",
+                "warning",
+                "poddump_core_missing",
+                core.target_id,
+                format!(
+                    "Missing PodDump core file '{}' for target {} in {}; skipped",
+                    core.file_name,
+                    core.target_id,
+                    core.manifest_path.display()
+                ),
             ])?;
         }
         for msg in &p.kernel_report.scan_warnings {

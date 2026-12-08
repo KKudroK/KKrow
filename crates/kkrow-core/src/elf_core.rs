@@ -2064,10 +2064,19 @@ pub struct PodManifestLoaded {
     pub status: Option<String>,
     pub targets: Vec<PodTarget>,
     #[serde(default)]
+    pub missing_cores: Vec<MissingPodCore>,
+    #[serde(default)]
     pub census_processes: Vec<CensusProcess>,
     pub warnings: Vec<String>,
     #[serde(default)]
     pub memory_gaps: BTreeMap<String, Vec<ManifestMemoryGap>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingPodCore {
+    pub manifest_path: PathBuf,
+    pub target_id: String,
+    pub file_name: String,
 }
 
 /// A separately captured container process. It need not belong to a Kubernetes Pod.
@@ -2229,6 +2238,43 @@ pub fn load_pod_manifest_with_verify(
     Ok(load_pod_manifest_detailed(manifest_path, &[], verify_hashes)?.targets)
 }
 
+fn find_pod_core(
+    search_dirs: &[PathBuf],
+    file: &str,
+    require_regular: bool,
+) -> Result<Option<PathBuf>> {
+    let file = Path::new(file);
+    let mut inspection_error = None;
+    for base in search_dirs {
+        let direct = base.join(file);
+        let basename = file
+            .file_name()
+            .map(|name| base.join(name))
+            .filter(|p| p != &direct);
+        for path in std::iter::once(direct).chain(basename) {
+            match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => return Ok(Some(path)),
+                Ok(_) if require_regular => {
+                    inspection_error.get_or_insert_with(|| {
+                        anyhow::anyhow!(
+                            "PodDump core path is not a regular file: {}",
+                            path.display()
+                        )
+                    });
+                }
+                Err(err) if require_regular && err.kind() != std::io::ErrorKind::NotFound => {
+                    inspection_error.get_or_insert_with(|| {
+                        anyhow::Error::new(err)
+                            .context(format!("Cannot inspect PodDump core {}", path.display()))
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    inspection_error.map_or(Ok(None), Err)
+}
+
 pub fn load_pod_manifest_detailed(
     manifest_path: &Path,
     core_dirs: &[PathBuf],
@@ -2273,6 +2319,7 @@ pub fn load_pod_manifest_detailed(
     }
 
     let mut targets = Vec::new();
+    let mut missing_cores = Vec::new();
     let mut warnings = Vec::new();
     let mut memory_gaps = BTreeMap::new();
     let mut seen_identities: std::collections::HashMap<(i64, i64), Option<String>> =
@@ -2331,8 +2378,16 @@ pub fn load_pod_manifest_detailed(
                 continue;
             }
 
+            let complete = is_schema2 && capture_status == "complete";
             let core_name = match core_name_opt {
-                Some(name) if !name.is_empty() => name,
+                Some(name)
+                    if !name.is_empty()
+                        && (!complete
+                            || (!name.trim().is_empty()
+                                && Path::new(&name).file_name().is_some())) =>
+                {
+                    name
+                }
                 _ if !is_schema2 => format!("{pid}_{starttime}.core"),
                 _ => {
                     if capture_status == "complete" {
@@ -2345,28 +2400,21 @@ pub fn load_pod_manifest_detailed(
                 }
             };
 
-            let core_path = search_dirs.iter().find_map(|base| {
-                let direct = base.join(&core_name);
-                if direct.is_file() {
-                    return Some(direct);
-                }
-                Path::new(&core_name)
-                    .file_name()
-                    .map(|fname| base.join(fname))
-                    .filter(|cand| cand.is_file())
-            });
-
-            let Some(core_path) = core_path else {
-                if is_schema2 && capture_status == "complete" {
-                    bail!(
-                        "Missing PodDump core file '{}' for target {target_id}",
+            let Some(core_path) = find_pod_core(&search_dirs, &core_name, complete)? else {
+                if complete {
+                    anyhow::ensure!(pid > 0 && starttime > 0,
+                        "Invalid process identity for missing PodDump core '{}' in {}: expected positive PID and start time", core_name, abs.display());
+                    missing_cores.push(MissingPodCore {
+                        manifest_path: abs.clone(),
+                        target_id,
+                        file_name: core_name,
+                    });
+                } else {
+                    warnings.push(format!(
+                        "Core file '{}' not found for target {target_id}; skipped",
                         core_name
-                    );
+                    ));
                 }
-                warnings.push(format!(
-                    "Core file '{}' not found for target {target_id}; skipped",
-                    core_name
-                ));
                 continue;
             };
 
@@ -2641,6 +2689,7 @@ pub fn load_pod_manifest_detailed(
         end_ns: top_end_ns,
         status: top_status,
         targets,
+        missing_cores,
         census_processes,
         warnings,
         memory_gaps,

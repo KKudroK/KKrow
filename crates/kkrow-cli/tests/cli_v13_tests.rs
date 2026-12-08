@@ -116,6 +116,61 @@ fn daemon_core_validation_precedes_analysis_for_direct_and_case_inputs() {
 }
 
 #[test]
+fn preflight_reports_missing_poddump_cores_and_still_rejects_duplicate_identities() {
+    let dir = TempDir::new().unwrap();
+    let mut lime = [0u8; 33];
+    lime[..4].copy_from_slice(&0x4c69_4d45u32.to_le_bytes());
+    lime[4] = 1;
+    fs::write(dir.path().join("memory.lime"), lime).unwrap();
+    fs::write(dir.path().join("isf.json"), b"{}").unwrap();
+    let manifest = json!({"tool": "PodDump", "schema": 2, "processes": [
+        {"identity": {"pid": 20, "starttime": 30}, "status": "complete", "file": "absent.core"}
+    ]});
+    fs::write(dir.path().join("pod.json"), manifest.to_string()).unwrap();
+    fs::write(dir.path().join("other-pod.json"), manifest.to_string()).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir.path())
+            .args([
+                "analyze",
+                "--check-inputs",
+                "--kernel-dump",
+                "memory.lime",
+                "--isf",
+                "isf.json",
+                "--pod-manifest",
+                "pod.json",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let result = run(&["--json", "--verify-hashes"]);
+    assert!(
+        result.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let check: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(check["status"], "input_structure_valid");
+    assert_eq!(check["declared_complete_pod_cores_available"], false);
+    assert_eq!(check["payload_hash_verified"], false);
+    assert_eq!(check["missing_pod_cores"][0]["target_id"], "20:30");
+    assert_eq!(check["missing_pod_cores"][0]["file_name"], "absent.core");
+
+    let text = run(&[]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("incomplete") && text.contains("20:30") && text.contains("absent.core"));
+
+    let duplicate = run(&["--pod-manifest", "other-pod.json"]);
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr)
+        .contains("Duplicate Core target identity: 20:30"));
+}
+
+#[test]
 fn timeline_includes_only_logs_matching_the_state_and_pod_selection() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());
