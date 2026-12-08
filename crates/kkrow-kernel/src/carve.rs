@@ -1045,13 +1045,14 @@ fn classify_k8s_json(
             if kind == "PodList" {
                 if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
                     for item in items.iter().take(64) {
-                        if let Some(obj) = item.as_object() {
-                            let mut pod_val = Value::Object(obj.clone());
-                            if pod_val.get("kind").is_none() {
-                                if let Some(m) = pod_val.as_object_mut() {
-                                    m.insert("kind".to_string(), Value::String("Pod".to_string()));
-                                }
+                        if let Some(mut pod) = item.as_object().cloned() {
+                            pod.entry("kind")
+                                .or_insert_with(|| Value::String("Pod".to_string()));
+                            if let Some(version) = val.get("apiVersion").and_then(Value::as_str) {
+                                pod.entry("apiVersion")
+                                    .or_insert_with(|| Value::String(version.to_string()));
                             }
+                            let pod_val = Value::Object(pod);
                             if let Ok(item_raw) = serde_json::to_string(&pod_val) {
                                 classify_k8s_json(
                                     pod_val, &item_raw, source, host_pid, comm, seen_keys, out,
@@ -1432,6 +1433,42 @@ fn carve_physical_ram_residuals(
                 out.push(item);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pod_tests {
+    use super::*;
+
+    #[test]
+    fn v1_pod_list_items_preserve_type_and_controller_evidence_when_carved() {
+        let raw = r#"{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"worker-0","namespace":"prod","uid":"pod-a","ownerReferences":[{"apiVersion":"apps/v1","kind":"StatefulSet","name":"worker","uid":"worker-set","controller":true}]}}]}"#;
+        let mut artifacts = Vec::new();
+        carve_byte_buffer(
+            raw.as_bytes(),
+            "daemon_core",
+            None,
+            None,
+            &mut HashSet::new(),
+            &mut artifacts,
+        );
+
+        let pod = artifacts
+            .iter()
+            .find(|artifact| artifact.artifact_kind == "k8s_pod_json")
+            .unwrap();
+        let recovered: Value = serde_json::from_str(pod.raw_json.as_deref().unwrap()).unwrap();
+        assert_eq!(recovered["apiVersion"], "v1");
+        assert_eq!(recovered["kind"], "Pod");
+        assert_eq!(recovered["metadata"]["uid"], "pod-a");
+        assert_eq!(
+            recovered["metadata"]["ownerReferences"][0]["uid"],
+            "worker-set"
+        );
+        assert_eq!(
+            recovered["metadata"]["ownerReferences"][0]["controller"],
+            true
+        );
     }
 }
 

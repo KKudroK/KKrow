@@ -6,10 +6,10 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::blob_store::blob_to_hex;
+use crate::blob_store::{blob_to_hex, read_blob_bytes};
 use crate::net::{is_loopback_or_unspecified, normalize_ip, normalize_pod_uid, parse_pod_path};
 
-/// Strip Kubernetes ReplicaSet/Deployment or StatefulSet suffixes to group replicas.
+/// Strip familiar Pod suffixes for the legacy display label and `--stem` filter.
 pub fn derive_workload_stem(pod_name: &str) -> Option<String> {
     let parts: Vec<&str> = pod_name.split('-').collect();
     if parts.len() >= 3 {
@@ -192,17 +192,26 @@ fn is_diff_noise_type(tname: &str) -> bool {
 }
 
 type GoObjectGroupMap = BTreeMap<String, Vec<(String, BTreeMap<String, String>)>>;
-type PodReplicaRow = (String, String, String, String, String);
+
+struct ReplicaPod {
+    node_id: String,
+    uid: String,
+    name: String,
+    namespace: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct ReplicaController {
+    uid: String,
+    name: String,
+    kind: String,
+}
 
 #[derive(Clone)]
 struct PodProfile {
     node_id: String,
     pod_uid: String,
     pod_name: String,
-    #[allow(dead_code)]
-    pod_namespace: String,
-    #[allow(dead_code)]
-    workload_stem: String,
     anomaly_score: usize,
     procs: Vec<ProcSig>,
     drifts: Vec<DriftSig>,
@@ -290,6 +299,92 @@ struct SecretSig {
     sighting_count: i64,
 }
 
+fn has_identity(value: &str) -> bool {
+    !value.is_empty() && value != "-" && value.trim() == value
+}
+
+fn replica_controller(metadata: &Value) -> Option<ReplicaController> {
+    let mut controller = None;
+    for reference in metadata.get("ownerReferences")?.as_array()? {
+        let reference = reference.as_object()?;
+        match reference.get("controller") {
+            None | Some(Value::Bool(false) | Value::Null) => {}
+            Some(Value::Bool(true)) if controller.is_none() => controller = Some(reference),
+            _ => return None,
+        }
+    }
+    let controller = controller?;
+    let api_version = controller.get("apiVersion")?.as_str()?;
+    let kind = controller.get("kind")?.as_str()?;
+    match (api_version.rsplit_once('/'), kind) {
+        (Some(("apps", version)), "DaemonSet" | "ReplicaSet" | "StatefulSet")
+            if has_identity(version) => {}
+        (None, "ReplicationController") if api_version == "v1" => {}
+        _ => return None,
+    }
+    let uid = controller.get("uid")?.as_str()?;
+    let name = controller.get("name")?.as_str()?;
+    if !has_identity(uid) || !has_identity(name) {
+        return None;
+    }
+    Some(ReplicaController {
+        uid: uid.to_string(),
+        name: name.to_string(),
+        kind: kind.to_string(),
+    })
+}
+
+fn observed_controllers(
+    db: &Connection,
+    pods: &BTreeMap<String, Option<ReplicaPod>>,
+) -> Result<BTreeMap<String, Option<ReplicaController>>> {
+    let mut stmt = db.prepare(
+        "SELECT DISTINCT pod_uid, content_sha256 FROM carved_artifacts
+         WHERE artifact_kind IN ('k8s_pod_json', 'cached_pod_status')
+           AND pod_uid IS NOT NULL AND content_sha256 IS NOT NULL",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut controllers: BTreeMap<String, Option<ReplicaController>> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let uid: String = row.get(0)?;
+        let Some(Some(pod)) = pods.get(&uid) else {
+            continue;
+        };
+        let sha: Vec<u8> = row.get(1)?;
+        let Some(raw) = read_blob_bytes(db, &sha)? else {
+            continue;
+        };
+        let Ok(object) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        if object["apiVersion"] != "v1" || object["kind"] != "Pod" {
+            continue;
+        }
+        let metadata = &object["metadata"];
+        if metadata["uid"].as_str() != Some(&uid) {
+            continue;
+        }
+
+        // Once an observation for this UID disagrees, later duplicates cannot restore proof.
+        let observed = if metadata["name"].as_str() == Some(&pod.name)
+            && metadata["namespace"].as_str() == Some(&pod.namespace)
+        {
+            replica_controller(metadata)
+        } else {
+            None
+        };
+        controllers
+            .entry(uid)
+            .and_modify(|previous| {
+                if *previous != observed {
+                    *previous = None;
+                }
+            })
+            .or_insert(observed);
+    }
+    Ok(controllers)
+}
+
 /// Precompute replica differences across all live replica groups in `pods` and store them
 /// in `replica_differences`.
 pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usize> {
@@ -298,13 +393,17 @@ pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usi
     // Keep ambiguous, historical and host-network IPs in the inventory for the existing
     // external comparison, but require a unique live Pod before attributing a direct peer.
     let mut pod_ips: BTreeMap<String, Option<NetworkPeer>> = BTreeMap::new();
-    let mut live_pods: Vec<(String, String, String, String, String)> = Vec::new();
+    let mut live_pods: BTreeMap<String, Option<ReplicaPod>> = BTreeMap::new();
+    let mut live_names = BTreeMap::<_, usize>::new();
     {
         let mut s = db.prepare(
             "SELECT p.node_id, p.pod_uid, p.pod_name, p.pod_namespace, p.pod_ip, p.state,
                     EXISTS(SELECT 1 FROM namespaces n
                            WHERE n.node_id = p.node_id AND n.ns_kind = 'net'
-                             AND n.ns_inum = p.netns_inum AND n.is_host_init = 1)
+                             AND n.ns_inum = p.netns_inum AND n.is_host_init = 1),
+                    EXISTS(SELECT 1 FROM processes pr
+                           WHERE pr.node_id = p.node_id AND pr.pod_uid = p.pod_uid
+                             AND pr.lifecycle = 'live')
              FROM pods p
              ORDER BY p.node_id, p.pod_uid",
         )?;
@@ -330,32 +429,49 @@ pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usi
                     .and_modify(|entry| *entry = None)
                     .or_insert(peer);
             }
-            if dead {
+            // The PodDump target label can persist after the Pod's processes have exited.
+            if dead || !r.get::<_, bool>(7)? || !has_identity(&uid) {
                 continue;
             }
-            let Some(name) = pname.filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let Some(stem) = derive_workload_stem(&name) else {
-                continue;
-            };
-            let ns = pns.unwrap_or_else(|| "default".to_string());
-            live_pods.push((nid, uid, name, ns, stem));
+            let pod = pname
+                .zip(pns)
+                .filter(|(name, ns)| has_identity(name) && has_identity(ns))
+                .map(|(name, namespace)| ReplicaPod {
+                    node_id: nid,
+                    uid: uid.clone(),
+                    name,
+                    namespace,
+                });
+            if let Some(pod) = &pod {
+                *live_names
+                    .entry((pod.namespace.clone(), pod.name.clone()))
+                    .or_default() += 1;
+            }
+            // Multiple live observations of one UID have no unique node profile to compare.
+            live_pods
+                .entry(uid)
+                .and_modify(|saved| *saved = None)
+                .or_insert(pod);
         }
     }
 
-    // Group live pods by (namespace, workload_stem); skip singletons immediately
-    let mut grouped: BTreeMap<(String, String), Vec<PodReplicaRow>> = BTreeMap::new();
-    for item in live_pods {
-        grouped
-            .entry((item.3.clone(), item.4.clone()))
-            .or_default()
-            .push(item);
-    }
-    let multi_groups: Vec<((String, String), Vec<PodReplicaRow>)> =
-        grouped.into_iter().filter(|(_, v)| v.len() >= 2).collect();
-    if multi_groups.is_empty() {
+    // A namespace/name can belong to only one current Pod, even across captures.
+    live_pods.retain(|_, pod| {
+        pod.as_ref()
+            .is_some_and(|pod| live_names[&(pod.namespace.clone(), pod.name.clone())] == 1)
+    });
+    if live_pods.len() < 2 {
         return Ok(0);
+    }
+    let mut controllers = observed_controllers(db, &live_pods)?;
+    let mut grouped: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for pod in live_pods.into_values().flatten() {
+        if let Some(Some(controller)) = controllers.remove(&pod.uid) {
+            grouped
+                .entry(controller.uid.clone())
+                .or_default()
+                .push((pod, controller));
+        }
     }
 
     let mut ins = db.prepare_cached(
@@ -367,12 +483,32 @@ pub(crate) fn materialize_replica_differences_v13(db: &Connection) -> Result<usi
     )?;
 
     let mut inserted = 0usize;
-    for ((ns, stem), pods) in multi_groups {
+    for pods in grouped.into_values().filter(|pods| pods.len() >= 2) {
+        let (first, controller) = &pods[0];
+        let ns = &first.namespace;
+        if pods
+            .iter()
+            .skip(1)
+            .any(|(pod, other)| &pod.namespace != ns || other != controller)
+        {
+            continue;
+        }
+        let stem = derive_workload_stem(&first.name)
+            .filter(|stem| {
+                pods.iter()
+                    .skip(1)
+                    .all(|(pod, _)| derive_workload_stem(&pod.name).as_ref() == Some(stem))
+            })
+            .unwrap_or_else(|| controller.name.clone());
         let full_stem = format!("{ns}/{stem}");
         let mut profiles: Vec<PodProfile> = Vec::with_capacity(pods.len());
-        for (nid, uid, pname, pns, wstem) in pods {
+        for (pod, _) in pods {
             profiles.push(load_pod_profile(
-                db, &nid, &uid, &pname, &pns, &wstem, &pod_ips,
+                db,
+                &pod.node_id,
+                &pod.uid,
+                &pod.name,
+                &pod_ips,
             )?);
         }
         profiles.sort_by(|a, b| {
@@ -993,8 +1129,6 @@ fn load_pod_profile(
     node_id: &str,
     pod_uid: &str,
     pod_name: &str,
-    pod_namespace: &str,
-    workload_stem: &str,
     pod_ips: &BTreeMap<String, Option<NetworkPeer>>,
 ) -> Result<PodProfile> {
     let mut score = 0usize;
@@ -1190,8 +1324,6 @@ fn load_pod_profile(
         node_id: node_id.to_string(),
         pod_uid: pod_uid.to_string(),
         pod_name: pod_name.to_string(),
-        pod_namespace: pod_namespace.to_string(),
-        workload_stem: workload_stem.to_string(),
         anomaly_score: score,
         procs,
         drifts,
@@ -1206,7 +1338,329 @@ fn load_pod_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob_store::SCHEMA_V13;
+    use crate::blob_store::{BlobWriter, SCHEMA_V13};
+
+    fn controller(uid: &str, name: &str, kind: &str) -> Value {
+        json!({"apiVersion": "apps/v1", "kind": kind, "name": name,
+               "uid": uid, "controller": true})
+    }
+
+    fn pod_object(uid: &str, name: &str, namespace: &str, owners: Value) -> Value {
+        json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
+            "uid": uid, "name": name, "namespace": namespace, "ownerReferences": owners
+        }})
+    }
+
+    fn store_pod_evidence(
+        db: &Connection,
+        node: &str,
+        artifact_kind: &str,
+        artifact_uid: &str,
+        pod: &Value,
+    ) {
+        let sha = BlobWriter::new().put_json(db, pod).unwrap();
+        db.execute(
+            "INSERT INTO carved_artifacts(node_id, artifact_kind, pod_uid, content_sha256)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![node, artifact_kind, artifact_uid, &sha[..]],
+        )
+        .unwrap();
+    }
+
+    fn worker_pair() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA_V13).unwrap();
+        db.execute_batch(
+            "INSERT INTO analysis_runs(run_id, schema_version, tool_version, mode, started_at, finished_at, overall_status, view_state)
+             VALUES ('run', 13, '1.0', 'cluster', 't0', 't1', 'complete', 'building');
+             INSERT INTO capture_nodes(node_id, run_id, node_name, boot_id, capture_id, kernel_release, capture_policy, policy_status, overall_status, isf_path)
+             VALUES ('n1', 'run', 'worker-node', 'b1', 'c1', '6.8', 'full', 'ok', 'complete', 'k.isf'),
+                    ('n2', 'run', 'control-node', 'b2', 'c2', '6.8', 'full', 'ok', 'complete', 'k.isf');
+             INSERT INTO pods(node_id, pod_uid, pod_name, pod_namespace, state, confidence) VALUES
+               ('n1', 'uid-a', 'worker-0', 'prod', 'active', 'HIGH'),
+               ('n1', 'uid-b', 'worker-1', 'prod', 'target', 'HIGH');
+             INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, exe_path, pod_uid) VALUES
+               ('n1', 'p1', 'live', 100, 'server', '/app/server', 'uid-a'),
+               ('n1', 'p2', 'live', 200, 'server', '/app/server', 'uid-b'),
+               ('n1', 'p3', 'live', 201, 'replica-mark', '/app/replica-mark', 'uid-b');",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn unrelated_worker_names_do_not_supply_controller_evidence() {
+        let db = worker_pair();
+        assert_eq!(materialize_replica_differences_v13(&db).unwrap(), 0);
+    }
+
+    #[test]
+    fn common_direct_controller_compares_different_names_using_cross_node_evidence() {
+        let db = worker_pair();
+        db.execute_batch(
+            "UPDATE pods SET node_id = 'n2', pod_name = 'ledger' WHERE pod_uid = 'uid-b';
+             UPDATE processes SET node_id = 'n2' WHERE pod_uid = 'uid-b';",
+        )
+        .unwrap();
+        let owner = controller("worker-set", "worker", "StatefulSet");
+        let non_controller = json!({"apiVersion": "batch/v1", "kind": "Job", "name": "job",
+                                    "uid": "job-uid", "controller": false});
+        let a = pod_object("uid-a", "worker-0", "prod", json!([non_controller, owner]));
+        let b = pod_object("uid-b", "ledger", "prod", json!([owner]));
+        store_pod_evidence(&db, "n2", "k8s_pod_json", "uid-a", &a);
+        store_pod_evidence(&db, "n1", "k8s_pod_json", "uid-a", &a);
+        store_pod_evidence(&db, "n1", "cached_pod_status", "uid-b", &b);
+
+        assert_eq!(materialize_replica_differences_v13(&db).unwrap(), 1);
+        let diff: (String, String, String, String, String, String) = db
+            .query_row(
+                "SELECT workload_stem, baseline_node_id, baseline_pod_uid,
+                        candidate_node_id, candidate_pod_uid, summary FROM replica_differences",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            diff,
+            (
+                "prod/worker".into(),
+                "n1".into(),
+                "uid-a".into(),
+                "n2".into(),
+                "uid-b".into(),
+                "candidate_only extra_process replica-mark (pid=201)".into()
+            )
+        );
+    }
+
+    #[test]
+    fn ambiguous_or_unqualified_controller_evidence_does_not_compare_workers() {
+        let owner = controller("worker-set", "worker", "StatefulSet");
+        let other_uid = controller("other-set", "worker", "StatefulSet");
+        let other_kind = controller("worker-set", "worker", "DaemonSet");
+        let other_name = controller("worker-set", "other", "StatefulSet");
+        let custom_owner = json!({"apiVersion": "example.com/v1", "kind": "StatefulSet",
+                                  "controller": true, "uid": "worker-set", "name": "worker"});
+        let node_owner = json!({"apiVersion": "v1", "kind": "Node", "controller": true,
+                                "uid": "worker-set", "name": "worker"});
+        let unchecked_owner = json!({"apiVersion": "apps/v1", "kind": "StatefulSet",
+                                     "uid": "worker-set", "name": "worker"});
+        let fake_flag = json!({"apiVersion": "apps/v1", "kind": "StatefulSet", "controller": "true",
+                               "uid": "worker-set", "name": "worker"});
+        for (case, owners) in [
+            ("different UID", json!([other_uid])),
+            ("different kind", json!([other_kind])),
+            ("different name", json!([other_name])),
+            ("custom StatefulSet", json!([custom_owner])),
+            ("Node controller", json!([node_owner])),
+            ("missing controller flag", json!([unchecked_owner])),
+            ("non-boolean controller flag", json!([fake_flag])),
+            (
+                "two controller references with the same UID",
+                json!([owner, owner]),
+            ),
+            (
+                "two controller references with different UIDs",
+                json!([owner, other_uid]),
+            ),
+        ] {
+            let db = worker_pair();
+            let a = pod_object("uid-a", "worker-0", "prod", json!([owner]));
+            let b = pod_object("uid-b", "worker-1", "prod", owners);
+            store_pod_evidence(&db, "n1", "k8s_pod_json", "uid-a", &a);
+            store_pod_evidence(&db, "n1", "k8s_pod_json", "uid-b", &b);
+            assert_eq!(
+                materialize_replica_differences_v13(&db).unwrap(),
+                0,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_observation_can_invalidate_otherwise_matching_controller_evidence() {
+        let owner = controller("worker-set", "worker", "StatefulSet");
+        let a = pod_object("uid-a", "worker-0", "prod", json!([owner]));
+        let b = pod_object("uid-b", "worker-1", "prod", json!([owner]));
+        let changed = controller("other-set", "worker", "StatefulSet");
+        for (case, conflict) in [
+            (
+                "other controller UID",
+                pod_object("uid-b", "worker-1", "prod", json!([changed])),
+            ),
+            (
+                "no controller",
+                pod_object("uid-b", "worker-1", "prod", json!([])),
+            ),
+            (
+                "different namespace",
+                pod_object("uid-b", "worker-1", "stage", json!([owner])),
+            ),
+            (
+                "different name",
+                pod_object("uid-b", "other", "prod", json!([owner])),
+            ),
+        ] {
+            let db = worker_pair();
+            store_pod_evidence(&db, "n1", "k8s_pod_json", "uid-a", &a);
+            store_pod_evidence(&db, "n1", "k8s_pod_json", "uid-b", &b);
+            store_pod_evidence(&db, "n2", "cached_pod_status", "uid-b", &conflict);
+            assert_eq!(
+                materialize_replica_differences_v13(&db).unwrap(),
+                0,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn controller_uid_in_two_namespaces_invalidates_only_that_controller() {
+        let db = worker_pair();
+        db.execute_batch(
+            "INSERT INTO pods(node_id, pod_uid, pod_name, pod_namespace, state, confidence) VALUES
+               ('n2', 'uid-c', 'worker-1', 'stage', 'active', 'HIGH'),
+               ('n2', 'uid-d', 'queue-0', 'prod', 'active', 'HIGH'),
+               ('n2', 'uid-e', 'queue-1', 'prod', 'active', 'HIGH');
+             INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, exe_path, pod_uid) VALUES
+               ('n2', 'p4', 'live', 300, 'server', '/app/server', 'uid-c'),
+               ('n2', 'p5', 'live', 400, 'queue', '/app/queue', 'uid-d'),
+               ('n2', 'p6', 'live', 500, 'queue', '/app/queue', 'uid-e'),
+               ('n2', 'p7', 'live', 501, 'queue-mark', '/app/queue-mark', 'uid-e');",
+        )
+        .unwrap();
+        let workers = controller("worker-set", "worker", "StatefulSet");
+        let queues = controller("queue-set", "queue", "StatefulSet");
+        for (node, uid, name, namespace, owner) in [
+            ("n1", "uid-a", "worker-0", "prod", &workers),
+            ("n1", "uid-b", "worker-1", "prod", &workers),
+            ("n2", "uid-c", "worker-1", "stage", &workers),
+            ("n2", "uid-d", "queue-0", "prod", &queues),
+            ("n2", "uid-e", "queue-1", "prod", &queues),
+        ] {
+            let pod = pod_object(uid, name, namespace, json!([owner]));
+            store_pod_evidence(&db, node, "k8s_pod_json", uid, &pod);
+        }
+
+        assert_eq!(materialize_replica_differences_v13(&db).unwrap(), 1);
+        let pair: (String, String) = db
+            .query_row(
+                "SELECT baseline_pod_uid, candidate_pod_uid FROM replica_differences",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pair, ("uid-d".into(), "uid-e".into()));
+    }
+
+    #[test]
+    fn controller_evidence_must_match_the_pod_and_both_pods_must_be_live() {
+        let owner = controller("worker-set", "worker", "StatefulSet");
+        let a = pod_object("uid-a", "worker-0", "prod", json!([owner]));
+        let b = pod_object("uid-b", "worker-1", "prod", json!([owner]));
+        let mut wrong_type = b.clone();
+        wrong_type["apiVersion"] = json!("example.com/v1");
+        let mut wrong_kind = b.clone();
+        wrong_kind["kind"] = json!("Job");
+        for (case, pod, update) in [
+            (
+                "mismatched blob UID",
+                pod_object("uid-other", "worker-1", "prod", json!([owner])),
+                None,
+            ),
+            (
+                "mismatched blob name",
+                pod_object("uid-b", "other", "prod", json!([owner])),
+                None,
+            ),
+            (
+                "mismatched blob namespace",
+                pod_object("uid-b", "worker-1", "stage", json!([owner])),
+                None,
+            ),
+            ("other API version", wrong_type, None),
+            ("other object kind", wrong_kind, None),
+            (
+                "same controller UID across namespaces",
+                pod_object("uid-b", "worker-1", "stage", json!([owner])),
+                Some("pod_namespace = 'stage'"),
+            ),
+            ("historical pod", b, Some("state = 'dead'")),
+        ] {
+            let db = worker_pair();
+            if let Some(update) = update {
+                db.execute(
+                    &format!("UPDATE pods SET {update} WHERE pod_uid = 'uid-b'"),
+                    [],
+                )
+                .unwrap();
+            }
+            store_pod_evidence(&db, "n1", "k8s_pod_json", "uid-a", &a);
+            store_pod_evidence(&db, "n1", "k8s_pod_json", "uid-b", &pod);
+            assert_eq!(
+                materialize_replica_differences_v13(&db).unwrap(),
+                0,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_observations_of_one_uid_on_multiple_nodes_are_not_replicas() {
+        let db = worker_pair();
+        db.execute_batch(
+            "DELETE FROM pods WHERE pod_uid = 'uid-a';
+             INSERT INTO pods(node_id, pod_uid, pod_name, pod_namespace, state, confidence)
+             VALUES ('n2', 'uid-b', 'worker-1', 'prod', 'active', 'HIGH');
+             UPDATE processes SET node_id = 'n2', pod_uid = 'uid-b' WHERE process_key = 'p1';",
+        )
+        .unwrap();
+        let owner = controller("worker-set", "worker", "StatefulSet");
+        let b = pod_object("uid-b", "worker-1", "prod", json!([owner]));
+        store_pod_evidence(&db, "n1", "k8s_pod_json", "uid-b", &b);
+        store_pod_evidence(&db, "n2", "k8s_pod_json", "uid-b", &b);
+        assert_eq!(materialize_replica_differences_v13(&db).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_dump_target_with_only_historical_core_processes_is_not_a_live_replica() {
+        let db = worker_pair();
+        db.execute(
+            "UPDATE processes SET lifecycle = 'core_only' WHERE pod_uid = 'uid-b'",
+            [],
+        )
+        .unwrap();
+        let owner = controller("worker-set", "worker", "StatefulSet");
+        let a = pod_object("uid-a", "worker-0", "prod", json!([owner]));
+        let b = pod_object("uid-b", "worker-1", "prod", json!([owner]));
+        store_pod_evidence(&db, "n1", "k8s_pod_json", "uid-a", &a);
+        store_pod_evidence(&db, "n1", "k8s_pod_json", "uid-b", &b);
+        assert_eq!(materialize_replica_differences_v13(&db).unwrap(), 0);
+    }
+
+    #[test]
+    fn replaced_instances_with_one_namespace_and_name_are_not_live_replicas() {
+        let db = worker_pair();
+        db.execute_batch(
+            "UPDATE pods SET node_id = 'n2', pod_name = 'worker-0' WHERE pod_uid = 'uid-b';
+             UPDATE processes SET node_id = 'n2' WHERE pod_uid = 'uid-b';",
+        )
+        .unwrap();
+        let owner = controller("worker-set", "worker", "StatefulSet");
+        let old = pod_object("uid-a", "worker-0", "prod", json!([owner]));
+        let new = pod_object("uid-b", "worker-0", "prod", json!([owner]));
+        store_pod_evidence(&db, "n1", "k8s_pod_json", "uid-a", &old);
+        store_pod_evidence(&db, "n2", "k8s_pod_json", "uid-b", &new);
+        assert_eq!(materialize_replica_differences_v13(&db).unwrap(), 0);
+    }
 
     #[test]
     fn workload_stem_strips_deployment_and_statefulset_suffixes() {
@@ -1228,8 +1682,8 @@ mod tests {
              INSERT INTO capture_nodes(node_id, run_id, node_name, boot_id, capture_id, kernel_release, capture_policy, policy_status, overall_status, isf_path)
              VALUES ('n1', 'r1', 'node1', 'b1', 'c1', '6.8', 'full', 'ok', 'complete', 'k.isf');
              INSERT INTO pods(node_id, pod_uid, pod_name, pod_namespace, state, confidence) VALUES
-               ('n1', 'uid-clean', 'api-7c9f8b7d6-aaaa1', 'prod', 'running', 'HIGH'),
-               ('n1', 'uid-dirty', 'api-7c9f8b7d6-bbbb2', 'prod', 'running', 'HIGH');
+               ('n1', 'uid-clean', 'api-7c9f8b7d6-aaaa1', 'prod', 'active', 'HIGH'),
+               ('n1', 'uid-dirty', 'api-7c9f8b7d6-bbbb2', 'prod', 'active', 'HIGH');
              INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, exe_path, pod_uid, pod_name, pod_namespace) VALUES
                ('n1', 'p1', 'live', 100, 'server', '/app/server', 'uid-clean', 'api-7c9f8b7d6-aaaa1', 'prod'),
                ('n1', 'p2', 'live', 200, 'server', '/app/server', 'uid-dirty', 'api-7c9f8b7d6-bbbb2', 'prod'),
@@ -1238,6 +1692,15 @@ mod tests {
              VALUES ('d1', 'n1', 'uid-dirty', 'memfd_fileless', 'kernel_vma', '/memfd:payload');",
         )
         .unwrap();
+
+        let owner = controller("api-rs", "api-7c9f8b7d6", "ReplicaSet");
+        for (uid, name) in [
+            ("uid-clean", "api-7c9f8b7d6-aaaa1"),
+            ("uid-dirty", "api-7c9f8b7d6-bbbb2"),
+        ] {
+            let pod = pod_object(uid, name, "prod", json!([owner]));
+            store_pod_evidence(&db, "n1", "k8s_pod_json", uid, &pod);
+        }
 
         let n = materialize_replica_differences_v13(&db).unwrap();
         assert!(n >= 2);
@@ -1263,11 +1726,11 @@ mod tests {
              VALUES ('app', 'run', 'app', 'b1', 'c1', '6.8', 'full', 'ok', 'complete', 'k.isf'),
                     ('db', 'run', 'db', 'b2', 'c2', '6.8', 'full', 'ok', 'complete', 'k.isf');
              INSERT INTO pods(node_id, pod_uid, pod_name, pod_namespace, pod_ip, state, confidence) VALUES
-               ('app', 'web-a', 'web-abcdef-aaaaa', 'prod', '10.244.0.2', 'running', 'HIGH'),
-               ('app', 'web-b', 'web-abcdef-bbbbb', 'prod', '10.244.0.3', 'running', 'HIGH'),
-               ('db', 'database', 'database-0', 'prod', '10.244.1.5', 'running', 'HIGH'),
-               ('db', 'database-v6', 'db-v6', 'prod', 'fd00::5', 'running', 'HIGH'),
-               ('db', 'cache', 'cache-0', 'prod', '10.244.1.6', 'running', 'HIGH'),
+               ('app', 'web-a', 'web-abcdef-aaaaa', 'prod', '10.244.0.2', 'active', 'HIGH'),
+               ('app', 'web-b', 'web-abcdef-bbbbb', 'prod', '10.244.0.3', 'active', 'HIGH'),
+               ('db', 'database', 'database-0', 'prod', '10.244.1.5', 'active', 'HIGH'),
+               ('db', 'database-v6', 'db-v6', 'prod', 'fd00::5', 'active', 'HIGH'),
+               ('db', 'cache', 'cache-0', 'prod', '10.244.1.6', 'active', 'HIGH'),
                ('db', 'other', 'other-0', 'prod', '10.244.1.6', 'dead', 'HIGH');
              INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, exe_path, pod_uid) VALUES
                ('app', 'p1', 'live', 100, 'server', '/app/server', 'web-a'),
@@ -1298,6 +1761,12 @@ mod tests {
                     ('v6-relation', 'conntrack_dnat', 'tier1', 'app', 'web-b', 'fd00::3:41200',
                      'db', 'database-v6', '[fd00::5]:8443', 'fd01::15:443', 'TCP', 'HIGH');",
         ).unwrap();
+
+        let owner = controller("web-rs", "web-abcdef", "ReplicaSet");
+        for (uid, name) in [("web-a", "web-abcdef-aaaaa"), ("web-b", "web-abcdef-bbbbb")] {
+            let pod = pod_object(uid, name, "prod", json!([owner]));
+            store_pod_evidence(&db, "db", "k8s_pod_json", uid, &pod);
+        }
 
         crate::writer::finalize_v13_database(
             &db,

@@ -2059,6 +2059,33 @@ fn overlay_lowerdir_image_binary_does_not_trigger_writable_drift_or_false_replic
             path: format!("/var/log/pods/{ns}_{name}_{uid}"),
         });
     }
+    for (uid, name) in [
+        (pod_a_uid, "kube-proxy-kt7ht"),
+        (pod_b_uid, "kube-proxy-sc9mp"),
+    ] {
+        let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
+            "uid": uid, "namespace": "kube-system", "name": name,
+            "ownerReferences": [{"apiVersion": "apps/v1", "kind": "DaemonSet", "name": "kube-proxy",
+                                 "uid": "8d794f8a-dcb1-4ed4-9c6a-de35a420b9bf", "controller": true}]
+        }});
+        report
+            .carved_artifacts
+            .push(kkrow_kernel::carve::CarvedForensicArtifact {
+                artifact_kind: "k8s_pod_json".into(),
+                source: "kernel_page_residual".into(),
+                host_pid: None,
+                comm: None,
+                pod_uid: Some(uid.into()),
+                pod_namespace: Some("kube-system".into()),
+                pod_name: Some(name.into()),
+                container_id: None,
+                container_name: None,
+                reason: None,
+                observed_utc: None,
+                summary: format!("Pod kube-system/{name}"),
+                raw_json: Some(pod.to_string()),
+            });
+    }
 
     // Two live kube-proxy DaemonSet replicas; only pod B has a mapped exe_inode_addr matching
     // the ext4 lowerdir inode (reproducing the asymmetric per-node VMA coverage).
@@ -2079,6 +2106,15 @@ fn overlay_lowerdir_image_binary_does_not_trigger_writable_drift_or_false_replic
         comm: "kube-proxy".into(),
         exe_path: Some("/usr/local/bin/kube-proxy".into()),
         exe_inode_addr: Some(lower_inode.into()),
+        pod_uid: Some(pod_b_uid.into()),
+        ..Default::default()
+    });
+    report.processes.push(ProcessRecord {
+        process_key: "2237:210".into(),
+        host_pid: 2237,
+        host_tgid: 2237,
+        comm: "replica-mark".into(),
+        exe_path: Some("/usr/local/bin/replica-mark".into()),
         pod_uid: Some(pod_b_uid.into()),
         ..Default::default()
     });
@@ -2182,8 +2218,13 @@ fn overlay_lowerdir_image_binary_does_not_trigger_writable_drift_or_false_replic
         .replica_differences(&QueryFilter::default(), None, None, None)
         .unwrap()
         .items;
-    assert!(
-        diffs.is_empty(),
-        "unmodified kube-proxy lowerdir binary must not produce replica_differences; got: {diffs:?}"
+    assert_eq!(
+        diffs.len(),
+        1,
+        "expected only the marked process difference: {diffs:?}"
     );
+    assert_eq!(diffs[0].diff_category, "process");
+    assert_eq!(diffs[0].baseline_pod_uid, pod_a_uid);
+    assert_eq!(diffs[0].candidate_pod_uid, pod_b_uid);
+    assert_eq!(diffs[0].detail_json["comm"], "replica-mark");
 }
