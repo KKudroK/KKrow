@@ -217,6 +217,7 @@ class ReactLoop:
 
     def _situation(self) -> str:
         from . import subject
+        from .memo import _STATUS
         state = self.agent.state
         run_id = state.get("run_id")
         runs = {row.get("run_id"): row.get("status") for row in ((state.get("catalog") or {}).get("runs") or [])
@@ -224,7 +225,7 @@ class ReactLoop:
         focus = state.get("focus") or {}
         lines = ["[현재 선택] case={} run={}{} pod={}".format(
             safe_text(state.get("case_id") or "없음"), safe_text(run_id or "없음"),
-            f"({safe_text(runs[run_id])})" if run_id in runs and runs[run_id] else "",
+            f"({safe_text(_STATUS.get(runs[run_id], runs[run_id]))})" if run_id in runs and runs[run_id] else "",
             safe_text(focus.get("pod_label") or "없음"))]
         if current := subject.current(state):
             lines.append("[현재 조사 대상] " + subject.describe(current))
