@@ -129,6 +129,12 @@ impl Dashboard {
         if let Some(name) = &event.scope.node {
             let node = self.nodes.entry(name.clone()).or_default();
             if let Some(target) = &event.scope.target_id {
+                // Only display selected Pod targets in the analyze dashboard; host-only
+                // daemons (e.g., kernel-resident containerd without a Pod) stay internal
+                // to node analysis and never appear as "Pod unassigned".
+                if event.scope.pod_uid.is_none() && event.scope.pod.is_none() {
+                    return;
+                }
                 let process = node.processes.entry(target.clone()).or_default();
                 // Preserve identified runtime while later non-runtime events arrive.
                 let mut scope = event.scope.clone();
@@ -694,5 +700,49 @@ mod tests {
         assert!(plain.contains("Step 3/4: Linking nodes"));
         assert!(plain.contains("Step 4/4: Finalizing results"));
         assert!(!plain.contains("View "));
+    }
+
+    #[test]
+    fn ignores_host_only_targets_without_pod_attribution() {
+        let mut d = Dashboard::default();
+        d.receive(
+            &event(1, "cm-prod-cp-01", None, "kernel analysis", "complete"),
+            100.0,
+        );
+        d.receive(
+            &ProgressEvent {
+                id: 2,
+                scope: Scope {
+                    node: Some("cm-prod-cp-01".into()),
+                    target_id: Some("daemon:containerd:1269".into()),
+                    pid: Some(1269),
+                    pod: None,
+                    pod_uid: None,
+                    process: Some("containerd".into()),
+                    runtime: Some("native".into()),
+                    runtime_version: None,
+                },
+                engine: "runtime".into(),
+                stage: "native analysis".into(),
+                status: "complete".into(),
+                elapsed_ms: 100.0,
+            },
+            200.0,
+        );
+        d.receive(
+            &event(3, "cm-prod-node-a", None, "kernel analysis", "complete"),
+            100.0,
+        );
+        d.receive(
+            &event(4, "cm-prod-node-a", Some("42:1"), "go analysis", "complete"),
+            200.0,
+        );
+        let plain = crate::render::strip_ansi(&d.render(500.0, false).join("\n"));
+        assert!(plain.contains("Node cm-prod-cp-01"));
+        assert!(plain.contains("Node cm-prod-node-a"));
+        assert!(plain.contains("2 nodes · 1 Pods · 1 processes"));
+        assert!(!plain.contains("unassigned"));
+        assert!(!plain.contains("containerd"));
+        assert!(plain.contains("Pod web  (1 processes)"));
     }
 }
