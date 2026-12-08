@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use crate::blob_store::{deterministic_capture_id, init_v13_database, BlobWriter, SCHEMA_VERSION};
 use crate::net::{
@@ -445,83 +445,187 @@ pub fn analyze_and_write_cluster_with_progress(
 
     let mut node_summaries: Vec<NodeRunSummary> = Vec::with_capacity(node_plans.len());
     let mut overall_partial = false;
-    let cap = std::env::var("KKROW_NODE_BATCH_SIZE")
+    let explicit_cap = std::env::var("KKROW_NODE_BATCH_SIZE")
         .or_else(|_| std::env::var("RRUDROK_NODE_BATCH_SIZE"))
         .ok()
         .map(|v| v.parse::<std::num::NonZeroUsize>())
         .transpose()
         .context("KKROW_NODE_BATCH_SIZE must be a positive integer")?
-        .map_or(usize::MAX, |n| n.get());
-    let mut offset = 0;
-    while offset < node_plans.len() {
-        let count = node_batch_size(available_memory(), (node_plans.len() - offset).min(cap));
-        let end = offset + count;
-        let analyzed_nodes = node_plans[offset..end]
-            .par_iter()
-            .zip(preloaded_isfs[offset..end].par_iter())
-            .map(|((slug, spec), isf)| {
-                analyze_node_in_memory(slug.clone(), spec, isf.clone(), &progress.for_node(slug))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for node in analyzed_nodes {
-            let wp = WriteParams {
-                out_dir,
-                run_id: &cluster_run_id,
-                kernel_report: &node.kernel_report,
-                isf_path: &node.isf_path,
-                pod_manifests: &node.manifests,
-                pod_targets: &node.pod_targets,
-                pod_core_dirs: &node.pod_core_dirs,
-                runtime_results: &node.runtime_results,
-                verify_hashes: node.verify_hashes,
-                started_at: &node.started_at,
-                finished_at: &node.finished_at,
-            };
-            let tx = conn.transaction()?;
-            let outcome = ingest_node_into_v13(
-                &tx,
-                &mut blobs,
-                &wp,
-                &node.node_id,
-                node.skip_aead_core_scan,
-                &node.snapshot_pod_ips,
-                &progress.for_node(&node.node_id),
-            )?;
-            tx.commit()?;
-            // Release each node's in-memory buffers right after its commit without contending on
-            // the process heap lock during SQLite ingestion.
-            drop(node);
-            if outcome.overall_status != "complete" {
-                overall_partial = true;
-            }
-            node_summaries.push(NodeRunSummary {
-                node_id: outcome.node_id,
-                node_name: outcome.node_name,
-                boot_id: outcome.boot_id,
-                kernel_release: outcome.kernel_release,
-                capture_policy: outcome.capture_policy,
-                overall_status: outcome.overall_status,
-                sub_output_dir: String::new(),
-                cross_node_link_count: 0,
-                isolation_status: outcome.isolation_status,
-            });
+        .map(|n| n.get());
+
+    struct PipelineState {
+        next_idx: usize,
+        permits: usize,
+        aborted: bool,
+    }
+    struct Permit<'a>(&'a (Mutex<PipelineState>, Condvar));
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            let mut guard = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.permits += 1;
+            self.0 .1.notify_one();
         }
-        offset = end;
     }
 
-    let summary = correlate_and_finalize_cluster(
-        &mut conn,
-        &mut blobs,
-        out_dir,
-        &cluster_run_id,
-        if overall_partial {
-            "partial"
-        } else {
-            "complete"
-        },
-        node_summaries,
-        progress,
-    )?;
+    let max_in_flight = pipeline_concurrency(available_memory(), node_plans.len(), explicit_cap);
+    let sync = (
+        Mutex::new(PipelineState {
+            next_idx: 0,
+            permits: max_in_flight,
+            aborted: false,
+        }),
+        Condvar::new(),
+    );
+    let summary = std::thread::scope(|scope| -> Result<ClusterWriteSummary> {
+        let (ready_tx, ready_rx) = mpsc::channel::<(usize, Result<AnalyzedNode>, Permit<'_>)>();
+        let (drop_tx, drop_rx) = mpsc::channel::<(AnalyzedNode, Permit<'_>)>();
+
+        // Free each committed node on a single background thread so large heap teardowns
+        // overlap with the next node's SQLite ingestion or finalization, while keeping the
+        // node's memory permit held until teardown completes.
+        scope.spawn(move || {
+            for (node, permit) in drop_rx {
+                drop(node);
+                drop(permit);
+            }
+        });
+
+        for _ in 0..max_in_flight {
+            let tx = ready_tx.clone();
+            let plans = &node_plans;
+            let isfs = &preloaded_isfs;
+            let sync = &sync;
+            scope.spawn(move || loop {
+                let (idx, permit) = {
+                    let mut guard = sync.0.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if guard.aborted || guard.next_idx >= plans.len() {
+                            return;
+                        }
+                        if guard.permits > 0 {
+                            guard.permits -= 1;
+                            let idx = guard.next_idx;
+                            guard.next_idx += 1;
+                            break (idx, Permit(sync));
+                        }
+                        guard = sync.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let (slug, spec) = &plans[idx];
+                let res = analyze_node_in_memory(
+                    slug.clone(),
+                    spec,
+                    isfs[idx].clone(),
+                    &progress.for_node(slug),
+                );
+                if res.is_err() {
+                    let mut guard = sync.0.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.aborted = true;
+                    sync.1.notify_all();
+                }
+                if tx.send((idx, res, permit)).is_err() {
+                    return;
+                }
+            });
+        }
+        drop(ready_tx);
+
+        let mut pending: BTreeMap<usize, (AnalyzedNode, Permit<'_>)> = BTreeMap::new();
+        let mut next_commit = 0usize;
+        let mut ingest_res: Result<()> = Ok(());
+        while next_commit < node_plans.len() {
+            if let Some((node, permit)) = pending.remove(&next_commit) {
+                let wp = WriteParams {
+                    out_dir,
+                    run_id: &cluster_run_id,
+                    kernel_report: &node.kernel_report,
+                    isf_path: &node.isf_path,
+                    pod_manifests: &node.manifests,
+                    pod_targets: &node.pod_targets,
+                    pod_core_dirs: &node.pod_core_dirs,
+                    runtime_results: &node.runtime_results,
+                    verify_hashes: node.verify_hashes,
+                    started_at: &node.started_at,
+                    finished_at: &node.finished_at,
+                };
+                let commit_step = (|| -> Result<crate::writer::NodeIngestOutcome> {
+                    let tx = conn.transaction()?;
+                    let outcome = ingest_node_into_v13(
+                        &tx,
+                        &mut blobs,
+                        &wp,
+                        &node.node_id,
+                        node.skip_aead_core_scan,
+                        &node.snapshot_pod_ips,
+                        &progress.for_node(&node.node_id),
+                    )?;
+                    tx.commit()?;
+                    Ok(outcome)
+                })();
+                match commit_step {
+                    Ok(outcome) => {
+                        let _ = drop_tx.send((node, permit));
+                        if outcome.overall_status != "complete" {
+                            overall_partial = true;
+                        }
+                        node_summaries.push(NodeRunSummary {
+                            node_id: outcome.node_id,
+                            node_name: outcome.node_name,
+                            boot_id: outcome.boot_id,
+                            kernel_release: outcome.kernel_release,
+                            capture_policy: outcome.capture_policy,
+                            overall_status: outcome.overall_status,
+                            sub_output_dir: String::new(),
+                            cross_node_link_count: 0,
+                            isolation_status: outcome.isolation_status,
+                        });
+                        next_commit += 1;
+                        continue;
+                    }
+                    Err(err) => {
+                        drop(node);
+                        drop(permit);
+                        ingest_res = Err(err);
+                        break;
+                    }
+                }
+            }
+            match ready_rx.recv() {
+                Ok((idx, Ok(node), permit)) => {
+                    pending.insert(idx, (node, permit));
+                }
+                Ok((_idx, Err(err), permit)) => {
+                    drop(permit);
+                    ingest_res = Err(err);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if ingest_res.is_err() {
+            let mut guard = sync.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.aborted = true;
+            sync.1.notify_all();
+        }
+        drop(pending);
+        drop(ready_rx);
+        drop(drop_tx);
+        ingest_res?;
+
+        correlate_and_finalize_cluster(
+            &mut conn,
+            &mut blobs,
+            out_dir,
+            &cluster_run_id,
+            if overall_partial {
+                "partial"
+            } else {
+                "complete"
+            },
+            node_summaries,
+            progress,
+        )
+    })?;
     drop(conn);
     fs::rename(&db_path, out_dir.join("analysis.db"))
         .context("Failed to publish completed analysis.db")?;
@@ -535,6 +639,28 @@ fn node_batch_size(available: Option<u64>, remaining: usize) -> usize {
     available.map_or(remaining, |bytes| {
         remaining.min((bytes.saturating_sub(2 * GIB) / (2 * GIB)).max(1) as usize)
     })
+}
+
+/// Cap default pipelined in-flight nodes so overlapping analysis, SQLite ingestion, and
+/// asynchronous teardown stay within physical RAM without triggering OS swap/compression.
+fn pipeline_concurrency(
+    available: Option<u64>,
+    remaining: usize,
+    explicit_cap: Option<usize>,
+) -> usize {
+    const GIB: u64 = 1 << 30;
+    if remaining == 0 {
+        return 0;
+    }
+    if let Some(cap) = explicit_cap {
+        return node_batch_size(available, remaining.min(cap)).max(1);
+    }
+    let mem_cap = node_batch_size(available, remaining);
+    let soft_cap = match available {
+        Some(bytes) if bytes >= 24 * GIB => 3,
+        _ => 2,
+    };
+    mem_cap.min(soft_cap).max(1)
 }
 
 #[cfg(windows)]
@@ -2296,7 +2422,7 @@ fn analyze_host_daemons(
 
 #[cfg(test)]
 mod memory_tests {
-    use super::node_batch_size;
+    use super::{node_batch_size, pipeline_concurrency};
 
     #[test]
     fn limits_parallel_nodes_without_stalling_the_last_node() {
@@ -2305,5 +2431,15 @@ mod memory_tests {
         assert_eq!(node_batch_size(Some(6 * GIB), 4), 2);
         assert_eq!(node_batch_size(Some(32 * GIB), 1), 1);
         assert_eq!(node_batch_size(None, 4), 4);
+    }
+
+    #[test]
+    fn caps_default_pipeline_concurrency_to_avoid_swap_thrashing() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(pipeline_concurrency(Some(3 * GIB), 4, None), 1);
+        assert_eq!(pipeline_concurrency(Some(12 * GIB), 4, None), 2);
+        assert_eq!(pipeline_concurrency(Some(32 * GIB), 4, None), 3);
+        assert_eq!(pipeline_concurrency(Some(12 * GIB), 4, Some(1)), 1);
+        assert_eq!(pipeline_concurrency(Some(12 * GIB), 4, Some(4)), 4);
     }
 }

@@ -53,6 +53,17 @@ impl StructuredCliError {
             hint,
         })
     }
+
+    pub fn catalog_not_found(path: &std::path::Path) -> anyhow::Error {
+        let display = workspace::clean_display_path(path);
+        anyhow::Error::new(Self {
+            code: "catalog_not_found",
+            message: format!("No analysis result at {display} (missing analysis.db)"),
+            hint: Some(
+                "Check the -o path, run `kkrow use <DIR>`, or run `kkrow analyze` first.".into(),
+            ),
+        })
+    }
 }
 
 #[derive(Args)]
@@ -857,6 +868,9 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
     }
 
     let resolved_out = workspace::resolve_output(cmd.out.as_deref())?;
+    if !resolved_out.is_file() && !resolved_out.join("analysis.db").exists() {
+        return Err(StructuredCliError::catalog_not_found(&resolved_out));
+    }
     let reader = AnalysisReader::open(&resolved_out)?;
     let filter = build_filter(cmd, json_out);
 

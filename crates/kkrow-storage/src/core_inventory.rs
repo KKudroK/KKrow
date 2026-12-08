@@ -2,11 +2,14 @@
 //! Streams PT_LOAD extents into `memory_regions`/`memory_extents`/`content_blobs`,
 //! manifest gaps into `memory_gaps`, and PT_NOTE records into `elf_notes`/`elf_threads`/`elf_file_mappings`.
 
-use crate::blob_store::{addr_to_blob, split_zero_pages, BlobWriter};
+use crate::blob_store::{
+    addr_to_blob, pack_with_hash_if_new, split_zero_pages, BlobWriter, PackedBlob,
+};
 use anyhow::{ensure, Context, Result};
 use kkrow_core::elf_core::{
     normalize_file_byte_ranges, FileByteRange, ManifestMemoryGap, MappingInfo, PodTarget,
 };
+use rayon::prelude::*;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::fs::File;
@@ -267,9 +270,100 @@ pub(crate) fn store_core_v13(
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
 
+    const PACK_BATCH: usize = 64;
+
+    enum CoreExtentPlan {
+        Direct {
+            region_idx: i64,
+            offset: i64,
+            len: i64,
+            status: &'static str,
+            source_offset: Option<i64>,
+        },
+        Stored {
+            region_idx: i64,
+            offset: i64,
+            len: i64,
+            source_offset: i64,
+            bytes: Vec<u8>,
+        },
+    }
+
+    let flush_plans = |plans: &mut Vec<CoreExtentPlan>,
+                       blobs: &mut BlobWriter,
+                       ins_extent: &mut rusqlite::CachedStatement<'_>|
+     -> Result<()> {
+        if plans.is_empty() {
+            return Ok(());
+        }
+        let seen = blobs.seen();
+        let stored_slices: Vec<&[u8]> = plans
+            .iter()
+            .filter_map(|p| match p {
+                CoreExtentPlan::Stored { bytes, .. } => Some(bytes.as_slice()),
+                CoreExtentPlan::Direct { .. } => None,
+            })
+            .collect();
+        let packed: Vec<PackedBlob> = stored_slices
+            .par_iter()
+            .map(|s| pack_with_hash_if_new(s, seen))
+            .collect();
+        let mut packed_iter = packed.into_iter();
+        for plan in plans.drain(..) {
+            match plan {
+                CoreExtentPlan::Direct {
+                    region_idx,
+                    offset,
+                    len,
+                    status,
+                    source_offset,
+                } => {
+                    ins_extent.execute(params![
+                        node_id,
+                        input_id,
+                        region_idx,
+                        offset,
+                        len,
+                        status,
+                        source_offset,
+                        Option::<&[u8]>::None,
+                    ])?;
+                }
+                CoreExtentPlan::Stored {
+                    region_idx,
+                    offset,
+                    len,
+                    source_offset,
+                    bytes,
+                } => {
+                    let (hash, packed_opt) =
+                        packed_iter.next().expect("packed count matches stored");
+                    let sha = if let Some((enc, data)) = packed_opt {
+                        blobs.put_prepacked(db, hash, enc, bytes.len(), &data)?
+                    } else {
+                        hash
+                    };
+                    ins_extent.execute(params![
+                        node_id,
+                        input_id,
+                        region_idx,
+                        offset,
+                        len,
+                        "stored",
+                        source_offset,
+                        &sha[..],
+                    ])?;
+                }
+            }
+        }
+        Ok(())
+    };
+
     let mut covered = Vec::new();
     let mut buffer = vec![0u8; CHUNK];
     let mut max_region_idx = headers.declared;
+    let mut plans: Vec<CoreExtentPlan> = Vec::with_capacity(PACK_BATCH * 2);
+    let mut stored_in_batch = 0usize;
 
     for h in headers.entries.iter().filter(|h| h.kind == 1) {
         let valid = h.filesz <= h.memsz
@@ -335,16 +429,13 @@ pub(crate) fn store_core_v13(
                 Ok(0) => {
                     let rem = file_bytes - cursor;
                     issue.get_or_insert_with(|| "Core ended before the declared file size".into());
-                    ins_extent.execute(params![
-                        node_id,
-                        input_id,
-                        h.index as i64,
-                        cursor as i64,
-                        rem as i64,
-                        "truncated",
-                        offset as i64,
-                        Option::<&[u8]>::None,
-                    ])?;
+                    plans.push(CoreExtentPlan::Direct {
+                        region_idx: h.index as i64,
+                        offset: cursor as i64,
+                        len: rem as i64,
+                        status: "truncated",
+                        source_offset: Some(offset as i64),
+                    });
                     cursor += rem;
                     seek_needed = false;
                 }
@@ -354,28 +445,26 @@ pub(crate) fn store_core_v13(
                         let abs_cursor = cursor + rel_off as u64;
                         let abs_offset = offset + rel_off as u64;
                         if is_zero {
-                            ins_extent.execute(params![
-                                node_id,
-                                input_id,
-                                h.index as i64,
-                                abs_cursor as i64,
-                                run_len as i64,
-                                "zero",
-                                abs_offset as i64,
-                                Option::<&[u8]>::None,
-                            ])?;
+                            plans.push(CoreExtentPlan::Direct {
+                                region_idx: h.index as i64,
+                                offset: abs_cursor as i64,
+                                len: run_len as i64,
+                                status: "zero",
+                                source_offset: Some(abs_offset as i64),
+                            });
                         } else {
-                            let sha = blobs.put_bytes(db, &slice[rel_off..rel_off + run_len])?;
-                            ins_extent.execute(params![
-                                node_id,
-                                input_id,
-                                h.index as i64,
-                                abs_cursor as i64,
-                                run_len as i64,
-                                "stored",
-                                abs_offset as i64,
-                                &sha[..],
-                            ])?;
+                            plans.push(CoreExtentPlan::Stored {
+                                region_idx: h.index as i64,
+                                offset: abs_cursor as i64,
+                                len: run_len as i64,
+                                source_offset: abs_offset as i64,
+                                bytes: slice[rel_off..rel_off + run_len].to_vec(),
+                            });
+                            stored_in_batch += 1;
+                            if stored_in_batch >= PACK_BATCH {
+                                flush_plans(&mut plans, blobs, &mut ins_extent)?;
+                                stored_in_batch = 0;
+                            }
                         }
                     }
                     cursor += got as u64;
@@ -387,49 +476,41 @@ pub(crate) fn store_core_v13(
                         format!("Core read error at file offset {offset}: {err}")
                     });
                     let step = (file_bytes - cursor).min(4096 - offset % 4096);
-                    ins_extent.execute(params![
-                        node_id,
-                        input_id,
-                        h.index as i64,
-                        cursor as i64,
-                        step as i64,
-                        "read_error",
-                        offset as i64,
-                        Option::<&[u8]>::None,
-                    ])?;
+                    plans.push(CoreExtentPlan::Direct {
+                        region_idx: h.index as i64,
+                        offset: cursor as i64,
+                        len: step as i64,
+                        status: "read_error",
+                        source_offset: Some(offset as i64),
+                    });
                     cursor += step;
                     seek_needed = true;
                 }
             }
         }
         if file_bytes < h.filesz {
-            ins_extent.execute(params![
-                node_id,
-                input_id,
-                h.index as i64,
-                file_bytes as i64,
-                (h.filesz - file_bytes) as i64,
-                "truncated",
-                (h.offset + file_bytes) as i64,
-                Option::<&[u8]>::None,
-            ])?;
+            plans.push(CoreExtentPlan::Direct {
+                region_idx: h.index as i64,
+                offset: file_bytes as i64,
+                len: (h.filesz - file_bytes) as i64,
+                status: "truncated",
+                source_offset: Some((h.offset + file_bytes) as i64),
+            });
             issue
                 .get_or_insert_with(|| "PT_LOAD data extends past the end of the Core file".into());
         }
         if h.filesz < h.memsz {
-            ins_extent.execute(params![
-                node_id,
-                input_id,
-                h.index as i64,
-                h.filesz as i64,
-                (h.memsz - h.filesz) as i64,
-                "not_captured",
-                Option::<i64>::None,
-                Option::<&[u8]>::None,
-            ])?;
+            plans.push(CoreExtentPlan::Direct {
+                region_idx: h.index as i64,
+                offset: h.filesz as i64,
+                len: (h.memsz - h.filesz) as i64,
+                status: "not_captured",
+                source_offset: None,
+            });
             issue.get_or_insert_with(|| "PT_LOAD memory has no corresponding file bytes".into());
         }
     }
+    flush_plans(&mut plans, blobs, &mut ins_extent)?;
 
     // Synthesize uncovered manifest gap extents outside PT_LOAD segments.
     let load_ranges = normalize_file_byte_ranges(&covered);

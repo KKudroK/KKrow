@@ -1653,6 +1653,45 @@ fn show_envelopes_pagination_strict_filters_standalone_code_and_terminal_safety(
 }
 
 #[test]
+fn show_missing_catalog_uses_not_found_label_in_text_and_structured_code_in_json() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("no_such_run");
+
+    let text_out = Command::new(bin())
+        .args(["--color", "never", "show", "diff", "-o"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert!(!text_out.status.success());
+    let stderr = String::from_utf8_lossy(&text_out.stderr);
+    assert!(
+        stderr.starts_with("not found: No analysis result at "),
+        "unexpected text stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("error [query_error]"),
+        "missing catalog should not look like a generic query error: {stderr}"
+    );
+    assert!(
+        stderr.contains("hint:"),
+        "missing catalog should show actionable hint: {stderr}"
+    );
+
+    let json_out = Command::new(bin())
+        .args(["--json", "show", "diff", "-o"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert!(!json_out.status.success());
+    let payload: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(payload["error"]["code"], "catalog_not_found");
+    assert!(payload["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("missing analysis.db"));
+}
+
+#[test]
 fn show_layer_never_imports_raw_dump_or_isf_parsers() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let show_rs = fs::read_to_string(manifest_dir.join("src/show.rs")).unwrap();

@@ -243,6 +243,11 @@ pub fn emit_error(json_out: bool, code: &str, message: &str, hint: Option<&str>)
                 "{{\"error\":{{\"code\":\"{code}\",\"message\":\"error\"}}}}"
             ))
         );
+    } else if code == "catalog_not_found" {
+        eprintln!("not found: {message}");
+        if let Some(h) = hint {
+            eprintln!("hint: {h}");
+        }
     } else {
         eprintln!("error [{code}]: {message}");
         if let Some(h) = hint {

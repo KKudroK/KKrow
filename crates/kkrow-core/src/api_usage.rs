@@ -416,20 +416,21 @@ pub fn parse_http1_requests(input: &[u8], base: u64) -> Vec<RequestArtifact> {
     let mut p = 0;
     let mut next_line_end = None;
     while p < bytes.len() && out.len() < MAX_REQUESTS {
-        if ![
-            b"GET ".as_slice(),
-            b"POST ",
-            b"PUT ",
-            b"PATCH ",
-            b"DELETE ",
-            b"HEAD ",
-            b"OPTIONS ",
-            b"CONNECT ",
-            b"TRACE ",
-        ]
-        .iter()
-        .any(|m| bytes[p..].starts_with(m))
-        {
+        let method_hit = match bytes[p] {
+            b'G' => bytes[p..].starts_with(b"GET "),
+            b'P' => {
+                bytes[p..].starts_with(b"POST ")
+                    || bytes[p..].starts_with(b"PUT ")
+                    || bytes[p..].starts_with(b"PATCH ")
+            }
+            b'D' => bytes[p..].starts_with(b"DELETE "),
+            b'H' => bytes[p..].starts_with(b"HEAD "),
+            b'O' => bytes[p..].starts_with(b"OPTIONS "),
+            b'C' => bytes[p..].starts_with(b"CONNECT "),
+            b'T' => bytes[p..].starts_with(b"TRACE "),
+            _ => false,
+        };
+        if !method_hit {
             p += 1;
             continue;
         }
@@ -957,7 +958,7 @@ pub fn parse_http2_requests(input: &[u8], base: u64) -> Vec<RequestArtifact> {
     // advance past their frames so their payloads are never carved as requests.
     let mut carve_budget = MAX_INPUT;
     while p < bytes.len() && out.len() < MAX_REQUESTS {
-        let has_preface = bytes[p..].starts_with(PREFACE);
+        let has_preface = bytes[p] == b'P' && bytes[p..].starts_with(PREFACE);
         let aligned = p == 0 && bytes.len() >= 9 && matches!(bytes[3], 1 | 4);
         if has_preface || aligned {
             let (requests, consumed) =
@@ -970,6 +971,10 @@ pub fn parse_http2_requests(input: &[u8], base: u64) -> Vec<RequestArtifact> {
             break;
         }
         let h = &bytes[p..p + 9];
+        if h[3] > 1 {
+            p += 1;
+            continue;
+        }
         let len = ((h[0] as usize) << 16) | ((h[1] as usize) << 8) | h[2] as usize;
         let id = u32::from_be_bytes(h[5..9].try_into().unwrap());
         // A surviving DATA frame can outlive its connection's HEADERS. Its
