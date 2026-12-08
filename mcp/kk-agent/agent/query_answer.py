@@ -8,7 +8,7 @@ import re
 from mcp_server.service import ADDRESS_FIELDS, IP_FIELDS, ROW_FIELDS, ROW_OPERATORS, Service
 from mcp_server.shaping import redact
 
-from .answer import ANSWER_POLICY, _REFERENCE
+from .answer import ANSWER_POLICY, _REFERENCE, analyst_prose
 from .evidence import EvidenceValidationError, _pointer, semantic_selector
 from .router import ModelError, bounded_text, safe_evidence, safe_model_data
 
@@ -148,11 +148,16 @@ def _code_source(agent, result):
     lines = {f"L{number:03d}": {"line": f"L{number:03d}", "source": text,
                                 **({"operation": descriptions[number]} if number in descriptions else {})}
              for number, text in source.lines if number in referenced}
-    if not lines:
+    data = {"function": source.name, "pid": source.pid, "node": source.node}
+    if result.get("code_question") == "purpose":
+        for key in ("calls", "literals", "callers"):
+            if items := getattr(source, key, ()):
+                data[key] = list(items[:6])
+    if not lines and len(data) == 3:
         return {}
     return {source.evidence_id: safe_model_data(redact({"id": source.evidence_id, "run_id": source.run_id,
              "view": "code", "truncated": source.partial,
-             "data": {"function": source.name, "pid": source.pid, "node": source.node, **lines}}))}
+             "data": {**data, **lines}}))}
 
 
 def _read_request(lookup, sources, run_id):
@@ -192,8 +197,7 @@ def _read_request(lookup, sources, run_id):
 
 def _accepted_text(agent, plan, result, reply, sources, findings):
     text, facts, counts = reply.get("text"), reply.get("facts"), reply.get("counts")
-    if (not isinstance(text, str) or not text.strip() or len(text) > 400 or _REFERENCE.search(text)
-            or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in text)
+    if (not analyst_prose(text) or len(text) > 400 or _REFERENCE.search(text)
             or not isinstance(facts, list) or len(facts) > 6 or not isinstance(counts, list) or len(counts) > 6
             or reply.get("lookup") is not None):
         return None
@@ -303,8 +307,7 @@ def _checked_coverage(result):
 
 def _verified_explanation(agent, intent, result, proposed, selected):
     """Check a short model explanation against only the rows it selected."""
-    if (not isinstance(proposed, str) or not proposed.strip() or len(proposed) > 360
-            or _REFERENCE.search(proposed) or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in proposed)
+    if (not analyst_prose(proposed) or len(proposed) > 360 or _REFERENCE.search(proposed)
             or not selected):
         return None
     behavior_views = {"activities", "code", "sessions", "sockets"}

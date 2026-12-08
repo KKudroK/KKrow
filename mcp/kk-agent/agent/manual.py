@@ -28,7 +28,7 @@ POD_VIEWS = ("processes", "code", "sockets", "between", "sessions", "secrets", "
              "open-files", "objects", "goroutines", "bindings", "vmas")
 # A pod picked earlier does not narrow these lists of the whole run.
 RUN_VIEWS = ("summary", "nodes", "pods", "diff", "log", "conntrack", "files", "diagnostics", "namespaces")
-SELECTORS = ("kind", "query", "section", "option", "comm", "exclude_namespace")
+SELECTORS = ("kind", "query", "section", "option", "comm", "exclude_namespace", "scope", "destination_scope", "value_match")
 
 # kind values each screen accepts (rrudrok_cli.COMMANDS says which flag).
 KINDS = {

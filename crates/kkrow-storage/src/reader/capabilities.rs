@@ -262,7 +262,13 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             schema: "conntrack/v1",
             tables: vec!["conntrack"],
             global_filters: vec!["--node"],
-            command_filters: vec!["--protocol", "--ip", "--port", "--translated-only"],
+            command_filters: vec![
+                "--protocol",
+                "--ip",
+                "--port",
+                "--translated-only",
+                "--destination-scope",
+            ],
             examples: vec!["kkrow show conntrack --translated-only --json"],
         },
         ShowCommandCapability {
@@ -520,7 +526,14 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             schema: "indicators/v1",
             tables: vec!["indicators"],
             global_filters: vec!["--node", "--pod", "--pid"],
-            command_filters: vec!["--kind", "--value", "--with-reputation", "--scope", "--distinct"],
+            command_filters: vec![
+                "--kind",
+                "--value",
+                "--value-match",
+                "--with-reputation",
+                "--scope",
+                "--distinct",
+            ],
             examples: vec!["kkrow show indicators --kind ip --json"],
         },
         ShowCommandCapability {

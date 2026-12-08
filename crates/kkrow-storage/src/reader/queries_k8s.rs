@@ -7,9 +7,10 @@
 use super::{
     append_limit_offset, opt_addr_hex, opt_sha_hex, parse_json_or_empty_arr,
     parse_json_or_empty_obj, parse_opt_json, push_in_clause, ActivityEvidenceView, ActivityView,
-    AnalysisReader, DriftFileView, IndicatorFilter, IndicatorLookupTarget, IndicatorView, Page,
-    PeerRelationView, PodCounts, PodDossierView, PodView, QueryFilter, ReplicaDifferenceView,
-    SecretSightingView, SecretView, SessionView, TimelineEntryView, DEFAULT_READER_LIMIT,
+    AnalysisReader, DriftFileView, IndicatorFilter, IndicatorLookupTarget, IndicatorValueMatch,
+    IndicatorView, Page, PeerRelationView, PodCounts, PodDossierView, PodView, QueryFilter,
+    ReplicaDifferenceView, SecretSightingView, SecretView, SessionView, TimelineEntryView,
+    DEFAULT_READER_LIMIT,
 };
 use crate::ioc::{normalize_candidate, reputation_table_exists, IocReputation};
 use anyhow::{bail, Result};
@@ -734,6 +735,14 @@ impl AnalysisReader {
     pub fn filtered_indicators(
         &self,
         filter: &QueryFilter,
+        indicators: IndicatorFilter<'_>,
+    ) -> Result<Page<IndicatorView>> {
+        self.indicators_with_value_match(filter, indicators, None)
+    }
+
+    pub fn indicators_with_value_match(
+        &self,
+        filter: &QueryFilter,
         IndicatorFilter {
             kind,
             value,
@@ -741,7 +750,11 @@ impl AnalysisReader {
             scope,
             distinct,
         }: IndicatorFilter<'_>,
+        value_match: Option<IndicatorValueMatch>,
     ) -> Result<Page<IndicatorView>> {
+        if value_match.is_some() && value.is_none() {
+            bail!("Indicator value matching requires a value");
+        }
         let node_ids = self.scope_nodes(filter)?;
         let pod_uids = self.scope_pods(filter, node_ids.as_deref())?;
         let has_reputation = reputation_table_exists(&self.conn)?;
@@ -782,7 +795,17 @@ impl AnalysisReader {
             params.push(SqlVal::from(k.to_string()));
         }
         if let Some(v) = value {
-            where_sql.push_str(" AND lower(i.indicator_value) LIKE '%' || lower(?) || '%'");
+            where_sql.push_str(match value_match {
+                // The existing filter accepts SQL LIKE wildcard characters.
+                None => " AND lower(i.indicator_value) LIKE '%' || lower(?) || '%'",
+                Some(IndicatorValueMatch::Prefix) => {
+                    " AND instr(lower(i.indicator_value), lower(?)) = 1"
+                }
+                Some(IndicatorValueMatch::Contains) => {
+                    " AND instr(lower(i.indicator_value), lower(?)) > 0"
+                }
+                Some(IndicatorValueMatch::Eq) => " AND i.indicator_value = ? COLLATE NOCASE",
+            });
             params.push(SqlVal::from(v.to_string()));
         }
         if let Some(scope) = scope {

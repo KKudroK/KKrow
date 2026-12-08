@@ -44,11 +44,22 @@ class ScenarioCLIOptions(unittest.TestCase):
         expected = ["indicators", "--scope", "public", "--distinct", "--with-reputation"]
         args = self.args("indicators", option=options, scope="public", distinct=True)
         self.assertEqual(args[args.index("indicators"):], expected)
-        for scope in ("public", "private", "link_local", "loopback"):
+        for scope in ("public", "private", "link_local", "loopback", "other"):
             with self.subTest(scope=scope):
                 self.assertEqual(self.args("indicators", scope=scope, distinct=True)[-4:],
                                  ["indicators", "--scope", scope, "--distinct"])
         self.assertEqual(self.args("indicators", distinct=False)[-1], "indicators")
+
+    def test_typed_native_predicates_use_the_same_filters_on_later_pages(self):
+        for match in ("prefix", "contains", "eq"):
+            with self.subTest(match=match):
+                args = self.args("indicators", kind="ip", query="74.", value_match=match, scope="public", offset=10)
+                self.assertEqual(args[args.index("indicators"):],
+                                 ["indicators", "--value", "74.", "--kind", "ip",
+                                  "--value-match", match, "--scope", "public"])
+                self.assertEqual(args[args.index("--offset") + 1], "10")
+        self.assertEqual(self.args("conntrack", destination_scope="public")[-3:],
+                         ["conntrack", "--destination-scope", "public"])
 
     def test_target_only_and_multiple_exclusions_compose_on_each_view(self):
         for view in ("timeline", "activities", "processes", "files"):
@@ -65,7 +76,9 @@ class ScenarioCLIOptions(unittest.TestCase):
 
     def test_named_filters_reject_wrong_views_types_and_conflicts(self):
         cases = [("sockets", {"scope": "public"}), ("files", {"comm": "worker"}), ("bindings", {"target_only": True}),
-                 ("pods", {"exclude_namespace": "app"}), ("indicators", {"scope": "other"}),
+                 ("pods", {"exclude_namespace": "app"}), ("indicators", {"scope": "invalid"}),
+                 ("indicators", {"value_match": "prefix"}),
+                 ("indicators", {"destination_scope": "public"}),
                  ("indicators", {"distinct": "true"}), ("files", {"exclude_namespace": ["system", "--all"]}),
                  ("indicators", {"option": ["public"], "scope": "private"}),
                  ("indicators", {"option": ["distinct"], "distinct": False})]
@@ -77,6 +90,8 @@ class ScenarioCLIOptions(unittest.TestCase):
         cli = RrudrokCLI()
         for view, filters, flag in (("indicators", {"scope": "public"}, "--scope"),
                                     ("indicators", {"distinct": True}, "--distinct"),
+                                    ("indicators", {"query": "74.", "value_match": "prefix"}, "--value-match"),
+                                    ("conntrack", {"destination_scope": "public"}, "--destination-scope"),
                                     ("timeline", {"option": ["target_only"]}, "--target-only"),
                                     ("files", {"exclude_namespace": "app"}, "--exclude-namespace"),
                                     ("bindings", {"comm": "worker"}, "--comm")):

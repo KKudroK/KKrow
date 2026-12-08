@@ -632,6 +632,18 @@ impl AnalysisReader {
         port: Option<i64>,
         translated_only: bool,
     ) -> Result<Page<ConntrackView>> {
+        self.conntrack_with_destination_scope(filter, protocol, ip, port, translated_only, None)
+    }
+
+    pub fn conntrack_with_destination_scope(
+        &self,
+        filter: &QueryFilter,
+        protocol: Option<&str>,
+        ip: Option<&str>,
+        port: Option<i64>,
+        translated_only: bool,
+        destination_scope: Option<&str>,
+    ) -> Result<Page<ConntrackView>> {
         let node_ids = self.scope_nodes(filter)?;
         let mut where_sql = String::from("FROM conntrack WHERE 1=1");
         let mut params: Vec<SqlVal> = Vec::new();
@@ -662,6 +674,12 @@ impl AnalysisReader {
         if translated_only {
             where_sql.push_str(" AND translated = 1");
         }
+        if let Some(scope) = destination_scope {
+            where_sql.push_str(
+                " AND kkrow_ip_scope('ip', COALESCE(orig_dst_ip, '')) = ? COLLATE NOCASE",
+            );
+            params.push(SqlVal::from(scope.to_owned()));
+        }
         let total = self.count_rows(&where_sql, &params)?;
         let mut sql = format!(
             "SELECT node_id, ct_addr_be, netns_inum, zone_id, protocol,
@@ -669,7 +687,7 @@ impl AnalysisReader {
                     reply_src_ip, reply_src_port, reply_dst_ip, reply_dst_port,
                     status_bits, translated
              {where_sql}
-             ORDER BY node_id, translated DESC, protocol, orig_src_ip, orig_dst_ip"
+             ORDER BY node_id, translated DESC, protocol, orig_src_ip, orig_dst_ip, ct_addr_be"
         );
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);

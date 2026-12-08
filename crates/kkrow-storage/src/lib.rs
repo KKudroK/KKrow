@@ -49,14 +49,15 @@ pub use reader::{
     ConntrackView, ContentBlobMetaView, CoverageView, DataBufferView, DiagnosticCounts,
     DiagnosticView, DriftFileView, ElfFileMappingView, ElfNoteView, ElfThreadView,
     EntityDetailView, FileExtentView, FileView, FindHitView, GoroutineView, HostAccessView,
-    IndicatorFilter, IndicatorLookupTarget, IndicatorView, InputView, KernelFieldReadView,
-    KernelLogView, KernelStructureDetailView, KernelStructureView, KernelTypeLayoutView,
-    MemoryExtentView, MemoryGapView, MemoryRegionView, NamespaceView, NeighborView, OpenFileView,
-    Page, PeerRelationView, PipeView, PodCounts, PodDossierView, PodView, ProcessCandidateView,
-    ProcessView, QueryFilter, RelatedBlobRef, ReplicaDifferenceView, ResourceBindingView,
-    RunSummaryView, RuntimeLinkView, RuntimeObjectView, RuntimeRootView, SecretSightingView,
-    SecretView, SessionView, ShowCommandCapability, SocketFilterView, SocketOwnerView, SocketView,
-    TableCountSummary, ThreadView, TimelineEntryView, VmaView, DEFAULT_READER_LIMIT,
+    IndicatorFilter, IndicatorLookupTarget, IndicatorValueMatch, IndicatorView, InputView,
+    KernelFieldReadView, KernelLogView, KernelStructureDetailView, KernelStructureView,
+    KernelTypeLayoutView, MemoryExtentView, MemoryGapView, MemoryRegionView, NamespaceView,
+    NeighborView, OpenFileView, Page, PeerRelationView, PipeView, PodCounts, PodDossierView,
+    PodView, ProcessCandidateView, ProcessView, QueryFilter, RelatedBlobRef, ReplicaDifferenceView,
+    ResourceBindingView, RunSummaryView, RuntimeLinkView, RuntimeObjectView, RuntimeRootView,
+    SecretSightingView, SecretView, SessionView, ShowCommandCapability, SocketFilterView,
+    SocketOwnerView, SocketView, TableCountSummary, ThreadView, TimelineEntryView, VmaView,
+    DEFAULT_READER_LIMIT,
 };
 pub use recovery::{save_file, save_file_with_limit, SaveFileResult};
 pub use writer::{

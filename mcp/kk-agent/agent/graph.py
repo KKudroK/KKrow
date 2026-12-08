@@ -453,6 +453,13 @@ class InvestigationAgent:
         if result.get("status") == "clarification" and isinstance(result.get("message"), str):
             # The question the app asked back, without the model's words around it (memo.asked).
             return dict(result, message=message, answer_node=source, asked_back=result["message"])
+        references = getattr(self.answer, "references", None)
+        if references:
+            from .grounded import observations
+            cited = {(ref["evidence_id"], ref["path"]) for ref in references}
+            claims = [claim for claim in observations(result, self.state.get("run_id"), row_limit=24)
+                      if (claim["evidence_id"], claim["path"]) in cited]
+            result = dict(result, answer_refs=references, checked_claims=claims)
         return dict(result, message=message, answer_node=source, answer_lead=lead if isinstance(lead, str) else None)
 
     def _finish(self, question, result, same_turn=False):
@@ -505,7 +512,7 @@ class InvestigationAgent:
         run_id = self.state.get("run_id")
         if not run_id or result.get("command") or result.get("status") not in ("ok", "limited"):
             return
-        ids = sorted(self._evidence_ids(result))
+        ids = sorted({ref["evidence_id"] for ref in result.get("answer_refs") or ()} or self._evidence_ids(result))
         if not ids:
             return
         save = getattr(getattr(self.service, "audit", None), "save_turn", None)

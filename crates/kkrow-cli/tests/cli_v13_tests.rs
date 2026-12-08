@@ -173,6 +173,155 @@ fn indicators_other_scope_selects_only_special_range_ips() {
 }
 
 #[test]
+fn indicator_value_match_preserves_legacy_and_filters_before_paging() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    for (index, (kind, value)) in [
+        ("ip", "123.245.9.147"),
+        ("ip", "45.9.148.108"),
+        ("ip", "45.9.150.36"),
+        ("ip", "45.9.150.36"),
+        ("domain", "a_b.example"),
+        ("domain", "axb.example"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.execute(
+            "INSERT INTO indicators(node_id, indicator_kind, indicator_value, source_table, source_key)
+             VALUES ('node:w1', ?1, ?2, 'sockets', ?3)",
+            params![kind, value, index.to_string()],
+        )
+        .unwrap();
+    }
+
+    let legacy = show_json(dir.path(), &["indicators", "--kind", "ip", "--value", "45"]);
+    assert_eq!(legacy["total"], 4);
+    assert!(legacy["filters"].get("value_match").is_none());
+    assert_eq!(legacy["items"][0]["indicator_value"], "123.245.9.147");
+
+    let prefix = [
+        "indicators",
+        "--kind",
+        "ip",
+        "--value",
+        "45.",
+        "--value-match",
+        "prefix",
+        "--distinct",
+    ];
+    for (offset, expected, occurrences) in [("0", "45.9.148.108", 1), ("1", "45.9.150.36", 2)] {
+        let args = [&["--limit", "1", "--offset", offset], prefix.as_slice()].concat();
+        let page = show_json(dir.path(), &args);
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["has_more"], offset == "0");
+        assert_eq!(page["filters"]["value_match"], "prefix");
+        assert_eq!(page["items"][0]["indicator_value"], expected);
+        assert_eq!(page["items"][0]["occurrence_count"], occurrences);
+    }
+
+    let exact = show_json(
+        dir.path(),
+        &[
+            "indicators",
+            "--value",
+            "45.9.150.36",
+            "--value-match",
+            "eq",
+        ],
+    );
+    assert_eq!(exact["total"], 2);
+    let wildcard = show_json(
+        dir.path(),
+        &["indicators", "--kind", "domain", "--value", "a_b"],
+    );
+    assert_eq!(wildcard["total"], 2);
+    let literal = show_json(
+        dir.path(),
+        &[
+            "indicators",
+            "--kind",
+            "domain",
+            "--value",
+            "A_B",
+            "--value-match",
+            "contains",
+        ],
+    );
+    assert_eq!(literal["total"], 1);
+    assert_eq!(literal["items"][0]["indicator_value"], "a_b.example");
+
+    let invalid = Command::new(bin())
+        .args(["show", "indicators", "--value-match", "prefix"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--value"));
+}
+
+#[test]
+fn conntrack_destination_scope_matches_only_original_destination_before_paging() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    let tuples = [
+        ("8.8.4.4", "10.0.0.1", "1.1.1.1"),
+        ("10.0.0.1", "8.8.8.8", "10.0.0.2"),
+        ("10.0.0.1", "::ffff:8.8.8.8", "10.0.0.2"),
+        ("10.0.0.1", "192.0.2.1", "10.0.0.2"),
+        ("10.0.0.1", "169.254.1.1", "10.0.0.2"),
+        ("10.0.0.1", "::1", "10.0.0.2"),
+    ];
+    for (index, (source, destination, reply_source)) in tuples.into_iter().enumerate() {
+        db.execute(
+            "INSERT INTO conntrack(node_id, ct_addr_be, protocol, orig_src_ip, orig_src_port,
+                                  orig_dst_ip, orig_dst_port, reply_src_ip, reply_src_port,
+                                  reply_dst_ip, reply_dst_port, translated)
+             VALUES ('node:w1', ?1, 'tcp', ?2, 50000, ?3, 443, ?4, 443, ?2, 50000, 0)",
+            params![
+                &addr_to_blob(index as u64 + 1)[..],
+                source,
+                destination,
+                reply_source
+            ],
+        )
+        .unwrap();
+    }
+    for (offset, address) in [("0", "8.8.8.8"), ("1", "::ffff:8.8.8.8")] {
+        let page = show_json(
+            dir.path(),
+            &[
+                "--limit",
+                "1",
+                "--offset",
+                offset,
+                "conntrack",
+                "--destination-scope",
+                "Public",
+            ],
+        );
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["has_more"], offset == "0");
+        assert_eq!(page["filters"]["destination_scope"], "public");
+        assert_eq!(page["items"][0]["orig_dst_ip"], address);
+    }
+    for (scope, address) in [
+        ("private", "10.0.0.1"),
+        ("other", "192.0.2.1"),
+        ("link_local", "169.254.1.1"),
+        ("loopback", "::1"),
+    ] {
+        let page = show_json(dir.path(), &["conntrack", "--destination-scope", scope]);
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"][0]["orig_dst_ip"], address);
+    }
+    let legacy = show_json(dir.path(), &["conntrack"]);
+    assert_eq!(legacy["total"], 6);
+    assert!(legacy["filters"].get("destination_scope").is_none());
+}
+
+#[test]
 fn pod_priority_and_repeatable_namespace_filters_precede_paging_across_views() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());
@@ -1147,6 +1296,20 @@ fn capabilities_works_without_output_dir_and_covers_all_51_tables() {
         .as_array()
         .unwrap()
         .contains(&json!("--with-reputation")));
+    assert!(indicators["command_filters"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--value-match")));
+    let conntrack = catalog["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cmd| cmd["command"] == "conntrack")
+        .unwrap();
+    assert!(conntrack["command_filters"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--destination-scope")));
     assert_eq!(v["item"]["table_coverage"].as_object().unwrap().len(), 51);
     assert_eq!(v["item"]["optional_tables"]["ioc_reputation"], "indicators");
     assert_eq!(

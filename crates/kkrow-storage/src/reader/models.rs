@@ -1245,6 +1245,14 @@ pub struct IndicatorFilter<'a> {
     pub with_reputation: bool,
 }
 
+/// Literal comparison against the stored indicator value.
+#[derive(Debug, Clone, Copy)]
+pub enum IndicatorValueMatch {
+    Prefix,
+    Contains,
+    Eq,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndicatorView {
     pub indicator_id: i64,

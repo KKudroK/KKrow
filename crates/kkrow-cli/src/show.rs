@@ -8,7 +8,8 @@ use crate::workspace;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use kkrow_storage::{
-    build_capabilities_catalog, AnalysisReader, BindingFilter, IndicatorFilter, QueryFilter,
+    build_capabilities_catalog, AnalysisReader, BindingFilter, IndicatorFilter,
+    IndicatorValueMatch, QueryFilter,
 };
 use serde_json::{json, Value};
 use std::io::Write;
@@ -348,6 +349,9 @@ pub enum ShowView {
         port: Option<i64>,
         #[arg(long = "translated-only", help = "Only show NAT-translated entries")]
         translated_only: bool,
+        /// Filter by the address scope of the original destination
+        #[arg(long, value_parser = ["public", "private", "link_local", "loopback", "other"], ignore_case = true)]
+        destination_scope: Option<String>,
     },
 
     /// Kernel ARP/NDP neighbor cache entries
@@ -660,8 +664,12 @@ pub enum ShowView {
             help = "Filter by kind (ip, domain, url, sha256). IP and domain include matching public URL hosts"
         )]
         kind: Option<String>,
-        #[arg(long, help = "Filter by indicator_value substring")]
+        /// Filter by indicator value (substring by default)
+        #[arg(long)]
         value: Option<String>,
+        /// Match the indicator value literally using a prefix, substring, or equality
+        #[arg(long, requires = "value", value_parser = ["prefix", "contains", "eq"])]
+        value_match: Option<String>,
         /// Filter by IP address scope
         #[arg(long, value_parser = ["public", "private", "link_local", "loopback", "other"], ignore_case = true)]
         scope: Option<String>,
@@ -1333,14 +1341,16 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
             ip,
             port,
             translated_only,
+            destination_scope,
         } => {
             validate_global_filters(cmd, "conntrack", &["--node"])?;
-            let page = reader.conntrack(
+            let page = reader.conntrack_with_destination_scope(
                 &filter,
                 protocol.as_deref(),
                 ip.as_deref(),
                 *port,
                 *translated_only,
+                destination_scope.as_deref(),
             )?;
             if json_out {
                 render::emit_list_json(
@@ -1348,7 +1358,13 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                     &page,
                     active_filters_json(
                         cmd,
-                        json!({"protocol": protocol, "ip": ip, "port": port, "translated_only": translated_only}),
+                        json!({
+                            "protocol": protocol,
+                            "ip": ip,
+                            "port": port,
+                            "translated_only": translated_only,
+                            "destination_scope": destination_scope.as_ref().map(|scope| scope.to_ascii_lowercase()),
+                        }),
                     ),
                 )?;
             } else {
@@ -2038,12 +2054,19 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
         ShowView::Indicators {
             kind,
             value,
+            value_match,
             scope,
             distinct,
             with_reputation,
         } => {
             validate_global_filters(cmd, "indicators", &["--node", "--pod", "--pid"])?;
-            let page = reader.filtered_indicators(
+            let mode = value_match.as_deref().map(|mode| match mode {
+                "prefix" => IndicatorValueMatch::Prefix,
+                "contains" => IndicatorValueMatch::Contains,
+                "eq" => IndicatorValueMatch::Eq,
+                _ => unreachable!("clap validates the indicator value match mode"),
+            });
+            let page = reader.indicators_with_value_match(
                 &filter,
                 IndicatorFilter {
                     kind: kind.as_deref(),
@@ -2052,6 +2075,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                     distinct: *distinct,
                     with_reputation: *with_reputation,
                 },
+                mode,
             )?;
             if json_out {
                 render::emit_list_json(
@@ -2059,7 +2083,14 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                     &page,
                     active_filters_json(
                         cmd,
-                        json!({"kind": kind, "value": value, "scope": scope.as_ref().map(|s| s.to_ascii_lowercase()), "distinct": distinct.then_some(true), "with_reputation": with_reputation.then_some(true)}),
+                        json!({
+                            "kind": kind,
+                            "value": value,
+                            "value_match": value_match,
+                            "scope": scope.as_ref().map(|scope| scope.to_ascii_lowercase()),
+                            "distinct": distinct.then_some(true),
+                            "with_reputation": with_reputation.then_some(true),
+                        }),
                     ),
                 )?;
             } else {

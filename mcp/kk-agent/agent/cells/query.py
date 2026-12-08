@@ -5,7 +5,8 @@ from ipaddress import IPv4Address, AddressValueError
 import json
 import re
 
-from mcp_server.rrudrok_cli import COMMANDS, GLOBAL_FILTERS, OPTIONS, OPTION_LIMIT
+from mcp_server.rrudrok_cli import (COMMANDS, GLOBAL_FILTERS, IP_SCOPES, OPTIONS, OPTION_LIMIT,
+                                   TYPED_QUERY_FILTERS, VALUE_MATCHES, option_arguments)
 
 from ..manual import (KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OLD_VERBS, OPTION_STEMS, OPTION_WORDS,
                       POD_SECTIONS, QUERY_VIEWS, RELATED_QUERIES, REMOVED_SCREENS, SELECTORS, VIEW_WORDS,
@@ -34,6 +35,11 @@ _EXCLUSION = re.compile(r"제외|빼|뺀|말고|생략|건너뛰|걸러|거르|\
 _COMPARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,95}$")
 _ALL_KINDS = sorted({kind for kinds in KINDS.values() for kind in kinds})
 _ALL_OPTIONS = sorted({option for options in OPTIONS.values() for option in options})
+_IP_SCOPE_FIELD = {"indicators": "scope", "conntrack": "destination_scope"}
+
+
+def _typed_screen(screen):
+    return any(key in screen for key in TYPED_QUERY_FILTERS)
 
 
 def schema(*, combined=True, has_code=True) -> dict:
@@ -43,12 +49,24 @@ def schema(*, combined=True, has_code=True) -> dict:
               "properties": {"view": {"type": "string", "enum": list(VIEWS)},
                              "kind": {"type": "string", "enum": _ALL_KINDS},
                              "query": {"type": "string", "minLength": 1, "maxLength": 80},
+                             "value_match": {"type": "string", "enum": list(VALUE_MATCHES)},
                              "section": {"type": "string", "enum": list(POD_SECTIONS)},
                              "option": {"type": "array", "maxItems": OPTION_LIMIT,
                                         "items": {"type": "string", "enum": _ALL_OPTIONS}},
                              "comm": {"type": "string", "minLength": 1, "maxLength": 64},
                              "exclude_namespace": {"type": "array", "items": {"type": "string", "minLength": 1,
                                                                               "maxLength": 63}}}}
+    # Make the model choose the endpoint scope even when it means all addresses.
+    # Otherwise an omitted field is indistinguishable from an unscoped request.
+    scoped_screens = []
+    for view, field in _IP_SCOPE_FIELD.items():
+        scoped_screens.append({**screen, "required": ["view", field], "properties": {
+            **screen["properties"], "view": {"const": view},
+            field: {"type": "string", "enum": ["all", *IP_SCOPES]},
+        }})
+    unscoped_views = [view for view in VIEWS if view not in _IP_SCOPE_FIELD]
+    scoped_screens.append({**screen, "properties": {**screen["properties"], "view": {"enum": unscoped_views}}})
+    screen = {"oneOf": scoped_screens}
     properties = {}
     if combined:
         properties["target"] = {"type": "object", "additionalProperties": False, "required": ["from"],
@@ -110,6 +128,16 @@ def _screen(item) -> dict:
         chosen = list(dict.fromkeys(o for o in option if isinstance(o, str) and o in allowed))
         if chosen:
             screen["option"] = chosen
+    typed_filters = {key: item[key] for key in TYPED_QUERY_FILTERS if key in item}
+    if any(not isinstance(value, str) for value in typed_filters.values()):
+        raise ValueError("Invalid typed query filter")
+    scope_field = _IP_SCOPE_FIELD.get(view)
+    if typed_filters.get(scope_field) == "all":
+        typed_filters.pop(scope_field)
+    if "value_match" in typed_filters and "query" not in screen:
+        raise ValueError("A value match requires a query")
+    option_arguments(view, screen.get("option"), **typed_filters)
+    screen.update(typed_filters)
     return screen
 
 
@@ -566,6 +594,19 @@ def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str 
     for screen in plan["screens"]:
         screen = dict(screen)
         view = screen["view"]
+        if _typed_screen(screen):
+            # An explicit predicate is a single contract. A rejected operand
+            # must not turn the planned read into an unfiltered listing.
+            query = screen.get("query")
+            if query and query.lower() not in basis_text:
+                octet = query.removesuffix(".")
+                normalized_prefix = (screen.get("value_match") == "prefix" and screen.get("kind") == "ip"
+                                     and query.endswith(".") and octet.replace(".", "").isascii()
+                                     and octet.replace(".", "").isdigit() and _literal_name(octet, basis_text))
+                if not normalized_prefix:
+                    raise ValueError("Query filter is not grounded in the question or previous read")
+            screens.append(screen)
+            continue
         kind = screen.get("kind")
         if kind and kind not in KINDS.get(view, ()):
             screen.pop("kind")
@@ -650,6 +691,12 @@ def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str 
         if alternative is not None and alternative not in screens and len(plan["screens"]) < MAX_SCREENS:
             screens.append(alternative)
             changes.append(f"질문의 표현과 같은 종류도 함께 조회({view}, kind={named[0]})")
+    if any(_typed_screen(screen) for screen in screens):
+        # Keep the router's combination intact when it names a precise scope.
+        # In particular, do not add a second unfiltered traffic screen.
+        fixed = [screen if _typed_screen(screen) else _ground_selectors(screen, question, text, changes, pid=target_pid)
+                 for screen in screens]
+        return {**plan, "screens": fixed, **({"adjusted": changes} if changes else {})}
     if overview_only:
         # The model chose an overview; a question that names a specific screen,
         # kind or condition gets that screen instead.
@@ -995,9 +1042,6 @@ def run(agent, decision):
     result = query_fixed.run(agent, decision, infer_pid=False) if len(screens) == 1 else query_fixed.run_screens(agent, screens)
     if len(screens) == 1 and first["view"] == "code":
         result = lookup.clarify_code_candidates(result, question)
-    # 12-08 ([08], [10]~[13]): an indicator list used to get a code-written
-    # lead ("지표 2774건, 첫 항목은 …") and no model answer; the model now
-    # answers it from the rows like every other screen.
     if plan.get("adjusted") and result.get("status") == "ok":
         result = dict(result, adjusted=plan["adjusted"])
     return _answer_evidence(agent, decision, plan, result)

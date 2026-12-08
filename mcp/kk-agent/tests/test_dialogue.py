@@ -63,6 +63,19 @@ class DialogueTests(unittest.TestCase):
         self.assertIn("→ 2048건(끝까지 읽지 못함)", text)
         self.assertIn("조회: 오류", text)
 
+    def test_applied_scope_and_verified_references_remain_in_dialogue(self):
+        state = initial_state()
+        selector = {"scope": "public", "destination_scope": "public", "value_match": "prefix", "query": "45"}
+        env = dict(indicators(3), selector=selector)
+        turn(state, "공인 45 대역 지표를 보여 줘", "확인한 지표는 3건입니다.",
+             {"evidence": [env], "answer_refs": [{"evidence_id": E1, "path": "/digest/total"}]})
+        dialogue = memo.dialogue_text(state)
+        for key, value in selector.items():
+            self.assertIn(f"{key}={value}", dialogue)
+        self.assertIn(f"근거: {E1}", dialogue)
+        self.assertEqual(memo._plan_screens([{"view": "indicators", **selector}]),
+                         [{"view": "indicators", **selector}])
+
     def test_paths_and_urls_from_the_dump_stay_and_local_folders_do_not(self):
         set_local_roots(["/home/analyst/kkrow/data"])
         try:

@@ -6,6 +6,6 @@
   "schema": "indicators/v1",
   "tables": ["indicators"],
   "global_filters": ["--node", "--pod", "--pid"],
-  "command_filters": ["--kind", "--value", "--with-reputation"],
+  "command_filters": ["--kind", "--value", "--value-match", "--with-reputation"],
   "examples": ["kkrow show indicators --kind ip --json"]
 }

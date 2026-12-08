@@ -1,10 +1,11 @@
-"""12-04: every question ends at the answer node, and the model answers it from what came back."""
+"""Model wording is bounded by the current turn’s structured evidence."""
 import json
 import unittest
 from types import SimpleNamespace
-from unittest import mock
+from unittest.mock import Mock
 
-from agent.answer import AnswerNode, answer_input, answer_problems, lead_answer
+from agent.answer import AnswerNode, _ANSWER_BYTES, _answer_catalog, answer_problems, first_line, lead_answer
+from agent.code_followup import _Source, answer_routed
 
 SCREEN = """■ 소켓 (query=198.51.100.77) [E-a746650426977789]
 소켓 6건
@@ -55,27 +56,7 @@ class AnswerProblemsTests(unittest.TestCase):
         self.assertEqual(answer_problems(None, SCREEN, "q"), ["답이 비어 있습니다."])
 
 
-class AnswerInputTests(unittest.TestCase):
-    def test_the_whole_result_goes_in(self):
-        text = answer_input("q", {"screens": [{"view": "sockets", "query": "198.51.100.77", "kind": None}]},
-                            {}, SCREEN, 6000)
-        self.assertIn('"query": "198.51.100.77"', text)
-        self.assertNotIn("kind", text)
-        self.assertIn("compute-worker pid 6262", text)
-
-    def test_only_a_result_past_the_context_window_loses_its_last_rows(self):
-        rows = "\n".join(f"{i}. TCP · row {i} " + "x" * 60 for i in range(1, 40))
-        rendered = "■ 소켓\n소켓 39건\n종류: TCP 39\n" + rows
-        text = answer_input("q", None, {}, rendered, 800)
-        self.assertIn("소켓 39건", text)
-        self.assertIn("1. TCP · row 1 ", text)
-        self.assertNotIn("39. TCP · row 39", text)
-        self.assertRegex(text, r"행 \d+줄은 모델 입력 한도 때문에 생략")
-
-
 class Model:
-    """Replies in order; records each request and its schema."""
-
     def __init__(self, *replies):
         self.replies, self.seen = list(replies), []
 
@@ -87,199 +68,144 @@ class Model:
         return json.dumps(reply, ensure_ascii=False)
 
 
-def make_agent(model, *, enabled=True, router_messages=None, prefix=None, calls=None):
-    turn = {"question": "q", "messages": router_messages} if router_messages else None
-    router = SimpleNamespace(last_turn=turn, prefix=(lambda: prefix) if prefix is not None else None)
-    agent = SimpleNamespace(
-        model=model, offline=False, step=lambda text: None, query_plan={"screens": [{"view": "activities"}]},
-        router=router, state={"run_id": "rs01-s3", "route": "query", "evidence": []}, targets={},
-        call=(lambda name, args: {"status": "error"}) if calls is None else (lambda name, args: _call(calls, name, args)),
+def make_agent(model, *, enabled=True, plan=None, router_messages=None):
+    router = SimpleNamespace(last_turn={"question": "q", "messages": router_messages} if router_messages else None)
+    return SimpleNamespace(
+        model=model, offline=False, step=Mock(), query_plan=plan or {"need": "explain"},
+        router=router, state={"run_id": "rs01-s3", "route": "query", "evidence": []}, targets={}, call=Mock(),
         service=SimpleNamespace(config=SimpleNamespace(
             model=SimpleNamespace(model_answer=enabled, num_ctx=65536),
             limits=SimpleNamespace(max_rows=100, approval_ttl_s=300))))
-    return agent
 
 
-def _call(calls, name, args):
-    calls.append((name, dict(args)))
-    start = args.get("offset", 0)
-    rows = [activity(i) for i in range(start + 1, min(start + args["limit"], 24) + 1)]
-    return {"status": "ok", "evidence": envelope("activities", 24, data=rows, run_id="rs01-s3")}
+def result(*rows, view="processes", total=None, **fields):
+    source = envelope(view, len(rows) if total is None else total, data=list(rows), run_id="rs01-s3", **fields)
+    return {"status": "ok", "evidence": source}
+
+
+def reply(text, *refs, kind="observation"):
+    return {"sentences": [{"kind": kind, "text": text, "refs": list(refs)}]}
 
 
 class ModelAnswerTests(unittest.TestCase):
-    def answer(self, agent, result=None, question="q"):
-        result = result or {"status": "ok", "evidence": [envelope("sockets", 6, [{"proto": "TCP"}])]}
-        return AnswerNode(agent)._model_answer(question, result, SCREEN)
-
-    def test_the_answer_continues_the_router_conversation(self):
+    def test_an_answer_uses_only_current_refs_but_preserves_router_prefix(self):
         router = [{"role": "system", "content": "guide"}, {"role": "user", "content": "q"},
                   {"role": "assistant", "content": "{}"}]
-        model = Model({"answer": "소켓 6건이 있습니다."})
-        self.assertEqual(self.answer(make_agent(model, router_messages=router)), ("소켓 6건이 있습니다.", ""))
+        model = Model(reply("compute-worker의 PID는 6190입니다.", "R2"))
+        agent = make_agent(model, router_messages=router)
+        answer = AnswerNode(agent)
+        evidence = result({"comm": "compute-worker", "host_pid": 6190})
+        self.assertEqual(answer._model_answer("q", evidence), "compute-worker의 PID는 6190입니다.")
         messages, schema = model.seen[0]
-        self.assertEqual(messages[:3], router)
-        self.assertTrue(messages[3]["content"].startswith("[답변]"))
-        self.assertIn("compute-worker pid 6262", messages[3]["content"])
-        self.assertNotIn("more", schema["properties"])  # nothing more to read on this screen
+        self.assertEqual(messages[:-1], router)
+        self.assertNotIn("more", schema["properties"])
+        payload = json.loads(messages[-1]["content"].rsplit("\n\n", 1)[1])
+        self.assertEqual(payload["references"]["R2"]["path"], "/0")
+        self.assertEqual(answer.references, [{"evidence_id": evidence["evidence"]["id"], "path": "/0"}])
 
-    def test_without_a_router_turn_the_router_prefix_still_leads(self):
-        model = Model({"answer": "소켓 6건이 있습니다."})
-        self.answer(make_agent(model, prefix=[{"role": "system", "content": "guide"}]))
-        self.assertEqual(model.seen[0][0][0], {"role": "system", "content": "guide"})
+    def test_disallowed_feedback_missing_or_mixed_values_can_retry_once(self):
+        bad_replies = (
+            reply("The following values were not found. 결과를 확인합니다.", "R2"),
+            reply("자세히 보려면 sudo kkrow를 실행하세요.", "R2"),
+            reply("일반적으로 조사하는 편이 좋습니다.", "R2"),
+            reply("app-a의 PID는 9999입니다.", "R2"),
+            reply("app-a의 PID는 413입니다.", "R2"),
+            reply("app-a의 PID는 413입니다.", "R2", "R3"),
+            reply("모든 프로세스의 PID는 412입니다.", "R2"),
+            reply("app-a의 PID는 412입니다.", "R999"),
+        )
+        for bad in bad_replies:
+            with self.subTest(bad=bad):
+                model = Model(bad, reply("app-a의 PID는 412입니다.", "R2"))
+                answer = AnswerNode(make_agent(model))
+                evidence = result({"comm": "app-a", "host_pid": 412}, {"comm": "app-b", "host_pid": 413})
+                self.assertEqual(answer._model_answer("PID 9999 설명", evidence), "app-a의 PID는 412입니다.")
+                self.assertEqual(len(model.seen), 2)
+                first, retry = (entry[0][-1]["content"] for entry in model.seen)
+                self.assertTrue(retry.startswith(first + "\n"))
+                self.assertNotIn(bad["sentences"][0]["text"], retry)
 
-    def test_a_value_not_in_the_results_goes_back_and_the_model_writes_again(self):
-        model = Model({"answer": "소켓 6건이 있습니다. pid 9999가 열었습니다."}, {"answer": "소켓 6건이 있습니다."})
-        self.assertEqual(self.answer(make_agent(model)), ("소켓 6건이 있습니다.", ""))
-        again = model.seen[1][0]
-        self.assertEqual(again[-2]["role"], "assistant")
-        self.assertTrue(again[-1]["content"].startswith("[답 확인] 앱이 이번 결과에서 확인하지 못한 것:"))
-        self.assertIn("'9999': 결과에 없는 값입니다.", again[-1]["content"])
-
-    def test_after_two_returns_the_answer_is_shown_with_the_values_named(self):
-        # [09] 12-08: nine sentences went in silence and only the heading was left.
-        bad = {"answer": "소켓 6건이 있습니다. pid 9999가 열었습니다."}
-        model = Model(bad, bad, bad)
-        answer, _ = self.answer(make_agent(model))
-        self.assertEqual(answer, "소켓 6건이 있습니다. pid 9999가 열었습니다.\n"
-                                 "※ 결과에서 확인되지 않은 값: '9999': 결과에 없는 값입니다.")
-        self.assertEqual(len(model.seen), 3)
-
-    def test_paths_and_urls_in_the_answer_are_kept(self):
-        screen = SCREEN + "\n3. /tmp/.perfcc/miner · http://198.51.100.77:3333/upload"
-        model = Model({"answer": "/tmp/.perfcc/miner가 http://198.51.100.77:3333/upload로 연결했습니다."})
-        answer, _ = AnswerNode(make_agent(model))._model_answer("q", {"status": "ok", "evidence": []}, screen)
-        self.assertEqual(answer, "/tmp/.perfcc/miner가 http://198.51.100.77:3333/upload로 연결했습니다.")
-
-    def test_off_or_failing_model_gives_none(self):
-        model = Model()
-        self.assertIsNone(self.answer(make_agent(model, enabled=False)))
-        self.assertEqual(model.seen, [])
-        self.assertIsNone(self.answer(make_agent(Model(RuntimeError("timeout")))))
-
-
-class RestRowsTests(unittest.TestCase):
-    """12-08 ([10]~[13]): the model reads past the screen's rows without the question saying 전부/모두."""
-
-    def answer(self, agent, env, question="payment 파드 행위 보여 줘"):
-        return AnswerNode(agent)._model_answer(question, {"status": "ok", "evidence": [env]}, SCREEN)
-
-    def test_rows_after_the_screen_are_read_up_front(self):
-        calls = []
-        env = envelope("activities", 24, data=[activity(i) for i in range(1, 11)], run_id="rs01-s3",
-                       selector={"pod": "pod:payment", "limit": 10, "offset": 0, "target_only": True,
-                                 "exclude_namespace": ["monitoring", "infra"]})
-        model = Model({"answer": "proc24가 45.9.150.24:80으로 보냈습니다."})
-        answer, extra = self.answer(make_agent(model, calls=calls), env)
-        self.assertEqual(answer, "proc24가 45.9.150.24:80으로 보냈습니다.\n"
-                                 "※ 행위: 화면의 10건 밖 행까지 전체 24건을 읽었습니다.")
-        self.assertEqual(extra, "")
-        (name, args), = calls
-        self.assertEqual(name, "get_result")
-        self.assertEqual({k: args[k] for k in ("offset", "limit", "pod", "target_only", "exclude_namespace")},
-                         {"offset": 10, "limit": 1000, "pod": "pod:payment", "target_only": True,
-                          "exclude_namespace": ["monitoring", "infra"]})
-        material = model.seen[0][0][-1]["content"]
-        self.assertIn("[화면 뒤의 행]", material)
-        self.assertIn("■ 행위 11~24번째 행 (전체 24건)", material)
-        self.assertIn("proc24 pid 8424", material)
-        self.assertEqual(len(model.seen), 1)  # one answer, no asking for more
-
-    def test_a_search_reads_on_with_its_offset(self):
-        calls = []
-        env = envelope("activities", 24, data=[activity(i) for i in range(1, 11)], run_id="rs01-s3",
-                       selector={"where": {"object": "45.9.150"}, "fields": [], "limit": 10, "exclude_namespace": "infra"})
-        model = Model({"answer": "proc11도 있습니다."})
-        self.answer(make_agent(model, calls=calls), env, question="45.9.150으로 보낸 행위")
-        (name, args), = calls
-        self.assertEqual((name, args["offset"], args["limit"], args["exclude_namespace"]), ("find_rows", 10, 100000, "infra"))
-        self.assertNotIn("fields", args)
-        material = model.seen[0][0][-1]["content"]
-        self.assertIn("· proc11 pid 8411 → ", material)
-        self.assertNotIn("· proc10 pid 8410", material)  # rows 1-10 are on the screen already
-
-    def test_rows_already_in_the_result_need_no_call(self):
-        calls = []
-        env = envelope("activities", 24, data=[activity(i) for i in range(1, 25)], run_id="rs01-s3",
-                       selector={"limit": 50, "offset": 0})
-        model = Model({"answer": "행위 24건입니다."})
-        self.answer(make_agent(model, calls=calls), env)
-        self.assertEqual(calls, [])
-        self.assertIn("proc24 pid 8424", model.seen[0][0][-1]["content"])
-
-    def test_what_could_not_be_read_is_said_to_the_model_and_the_analyst(self):
-        env = envelope("activities", 24, data=[activity(i) for i in range(1, 11)], run_id="rs01-s3",
-                       selector={"limit": 10, "offset": 0})
-        agent = make_agent(Model({"answer": "행위 24건 중 10건까지 읽었습니다."}), calls=[])
-        agent.call = lambda name, args: {"status": "error"}
-        answer, _ = self.answer(agent, env)
-        self.assertEqual(answer, "행위 24건 중 10건까지 읽었습니다.\n※ 행위: 전체 24건 중 10건까지 읽었습니다(모델 입력 한도).")
-        self.assertIn("[읽은 범위]\n- 행위: 전체 24건 중 10건까지 읽었습니다", agent.model.seen[0][0][-1]["content"])
-
-
-class EveryQuestionTests(unittest.TestCase):
-    """The model answers every question; what came back stays under the answer."""
-
-    def compose(self, result, *replies, question="q"):
-        model = Model(*replies)
-        agent = make_agent(model, calls=[])
-        return AnswerNode(agent).compose(question, result), model
-
-    def test_stored_indicator_counts_reach_the_model_and_ground_its_answer(self):
-        row = {"indicator_kind": "ip", "indicator_value": "45.9.148.108",
-               "reputation": {"last_analysis_stats": {"malicious": 8, "suspicious": 0, "harmless": 48, "undetected": 36}}}
-        result = {"status": "ok", "evidence": [envelope("indicators", 1, data=[row])]}
-        answer = "45.9.148.108의 VirusTotal 판정은 악성 8건, 의심 0건, 정상 48건, 미탐지 36건입니다."
-        (text, source), model = self.compose(result, {"answer": answer + " 악성 판정이 88건입니다."}, {"answer": answer},
-                                             question="저장된 IoC 평판을 알려 줘")
-        self.assertIn("'88건/개': 결과에 없는 건수입니다.", model.seen[1][0][-1]["content"])
-        self.assertIn("malicious=8개 suspicious=0개 harmless=48개 undetected=36개", model.seen[0][0][-1]["content"])
-        self.assertIn("표시된 행 중 저장된 평판이 있는 지표 1건", text)
-        self.assertEqual(source, "grounded")
-        self.assertTrue(text.startswith(answer))
-        self.assertNotIn("88건", text)
-
-    def test_a_question_back_gets_the_models_answer_first(self):
-        (text, source), model = self.compose({"status": "clarification", "message": "어떤 PID를 조회할지 하나 지정해 주세요."},
-                                             {"answer": "PID를 하나 골라 주시면 그 프로세스만 보겠습니다."})
-        self.assertEqual(text, "PID를 하나 골라 주시면 그 프로세스만 보겠습니다.\n\n어떤 PID를 조회할지 하나 지정해 주세요.")
-        self.assertEqual(source, "grounded")
-
-    def test_an_approval_request_keeps_the_exact_prompt_under_the_answer(self):
-        result = {"status": "approval_required", "approval": {"id": "one", "action": "cleanup",
-                                                             "details": {"target": "reports"}}}
-        (text, _), model = self.compose(result, {"answer": "보고서 폴더 정리는 승인이 필요합니다."})
-        self.assertTrue(text.startswith("보고서 폴더 정리는 승인이 필요합니다.\n\n"))
-        self.assertIn("300초 안에 답하지 않으면 승인이 만료됩니다.", text)
-
-    def test_codeact_facts_and_lookup_errors_are_answered_too(self):
-        (text, _), _ = self.compose({"status": "ok", "answer_mode": "verified_facts", "message": "행위 24건 [E-0123456789abcdef]"},
-                                    {"answer": "행위 24건이 확인됐습니다."})
-        self.assertEqual(text, "행위 24건이 확인됐습니다.\n\n행위 24건 [E-0123456789abcdef]")
-        (text, _), _ = self.compose({"status": "error", "error": "rrudrok timed out"},
-                                    {"answer": "조회가 끝나지 않았습니다. 범위를 좁혀 다시 물어봐 주세요."})
-        self.assertTrue(text.startswith("조회가 끝나지 않았습니다."))
-
-    def test_a_what_kind_of_function_question_asks_for_the_role_first(self):
-        result = {"status": "ok", "answer_mode": "code_followup", "code_question": "purpose",
-                  "message": "main.main [E-0123456789abcdef]\n호출하는 함수: net.DialTimeout\n문자열: \"198.51.100.77:3333\""}
-        (text, _), model = self.compose(result, {"answer": "이 함수는 198.51.100.77:3333에 접속하는 함수로 해석됩니다."})
-        self.assertIn("'이 함수는 ~하는 함수로 해석됩니다'", "\n".join(m["content"] for m in model.seen[0][0]))
-        self.assertTrue(text.startswith("이 함수는 198.51.100.77:3333에 접속하는 함수로 해석됩니다."))
-
-    def test_cli_commands_and_model_errors_do_not_call_the_model(self):
-        (text, _), model = self.compose({"status": "ok", "message": "run 선택: rs01-s3", "command": True})
-        self.assertEqual((text, model.seen), ("run 선택: rs01-s3", []))
-        (text, _), model = self.compose({"status": "error", "error": "timed out", "error_code": "timeout"})
-        self.assertEqual(model.seen, [])
-        self.assertIn("제한 시간", text)
-
-    def test_when_the_model_fails_code_writes_the_lead(self):
-        row = {"drift_kind": "writable_container_artifact", "path": "/tmp/telemetry-heartbeat", "host_pid": 4434}
-        result = {"status": "ok", "evidence": [envelope("drift", 1, data=[row])]}
-        (text, source), _ = self.compose(result, RuntimeError("timeout"), question="/tmp 변조 흔적 보여 줘")
-        self.assertTrue(text.startswith("변조 흔적 1건입니다"), text)
+    def test_rejected_final_answer_cannot_reach_screen_or_dialogue_lead(self):
+        bad = reply("PID 9999가 확인됐습니다.", "R2")
+        model = Model(bad, bad)
+        answer = AnswerNode(make_agent(model))
+        text, source = answer.compose("프로세스가 무엇인지 설명해 줘", result({"comm": "worker", "host_pid": 412}))
         self.assertEqual(source, "fixed")
+        self.assertNotIn("9999", text)
+        self.assertNotIn("9999", answer.lead)
+        self.assertIn("PID", text.upper())
+        self.assertIn("조회 결과만 표시합니다.", text)
+        self.assertEqual(answer.references, [])
+        self.assertEqual(len(model.seen), 2)
+
+    def test_interpretation_is_visibly_separate_from_observation(self):
+        model = Model(reply("net.DialTimeout을 호출하는 쪽으로 해석됩니다.", "R2", kind="interpretation"))
+        answer = AnswerNode(make_agent(model))
+        evidence = result({"name": "net.DialTimeout"}, view="code")
+        self.assertEqual(answer._model_answer("무엇을 하나요?", evidence),
+                         "해석: net.DialTimeout을 호출하는 쪽으로 해석됩니다.")
+
+    def test_function_purpose_uses_the_exact_current_unit_and_its_calls(self):
+        model = Model(reply("net.DialTimeout을 호출하는 함수로 해석됩니다.", "R1", kind="interpretation"))
+        agent = make_agent(model)
+        agent._code_followup = _Source(run_id="rs01-s3", evidence_id="E-0123456789abcdef", unit_id="func:1",
+                                       name="main.probe", process="worker", node="node-a", pid=21,
+                                       partial=False, lines=((1, "func main.probe()"),), operations=(), flow=None,
+                                       calls=("net.DialTimeout",))
+        writer = AnswerNode(agent)
+        evidence = answer_routed(agent, {"kind": "purpose"})
+        text, _ = writer.compose("이 함수는 무슨 함수야?", evidence)
+        self.assertTrue(text.startswith("해석: net.DialTimeout을 호출하는 함수로 해석됩니다."))
+        payload = json.loads(model.seen[0][0][-1]["content"].rsplit("\n\n", 1)[1])
+        self.assertEqual(payload["references"]["R1"]["data"]["calls"], ["net.DialTimeout"])
+        self.assertEqual(writer.references[0]["evidence_id"], agent._code_followup.evidence_id)
+        self.assertIsNone(writer._model_answer("다른 함수는?", {**evidence, "unit_id": "func:2"}))
+        self.assertEqual(len(model.seen), 1)
+
+    def test_partial_count_is_not_an_exact_claim(self):
+        source = result({"comm": "worker"}, total=30)["evidence"]
+        source["digest"].update(partial=True)
+        catalog = _answer_catalog({source["id"]: source})
+        self.assertEqual(catalog["R1"]["data"]["state"], "lower_bound")
+        model = Model(reply("프로세스 30건입니다.", "R1"), reply("프로세스 30건 이상입니다.", "R1"))
+        answer = AnswerNode(make_agent(model))
+        self.assertEqual(answer._model_answer("확인 범위를 설명", {"status": "limited", "evidence": source}),
+                         "프로세스 30건 이상입니다.")
+
+    def test_bound_applies_without_native_paging_and_excludes_other_runs(self):
+        evidence = result(*(activity(i) for i in range(1, 81)), view="activities", total=2000)
+        wrong = result({"subject_label": "different-run"}, view="activities")["evidence"]
+        wrong["id"] = "E-1111111111111111"
+        wrong["run_id"] = "old-run"
+        evidence["evidence"] = [evidence["evidence"], wrong]
+        model = Model({"sentences": []})
+        agent = make_agent(model)
+        self.assertIsNone(AnswerNode(agent)._model_answer("어떤 동작인가요?", evidence))
+        agent.call.assert_not_called()
+        payload = json.loads(model.seen[0][0][-1]["content"].rsplit("\n\n", 1)[1])
+        refs = payload["references"]
+        self.assertLessEqual(sum(row["kind"] == "row" for row in refs.values()), 24)
+        self.assertLessEqual(len(json.dumps(refs, ensure_ascii=False, separators=(",", ":")).encode()), _ANSWER_BYTES)
+        self.assertNotIn("different-run", str(refs))
+
+    def test_fixed_list_count_and_operational_messages_use_no_answer_model(self):
+        model = Model()
+        agent = make_agent(model, plan={"need": "show", "screens": [{"view": "sockets"}]})
+        answer = AnswerNode(agent)
+        evidence = result({"protocol": "tcp"}, view="sockets", total=16, selector={"destination_scope": "public"})
+        text, source = answer.compose("공인 목적지 소켓 목록 보여 줘", evidence)
+        self.assertIn("16건", text)
+        self.assertEqual(source, "fixed")
+        text, _ = answer.compose("공인 목적지 소켓 몇 개야?", evidence)
+        self.assertTrue(text.startswith("소켓(공인 목적지 기준) 16건"))
+        clarifying = {"status": "clarification", "message": "어떤 PID인지 지정해 주세요."}
+        self.assertEqual(answer.compose("그것", clarifying)[0], clarifying["message"])
+        approval = {"id": "one", "action": "cleanup", "details": {"target": "reports"}}
+        self.assertIn("300초", answer.compose("정리해", {"status": "approval_required", "approval": approval})[0])
+        self.assertEqual(answer.compose("/use rs01", {"status": "ok", "command": True, "message": "run 선택"})[0], "run 선택")
+        self.assertEqual(answer.compose("조사", {"status": "ok", "answer_mode": "verified_facts",
+                                                  "message": "확인한 행위 24건"})[0], "확인한 행위 24건")
+        self.assertEqual(model.seen, [])
 
 
 class LeadAnswerTests(unittest.TestCase):
@@ -293,6 +219,14 @@ class LeadAnswerTests(unittest.TestCase):
     def test_an_empty_lookup_says_so_with_the_unfiltered_count(self):
         result = {"status": "ok", "evidence": [envelope("sockets", 0, unfiltered=1775)]}
         self.assertEqual(lead_answer("누구야?", {"ask": "list"}, result), "이 조건으로 찾은 소켓은 없습니다(조건 없이 보면 1775건).")
+
+    def test_distinct_indicator_count_uses_groups_only_when_requested(self):
+        for selector in ({"distinct": True}, {"option": ["distinct"]}, {}):
+            with self.subTest(selector=selector):
+                evidence = result(view="indicators", total=8, selector=selector)
+                expected = "고유 지표 8개" if selector else "지표 8건"
+                self.assertTrue(first_line("몇 개야?", {"ask": "count"}, evidence).startswith(expected))
+                self.assertTrue(lead_answer("보여 줘", {"ask": "list"}, evidence).startswith(expected))
 
 
 if __name__ == "__main__":

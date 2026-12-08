@@ -2,7 +2,7 @@
 from copy import deepcopy
 import re
 
-from mcp_server.rrudrok_cli import GLOBAL_FILTERS
+from mcp_server.rrudrok_cli import GLOBAL_FILTERS, TYPED_QUERY_FILTERS
 
 from ..evidence import semantic_selector
 from ..manual import SELECTORS
@@ -258,8 +258,11 @@ def run(agent, decision, *, run_id=None, whole_run=False, infer_pid=True, answer
             if not all(_code_row_matches(row, args) for row in code_rows):
                 return {"status": "unverified", "answer_state": "mismatch",
                         "message": "조회 결과의 함수 소유 프로세스나 함수 식별자가 요청과 일치하지 않습니다."}
-        if where or "pid" in decision.filters or (decision.view == "processes" and args.get("kind") and args.get("query")):
-            expected = {key: args[key] for key in ("kind", "query", "where", "pid", "pod", "node") if key in args}
+        typed_read = any(key in args for key in TYPED_QUERY_FILTERS)
+        if typed_read or where or "pid" in decision.filters or (
+                decision.view == "processes" and args.get("kind") and args.get("query")):
+            keys = ("kind", "query", "where", "pid", "pod", "node", *TYPED_QUERY_FILTERS)
+            expected = {key: args[key] for key in keys if key in args}
             result = {**result, "query_requirements": [{"view": decision.view, "selector": expected}]}
     if check is not None:
         check = checked_rows(check, result)

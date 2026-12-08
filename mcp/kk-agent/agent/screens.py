@@ -390,6 +390,10 @@ def visible_pod_names(evidence) -> frozenset[str]:
 def row_target(view: str, kind: str, row: dict) -> dict:
     """What a numbered row points at, for #n: its pod (by UID when known), and
     for a function row the function itself (cells/query_fixed.py)."""
+    if view == "indicators" and type(row.get("occurrence_count")) is int:
+        # The representative observation's pod is not a scope of the value group.
+        value = row.get("indicator_value")
+        return {"ioc": value} if isinstance(value, str) and value else {}
     if kind in ("between", "peer_relations"):
         # The other side of a relation; a pod list row is the pod itself.
         prefix = "dst_" if row.get("dst_pod_uid") or row.get("dst_pod_name") else "src_"
@@ -696,7 +700,8 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
     table = envelope.get("digest") if isinstance(envelope.get("digest"), dict) else {}
     selector = envelope.get("selector") if isinstance(envelope.get("selector"), dict) else {}
     conditions = [f"{key}={v(selector[key], 40)}" for key in
-                  ("kind", "query", "section", "node", "pid", "comm", "scope", "distinct", "target_only") if selector.get(key)]
+                  ("kind", "query", "value_match", "section", "node", "pid", "comm",
+                   "scope", "destination_scope", "distinct", "target_only") if selector.get(key)]
     excluded = selector.get("exclude_namespace")
     if excluded:
         names = excluded if isinstance(excluded, list) else [excluded]
@@ -722,7 +727,17 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
         title += f" · 파드 {v(pod_scope, 120)}만"
     lines = [f"■ {title} [{envelope.get('id')}]"]
     rows = display_rows(envelope)
-    lines.extend(digest_lines(display_view, table, rows))
+    overview = digest_lines(display_view, table, rows)
+    grouped_indicators = view == "indicators" and (selector.get("distinct") or "distinct" in options)
+    if grouped_indicators and overview and type(table.get("total")) is int:
+        counts = [row.get("occurrence_count") for _, row in rows]
+        partial = table.get("partial") and not table.get("known_total")
+        observations = (f" · 관측 {sum(counts)}건" if not partial and rows and table["total"] == len(rows)
+                        and all(type(count) is int for count in counts) else "")
+        overview[0] = f"고유 지표 {table['total']}개{' 이상' if partial else ''}{observations}"
+    lines.extend(overview)
+    if view == "conntrack" and selector.get("destination_scope") == "public":
+        lines.append("공인 목적지 기준 · 커널 연결 추적에서 관측된 원래 목적지")
     data = envelope.get("data")
     if view == "code" and isinstance(data, dict) and isinstance(data.get("pseudocode"), list):
         lines.extend(code_lines(data))
@@ -755,7 +770,8 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
         lines.append("이 조건으로 조회된 항목이 0건입니다. 수집 범위 밖이었을 수 있으니 '없었다'는 뜻은 아닙니다.")
     elif rows and type(total) is int and total > len(rows):
         order = " (중요한 순: Pod 덤프 → 살아 있는 프로세스 → 이름 있는 파드)" if view == "pods" else ""
-        lines.append(f"전체 {total}건 중 {len(rows)}건 표시{order}. 나머지는 조건(종류·파드·검색어)을 붙여 물어봐 주세요.")
+        unit = "개" if grouped_indicators else "건"
+        lines.append(f"전체 {total}{unit} 중 {len(rows)}{unit} 표시{order}. 나머지는 조건(종류·파드·검색어)을 붙여 물어봐 주세요.")
     if view == "namespaces" and "host" in options:
         if any("matching_pods" in row for _, row in rows):
             lines.append("같은 노드·네임스페이스 inode에서 연결된 파드 관측값입니다. Kubernetes 설정 확인은 별도입니다.")

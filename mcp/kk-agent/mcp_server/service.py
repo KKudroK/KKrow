@@ -561,6 +561,8 @@ class Service:
         if type(offset) is not int or not 0<=offset<=1000000:raise ValueError("Invalid offset")
         options = kwargs.get("option")
         option_arguments(view, options, **{key: kwargs[key] for key in SHOW_FILTERS if key in kwargs})
+        if kwargs.get("value_match") is not None and not kwargs.get("query"):
+            raise ValueError("value_match requires an indicator query")
         socket_filters = view == "sockets" and "filters" in (options or ())
         status=self.get_status(run_id)
         if status["status"]!="complete":return {"status":"not_ready","run_id":run_id,"job_status":status["status"]}
@@ -626,7 +628,7 @@ class Service:
         if filtered and view != "find" and not socket_filters and (legacy_list or table.get("total") == 0):
             # Native pages already have an exact total; probe only a definitive zero.
             # Legacy views retain the comparison when the bounded probe fits.
-            base_selectors = {k:v for k,v in kwargs.items() if k not in ("kind", "query")}
+            base_selectors = {k:v for k,v in kwargs.items() if k not in ("kind", "query", "value_match")}
             try:
                 if legacy_list:
                     base = self.cli.show(path,view,limit=PAGE_ROWS,offset=0,**base_selectors)
@@ -1125,6 +1127,8 @@ class Service:
         if view != "pod" and view not in ROW_FIELDS:
             raise ValueError("Search requires a row view")
         option_arguments(view, selectors.get("option"), **{key: selectors[key] for key in SHOW_FILTERS if key in selectors})
+        if selectors.get("value_match") is not None and not selectors.get("query"):
+            raise ValueError("value_match requires an indicator query")
         section=selectors.get("section")
         keys = ([k for s in str(section).split(",") for k in POD_LISTS.get(s,())]
                 if view=="pod" and section else list(ALL_POD_LISTS) if view=="pod" else list(self._DICT_LISTS.get(view,())))

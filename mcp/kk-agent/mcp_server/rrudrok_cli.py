@@ -34,7 +34,8 @@ COMMANDS = {
     "threads": {"query": "--syscall"}, "anomalies": {"kind": "--kind"}, "vmas": {"query": "--path"},
     "namespaces": {"kind": "--kind"}, "open-files": {"kind": "--kind", "query": "--path"},
     "files": {"query": "--path", "exclude_namespace": "--exclude-namespace"}, "pipes": {},
-    "sockets": {"kind": "--protocol", "query": "--ip"}, "conntrack": {"kind": "--protocol", "query": "--ip"},
+    "sockets": {"kind": "--protocol", "query": "--ip"},
+    "conntrack": {"kind": "--protocol", "query": "--ip", "destination_scope": "--destination-scope"},
     "neighbors": {"query": "--ip"}, "buffers": {"kind": "--kind", "query": "--search"},
     "host-accesses": {"kind": "--kind"}, "log": {"query": "--search"},
     "carved": {"kind": "--kind", "query": "--search"},
@@ -43,14 +44,17 @@ COMMANDS = {
     "bindings": {"kind": "--runtime", "query": "--object", "comm": "--comm"},
     "secrets": {"kind": "--kind"}, "sessions": {"kind": "--protocol", "query": "--search"},
     "between": {"kind": "--kind", "query": "--peer"}, "drift": {"kind": "--kind", "query": "--path"},
-    "diff": {"kind": "--category", "query": "--stem"}, "indicators": {"kind": "--kind", "query": "--value", "scope": "--scope"},
+    "diff": {"kind": "--category", "query": "--stem"},
+    "indicators": {"kind": "--kind", "query": "--value", "scope": "--scope", "value_match": "--value-match"},
     "activities": {"kind": "--verb", "query": "--object", "exclude_namespace": "--exclude-namespace"},
     "timeline": {"kind": "--state", "exclude_namespace": "--exclude-namespace"},
     "find": {"query": POSITIONAL},
 }
 OPTION_LIMIT = 3
-SHOW_FILTERS = ("scope", "distinct", "target_only", "exclude_namespace", "comm")
-IP_SCOPES = ("public", "private", "link_local", "loopback")
+SHOW_FILTERS = ("scope", "destination_scope", "value_match", "distinct", "target_only", "exclude_namespace", "comm")
+IP_SCOPES = ("public", "private", "link_local", "loopback", "other")
+VALUE_MATCHES = ("prefix", "contains", "eq")
+TYPED_QUERY_FILTERS = ("scope", "destination_scope", "value_match")
 OPTIONS = {
     "sockets": {"filters": ("--filters",), "timewait": ("--timewait-only",)},
     "secrets": {"cross_pod": ("--cross-pod",), "cross_node": ("--cross-node",), "sightings": ("--sightings",)},
@@ -111,6 +115,10 @@ def option_arguments(view, option, **filters):
             raise ValueError(f"show {view} does not take {name}")
         if name == "scope" and (value not in IP_SCOPES or ("public" in option and value != "public")):
             raise ValueError("Invalid indicator scope")
+        if name == "destination_scope" and value not in IP_SCOPES:
+            raise ValueError("Invalid destination IP scope")
+        if name == "value_match" and value not in VALUE_MATCHES:
+            raise ValueError("Invalid value match")
         values = value if name == "exclude_namespace" and isinstance(value, list) else [value]
         arguments.extend((flag, selector(item, name)) for item in values)
     return tuple(dict.fromkeys(arguments))
@@ -232,6 +240,8 @@ class RrudrokCLI:
     def show(self, result_dir:Path, view:str, *, pod=None,kind=None,query=None,section=None,option=None,limit=50,offset=0,pid=None,node=None,detail=False,all=False,_page=False,_timeout_s=None,**filters):
         if view not in COMMANDS:
             raise ValueError("Unsupported rrudrok view")
+        if filters.get("value_match") is not None and query is None:
+            raise ValueError("value_match requires an indicator query")
         if type(limit) is not int or not 1<=limit<=1000 or type(offset) is not int or offset<0:
             raise ValueError("Invalid pagination")
         args=["show","--out",str(result_dir),"--limit",str(limit),"--offset",str(offset)]

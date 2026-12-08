@@ -555,6 +555,10 @@ _PLAN_GUIDE = (
     "intent가 none이 아니면 앱이 그 확인에 필요한 화면을 직접 읽으므로 screens=[]로 둘 수 있다.\n"
     "- query: 질문이나 메모에 나온 값(IP·경로·포트·함수 이름·검색어)만 그대로 쓴다. 값을 지어내지 않는다. "
     "프로세스는 query가 아니라 target으로 정한다.\n"
+    "- indicators의 value_match는 시작값 prefix, 포함 contains, 일치 eq. 외부 IOC 목록은 kind=ip, scope=public. "
+    "도메인·전체 목록은 scope=all. 값 목록은 distinct로 묶는다.\n"
+    "- 외부 통신은 conntrack의 destination_scope=public. 범위 조건이 없으면 all, 모호하면 되묻는다. "
+    "이전 범위는 그 결과를 이어서 요청할 때만 쓴다.\n"
     "- kind·option: 이번 질문의 뜻이 그 조건일 때만 쓴다. 이전 질문의 조건을 가져오지 않는다. option은 최대 3개 배열.\n"
     "- need: show = 고른 화면을 보여 주면 답이 된다(목록·건수·있는지·상세·원문). "
     "explain = 읽은 근거로 설명·비교·판단해야 답이 된다. "
@@ -578,6 +582,7 @@ _SYSTEM = (
     "[앞 대화]와 메모([현재 조사 대상]·[직전 화면]·[되물은 말])를 보고 무엇을 가리키는지 풀어 쓴다.\n"
     "- scope: 이 덤프·분석 결과·서버·보고서에 관한 질문이면 project, 포렌식·쿠버네티스 일반 개념만 물으면 general, "
     "그 밖의 이야기면 off. general·off이면 route=none, action=null.\n"
+    "- IOC 지표 등 결과를 보여 달라면 run 이름 없이도 project. 정의·원리만 물으면 general.\n"
     "- route·action: 칸 설명서의 칸과 도구 이름만 쓴다. query의 action은 null이고, [직전 의사코드]의 함수를 이어서 "
     "설명해 달라는 질문만 explain_code다.\n"
     "- refs: 질문이 [직전 화면]의 #번호 항목을 가리키면 그 번호, 아니면 [].\n"
@@ -623,6 +628,10 @@ _EXAMPLES = (
     ("PID 4242가 연 소켓 보여 줘", None,
      _answer("PID 4242 프로세스의 소켓", "project", "query",
              plan={"target": {"from": "question", "pid": 4242}, "screens": [{"view": "sockets"}], "need": "show"})),
+    ("74로 시작하는 외부 IOC 목록", None,
+     _answer("74로 시작하는 공인 IP 지표", "project", "query",
+             plan={"target": _NO_TARGET, "screens": [{"view": "indicators", "kind": "ip", "query": "74.",
+                       "value_match": "prefix", "scope": "public", "option": ["distinct"]}], "need": "show"})),
     ("kube-proxy 프로세스가 무슨 일을 하는지 알려 줘", None,
      _answer("kube-proxy 프로세스의 역할", "project", "query",
              plan={"target": {"from": "question", "name": "kube-proxy"}, "screens": [], "need": "explain",

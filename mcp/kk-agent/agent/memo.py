@@ -211,7 +211,7 @@ def _plan_screens(screens) -> list:
         if not isinstance(screen, dict) or not isinstance(screen.get("view"), str):
             continue
         item = {"view": screen["view"]}
-        for key in ("kind", "query"):
+        for key in ("kind", "query", "scope", "destination_scope", "value_match"):
             if isinstance(screen.get(key), str):
                 item[key] = screen[key][:200]
         options = [o for o in screen.get("option") or () if isinstance(o, str)]
@@ -276,7 +276,8 @@ def reads(result: dict, decision=None) -> str:
     for env in [env for env in envelopes if isinstance(env, dict) and env.get("view")][:4]:
         selector = env.get("selector") if isinstance(env.get("selector"), dict) else {}
         digest = env.get("digest") if isinstance(env.get("digest"), dict) else {}
-        conditions = [f"{key}={selector[key]}" for key in ("kind", "query", "section", "pid", "node")
+        conditions = [f"{key}={selector[key]}" for key in ("kind", "query", "section", "pid", "node", "pod",
+                                                         "scope", "destination_scope", "value_match")
                       if selector.get(key) not in (None, "", [], {})]
         if selector.get("option"):
             conditions.append("option=" + "+".join(str(o) for o in selector["option"]))
@@ -313,8 +314,12 @@ def note_turn(state: dict, question: str, result: dict, message: str, decision=N
         answer = "(글로 쓴 답 없이 결과 화면만 보였습니다)"
     turn = {"question": _said(question, DIALOGUE_QUESTION_CHARS, typed=True),
             "answer": _said(answer, DIALOGUE_ANSWER_CHARS), "reads": reads(result, decision)}
+    refs = [ref["evidence_id"] for ref in result.get("answer_refs") or () if ref.get("evidence_id")]
+    if refs:
+        turn["evidence_ids"] = list(dict.fromkeys(refs))[:6]
     if same_turn and turns:
-        turns[-1] = {**turns[-1], "answer": turn["answer"], "reads": turn["reads"] or turns[-1].get("reads", "")}
+        turns[-1] = {**turns[-1], **turn, "question": turns[-1]["question"],
+                     "reads": turn["reads"] or turns[-1].get("reads", "")}
     else:
         turns.append(turn)
     del turns[:-DIALOGUE_TURNS]
@@ -328,6 +333,8 @@ def dialogue_text(state: dict) -> str:
         block = f"분석가: {turn.get('question', '')}\n답: {turn.get('answer') or '(답 없음)'}"
         if turn.get("reads"):
             block += f"\n조회: {turn['reads']}"
+        if turn.get("evidence_ids"):
+            block += "\n근거: " + ", ".join(turn["evidence_ids"])
         blocks.append(block)
     return "\n---\n".join(blocks)
 

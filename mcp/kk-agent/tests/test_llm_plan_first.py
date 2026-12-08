@@ -42,6 +42,46 @@ class KeepTheModelPlanTests(unittest.TestCase):
                          [{"view": "indicators"}])
         self.assertEqual(plan({**screen, "view": "sockets"})["screens"], [{"view": "sockets"}])
 
+    def test_typed_predicates_survive_rephrasing_and_a_followup(self):
+        prefix = {"view": "indicators", "kind": "ip", "query": "74.", "value_match": "prefix",
+                  "option": ["distinct"]}
+        self.assertEqual(ground(plan(prefix), "74로 시작하는 IP 목록 보여 줘")["screens"], [prefix])
+        self.assertEqual(ground(plan(prefix), "그중에서 이어서 보여 줘",
+                                basis="지표(kind=ip, query=74., value_match=prefix)")["screens"], [prefix])
+        self.assertEqual(ground(plan({"view": "indicators"}), "이번에는 전체 지표", previous=[prefix])["screens"],
+                         [{"view": "indicators"}])
+        for screen, question in (({"view": "indicators", "scope": "public"}, "외부 IoC 목록 보여 줘"),
+                                 ({"view": "conntrack", "destination_scope": "public"}, "외부 통신 흔적 보여 줘")):
+            with self.subTest(question=question):
+                self.assertEqual(ground(plan(screen), question)["screens"], [screen])
+
+    def test_invalid_typed_predicates_never_widen_a_read(self):
+        for screen in ({"view": "indicators", "value_match": "eq"},
+                       {"view": "indicators", "query": "api", "value_match": "fuzzy"},
+                       {"view": "indicators", "destination_scope": "public"},
+                       {"view": "sockets", "scope": "public"}):
+            with self.subTest(screen=screen), self.assertRaises(ValueError):
+                plan(screen)
+        screen = {"view": "indicators", "kind": "ip", "query": "91.", "value_match": "prefix"}
+        with self.assertRaises(ValueError):
+            ground(plan(screen), "특정 파드 통신 목록")
+
+    def test_model_makes_address_scope_explicit_for_indicator_and_conntrack_reads(self):
+        from jsonschema import Draft202012Validator
+        from agent.cells.query import schema
+        validator = Draft202012Validator(schema()["properties"]["screens"]["items"])
+        for view, field in (("indicators", "scope"), ("conntrack", "destination_scope")):
+            with self.subTest(view=view):
+                self.assertFalse(validator.is_valid({"view": view}))
+                self.assertTrue(validator.is_valid({"view": view, field: "public"}))
+                self.assertTrue(validator.is_valid({"view": view, field: "all"}))
+                self.assertEqual(plan({"view": view, field: "all"})["screens"], [{"view": view}])
+
+    def test_grouped_indicator_reference_names_the_value_without_inheriting_a_pod(self):
+        from agent.screens import row_target
+        row = {"indicator_value": "74.1.2.3", "pod_uid": "first-observation", "occurrence_count": 7}
+        self.assertEqual(row_target("indicators", "indicators", row), {"ioc": "74.1.2.3"})
+
     def test_a_kind_said_in_other_words_stays(self):
         grounded = ground(plan({"view": "processes", "kind": "exited_slab"}), "이미 죽은 프로세스들 보여줘")
         self.assertEqual(grounded["screens"], [{"view": "processes", "kind": "exited_slab"}])
