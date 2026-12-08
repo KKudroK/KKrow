@@ -76,70 +76,6 @@ struct Node {
     processes: BTreeMap<String, Process>,
 }
 
-impl Node {
-    fn summary_work(&self) -> Work {
-        let mut work = Work::default();
-        let done = self.storage.ended.is_some();
-        for child in [&self.input, &self.kernel, &self.storage]
-            .into_iter()
-            .chain(self.processes.values().map(|p| &p.work))
-        {
-            if let Some(start) = child.started {
-                work.started = Some(work.started.map_or(start, |s| s.min(start)));
-            }
-            work.issue |= child.issue;
-        }
-        if done {
-            work.ended = self.storage.ended;
-        }
-        let failed = matches!(self.kernel.status.as_str(), "aborted" | "failed")
-            || matches!(self.storage.status.as_str(), "aborted" | "failed");
-        work.status = if done {
-            if work.issue {
-                "partial"
-            } else {
-                "complete"
-            }
-        } else if failed {
-            "failed"
-        } else if work.started.is_some() {
-            "running"
-        } else {
-            "pending"
-        }
-        .into();
-        work
-    }
-
-    fn compact_note(&self, stopped: bool) -> String {
-        let total = self.processes.len();
-        let done = self
-            .processes
-            .values()
-            .filter(|p| p.work.ended.is_some())
-            .count();
-        if self.summary_work().status(stopped) == "running" {
-            if self.storage.status == "running" {
-                if total > 0 {
-                    format!("  ({done}/{total} procs · saving)")
-                } else {
-                    "  (saving)".into()
-                }
-            } else if self.kernel.ended.is_none() {
-                "  (kernel)".into()
-            } else if total > 0 {
-                format!("  ({done}/{total} procs)")
-            } else {
-                String::new()
-            }
-        } else if total > 0 {
-            format!("  ({done}/{total} procs)")
-        } else {
-            String::new()
-        }
-    }
-}
-
 fn paint(color: bool, code: &str, text: &str) -> String {
     if color && !code.is_empty() {
         format!("\x1b[{code}m{text}\x1b[0m")
@@ -426,90 +362,6 @@ impl Dashboard {
         lines.push(String::new());
         lines.extend(self.footer_lines(now, color));
         lines
-    }
-
-    /// Compact one-row-per-node view used while running when the full tree is
-    /// taller than the terminal, avoiding both rotating pages and scrollback corruption.
-    pub fn render_compact(&self, now: f64, color: bool) -> Vec<String> {
-        let mut lines = self.header_lines(now, color);
-        lines.push(format_row(
-            color,
-            self.finished,
-            now,
-            "",
-            "Step 2/4: Analyzing nodes",
-            &self.analysis_work(),
-        ));
-        for (name, node) in &self.nodes {
-            let work = node.summary_work();
-            let node_label = paint(color, "1;36", &format!("Node {}", safe_label(name)));
-            lines.push(format!(
-                "{}{}",
-                format_row(color, self.finished, now, "    ", &node_label, &work),
-                node.compact_note(self.finished)
-            ));
-        }
-        lines.push(String::new());
-        lines.extend(self.footer_lines(now, color));
-        lines
-    }
-
-    /// Minimal four-step fallback when even the one-row-per-node view exceeds terminal height.
-    pub fn render_summary(&self, now: f64, color: bool) -> Vec<String> {
-        let mut lines = self.header_lines(now, color);
-        let total_nodes = self.nodes.len();
-        let done_nodes = self
-            .nodes
-            .values()
-            .filter(|n| n.storage.ended.is_some())
-            .count();
-        let total_procs: usize = self.nodes.values().map(|n| n.processes.len()).sum();
-        let done_procs: usize = self
-            .nodes
-            .values()
-            .flat_map(|n| n.processes.values())
-            .filter(|p| p.work.ended.is_some())
-            .count();
-        let counts = if total_nodes > 0 {
-            format!("  ({done_nodes}/{total_nodes} nodes · {done_procs}/{total_procs} procs)")
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "{}{counts}",
-            format_row(
-                color,
-                self.finished,
-                now,
-                "",
-                "Step 2/4: Analyzing nodes",
-                &self.analysis_work(),
-            )
-        ));
-        lines.extend(self.footer_lines(now, color));
-        lines
-    }
-
-    /// Pick the most detailed non-paging layout that fits inside the live viewport,
-    /// and always emit the full tree once analysis completes.
-    pub fn render_for_viewport(
-        &self,
-        now: f64,
-        color: bool,
-        width: usize,
-        height: usize,
-        full: bool,
-    ) -> Vec<String> {
-        let full_lines = frame(&self.render(now, color), width);
-        let max_live_rows = height.saturating_sub(2).max(6);
-        if full || full_lines.len() <= max_live_rows {
-            return full_lines;
-        }
-        let compact = frame(&self.render_compact(now, color), width);
-        if compact.len() <= max_live_rows {
-            return compact;
-        }
-        frame(&self.render_summary(now, color), width)
     }
 }
 
@@ -810,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn viewport_uses_compact_live_view_when_tall_and_expands_full_tree_on_finish() {
+    fn full_tree_never_collapses_pods_or_processes_for_large_clusters() {
         let mut d = Dashboard::default();
         for n in 0..4 {
             let node = format!("cm-prod-node-{n}");
@@ -829,29 +681,18 @@ mod tests {
                 );
             }
         }
-        // Full tree is > 40 lines; in a 30-row terminal live view collapses to compact
-        // node-per-row (12 lines) with Step 1-4 and all 4 nodes visible at once.
-        let full_count = d.render(500.0, false).len();
-        assert!(full_count > 40);
-        let live = d.render_for_viewport(500.0, true, 90, 30, false);
-        assert!(live.len() <= 28);
-        let live_plain = crate::render::strip_ansi(&live.join("\n"));
-        assert!(live_plain.contains("Step 1/4: Validating inputs"));
-        assert!(live_plain.contains("Step 2/4: Analyzing nodes"));
-        assert!(live_plain.contains("Node cm-prod-node-0"));
-        assert!(live_plain.contains("Node cm-prod-node-3"));
-        assert!(live_plain.contains("(4/8 procs)"));
-        assert!(live_plain.contains("Step 3/4: Linking nodes"));
-        assert!(live_plain.contains("Step 4/4: Finalizing results"));
-        assert!(!live_plain.contains("View "));
-
-        // Tiny 10-row terminal falls back to the 8-line 4-step summary.
-        let tiny = d.render_for_viewport(500.0, false, 90, 10, false);
-        assert!(tiny.len() <= 8);
-        assert!(tiny.join("\n").contains("0/4 nodes · 16/32 procs"));
-
-        // On completion, full=true always emits the complete tree regardless of height.
-        let final_tree = d.render_for_viewport(500.0, false, 90, 30, true);
-        assert_eq!(final_tree.len(), full_count);
+        let rendered = d.render(500.0, true);
+        let plain = crate::render::strip_ansi(&rendered.join("\n"));
+        assert!(rendered.len() > 40);
+        assert!(plain.contains("Step 1/4: Validating inputs"));
+        assert!(plain.contains("Step 2/4: Analyzing nodes"));
+        for n in 0..4 {
+            assert!(plain.contains(&format!("Node cm-prod-node-{n}")));
+        }
+        assert_eq!(plain.matches("Pod web  (8 processes)").count(), 4);
+        assert_eq!(plain.matches("PID 42 app · Go go1.26.0").count(), 32);
+        assert!(plain.contains("Step 3/4: Linking nodes"));
+        assert!(plain.contains("Step 4/4: Finalizing results"));
+        assert!(!plain.contains("View "));
     }
 }

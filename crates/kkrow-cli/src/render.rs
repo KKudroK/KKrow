@@ -22,6 +22,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::IsTerminal;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(test)]
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Copy)]
@@ -92,6 +93,7 @@ impl Colorizer {
     }
 }
 
+#[cfg(test)]
 pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars();
@@ -113,6 +115,7 @@ pub fn strip_ansi(input: &str) -> String {
     out
 }
 
+#[cfg(test)]
 pub fn visible_width(input: &str) -> usize {
     strip_ansi(input)
         .chars()
