@@ -1185,9 +1185,12 @@ pub(crate) struct FdOmissions {
     process_cap: usize,
     global_cap: usize,
     slot_cap: usize,
+    budget_uninspected: Option<std::ops::Range<usize>>,
     unreadable: usize,
     without_bitmap: usize,
     unreadable_ranges: Vec<std::ops::Range<usize>>,
+    conflicts: usize,
+    conflict_ranges: Vec<std::ops::Range<usize>>,
     table: Option<&'static str>,
 }
 
@@ -1202,12 +1205,34 @@ impl FdOmissions {
     fn unreadable_slot(&mut self, fd: usize, missing_bitmap: bool) {
         self.unreadable += 1;
         self.without_bitmap += usize::from(missing_bitmap);
-        if let Some(range) = self.unreadable_ranges.last_mut().filter(|r| r.end == fd) {
-            range.end += 1;
-        } else {
-            self.unreadable_ranges.push(fd..fd + 1);
-        }
+        record_fd_range(&mut self.unreadable_ranges, fd);
     }
+}
+
+fn record_fd_range(ranges: &mut Vec<std::ops::Range<usize>>, fd: usize) {
+    if let Some(range) = ranges.last_mut().filter(|r| r.end == fd) {
+        range.end += 1;
+    } else {
+        ranges.push(fd..fd + 1);
+    }
+}
+
+fn format_fd_ranges(ranges: &[std::ops::Range<usize>]) -> String {
+    let mut labels: Vec<_> = ranges
+        .iter()
+        .take(8)
+        .map(|r| {
+            if r.len() == 1 {
+                r.start.to_string()
+            } else {
+                format!("{}-{}", r.start, r.end - 1)
+            }
+        })
+        .collect();
+    if ranges.len() > labels.len() {
+        labels.push(format!("and {} more ranges", ranges.len() - labels.len()));
+    }
+    labels.join(", ")
 }
 
 #[derive(Default)]
@@ -1237,34 +1262,35 @@ impl LiveFdCoverage {
                 o.slot_cap
             ));
         }
+        let uninspected = o.budget_uninspected.as_ref().map_or(0, |r| {
+            reasons.push(format!(
+                "{} uninspected slots starting at FD {} (budget exhausted)",
+                r.len(),
+                r.start
+            ));
+            r.len()
+        });
+        if o.conflicts > 0 {
+            reasons.push(format!(
+                "{} FD slots [{}] with a file pointer but a clear open_fds bit",
+                o.conflicts,
+                format_fd_ranges(&o.conflict_ranges)
+            ));
+        }
         if o.unreadable > 0 {
-            // Keep the evidence counts exact even for a badly fragmented dump.
-            let mut ranges: Vec<_> = o
-                .unreadable_ranges
-                .iter()
-                .take(8)
-                .map(|r| {
-                    if r.len() == 1 {
-                        r.start.to_string()
-                    } else {
-                        format!("{}-{}", r.start, r.end - 1)
-                    }
-                })
-                .collect();
-            if o.unreadable_ranges.len() > ranges.len() {
-                ranges.push(format!(
-                    "and {} more ranges",
-                    o.unreadable_ranges.len() - ranges.len()
-                ));
-            }
             reasons.push(format!("{} unreadable FD slots [{}] ({} marked open, {} without a readable open_fds bitmap)",
-                o.unreadable, ranges.join(", "), o.unreadable - o.without_bitmap, o.without_bitmap));
+                o.unreadable, format_fd_ranges(&o.unreadable_ranges), o.unreadable - o.without_bitmap, o.without_bitmap));
         }
         if let Some(field) = o.table {
             reasons.push(format!("one unavailable FD table ({field}, size unknown)"));
         }
         if !reasons.is_empty() {
-            self.omitted += (o.process_cap + o.global_cap + o.slot_cap + o.unreadable) as i64
+            self.omitted += (o.process_cap
+                + o.global_cap
+                + o.slot_cap
+                + uninspected
+                + o.conflicts
+                + o.unreadable) as i64
                 + i64::from(o.table.is_some());
             self.details
                 .push(format!("PID {pid}: {}", reasons.join(", ")));
@@ -1350,22 +1376,29 @@ fn scan_fd_slots(
     let mut installed = 0;
     for word in 0..words {
         let first = word * 64;
-        let valid = u64::MAX >> (64 - (slots - first).min(64));
+        // Still count exact omissions in small tails. Reading a large table
+        // after the output budget is spent would only refine diagnostics.
+        if slots - first > PROCESS_FD_LIMIT
+            && (installed >= budget.per_process || found.len() >= budget.remaining)
+        {
+            omissions.budget_uninspected = Some(first..slots);
+            break;
+        }
         let open = bitmap.get(word);
-        // Keep the old pointer scan within the historical window: a snapshot
-        // taken during an update can contain a pointer with a clear bit.
-        let mut candidates = if first < budget.per_process {
-            valid
-        } else {
-            open.unwrap_or(valid) & valid
-        };
-        while candidates != 0 {
-            let bit = candidates.trailing_zeros();
-            candidates &= candidates - 1;
-            let fd = first + bit as usize;
+        for bit in 0..(slots - first).min(64) {
+            let fd = first + bit;
+            let marked_open = open.map(|mask| mask & (1 << bit) != 0);
             match pointers.get(fd) {
                 Some(0) => (), // A reserved FD can have a set bit before installation.
                 Some(ptr) if is_kvaddr(ptr) && ptr.checked_add(4096).is_some() => {
+                    if fd >= budget.per_process && marked_open == Some(false) {
+                        // A torn snapshot can capture a pointer after its bit
+                        // was cleared. Outside the legacy window, report the
+                        // conflict without treating it as an installed FD.
+                        omissions.conflicts += 1;
+                        record_fd_range(&mut omissions.conflict_ranges, fd);
+                        continue;
+                    }
                     if installed >= budget.per_process {
                         omissions.process_cap += 1;
                     } else if found.len() >= budget.remaining {
@@ -1375,8 +1408,8 @@ fn scan_fd_slots(
                     }
                     installed += 1;
                 }
-                _ if open.is_none_or(|mask| mask & (1 << bit) != 0) => {
-                    omissions.unreadable_slot(fd, open.is_none())
+                _ if marked_open != Some(false) => {
+                    omissions.unreadable_slot(fd, marked_open.is_none())
                 }
                 _ => (),
             }
@@ -3052,8 +3085,23 @@ mod fd_scan_tests {
                 (row.skipped_count, row.status.as_str()),
                 (0, "complete_for_policy")
             );
-            // 128+ pages of file pointers exist. Empty high pages are never read.
-            assert!(t.reads.get() < 20);
+            // The scanner checks each table page once, including those whose
+            // bitmap is clear, so a high pointer cannot silently disappear.
+            assert!(t.reads.get() <= 132);
+        }
+    }
+
+    #[test]
+    fn clear_bitmap_with_a_high_file_pointer_reports_the_conflicting_slot() {
+        for cap in [OTHER_FD_LIMIT, PROCESS_FD_LIMIT] {
+            let mut t = Table::new(cap + 2, &[cap - 1, cap, cap + 1]);
+            t.bitmap[cap / 8] &= !1;
+            let (actual, row) = t.scan(cap + 2, Some(BITMAP), cap, MAX_TOTAL_LIVE_FDS);
+            assert_eq!(actual, [cap - 1, cap + 1]);
+            assert_eq!((row.skipped_count, row.status.as_str()), (1, "capped"));
+            assert!(row.reason.contains(&format!(
+                "PID 37: 1 FD slots [{cap}] with a file pointer but a clear open_fds bit"
+            )));
         }
     }
 
@@ -3126,7 +3174,29 @@ mod fd_scan_tests {
         assert!(row
             .reason
             .contains("uninspected slots starting at FD 1048576"));
-        assert!(t.reads.get() < 40);
+        assert!(t.reads.get() <= 2082);
+    }
+
+    #[test]
+    fn exhausted_budgets_bound_large_sparse_table_reads_and_report_uninspected_slots() {
+        let t = Table::new(FD_SLOT_LIMIT, &[0, 1, FD_SLOT_LIMIT - 1]);
+        for (bitmap, per_process, remaining, first_uninspected) in [
+            (Some(BITMAP), OTHER_FD_LIMIT, 0, 0),
+            (None, OTHER_FD_LIMIT, 1, 64),
+            (Some(BITMAP), 1, MAX_TOTAL_LIVE_FDS, 64),
+        ] {
+            let before = t.reads.get();
+            let (actual, row) = t.scan(FD_SLOT_LIMIT, bitmap, per_process, remaining);
+            assert_eq!(actual, [0][..remaining.min(1)]);
+            assert_eq!(
+                row.skipped_count,
+                (FD_SLOT_LIMIT - first_uninspected) as i64 + i64::from(first_uninspected != 0)
+            );
+            assert!(row.reason.contains(&format!(
+                "uninspected slots starting at FD {first_uninspected} (budget exhausted)"
+            )));
+            assert!(t.reads.get() - before <= 2);
+        }
     }
 
     #[test]
