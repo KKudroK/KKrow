@@ -12,6 +12,7 @@ from ..manual import (KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OLD_VERBS, OPTION_S
                       POD_SECTIONS, QUERY_VIEWS, RELATED_QUERIES, REMOVED_SCREENS, SELECTORS, VIEW_WORDS,
                       VIEWS)
 from ..router import NO_VIEW, RouteDecision
+from .. import network_scope, query_context
 from .lookup import comm_prefix, process_selectors
 
 SHOW, INVESTIGATE = NEEDS
@@ -36,6 +37,7 @@ _COMPARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,95}$")
 _ALL_KINDS = sorted({kind for kinds in KINDS.values() for kind in kinds})
 _ALL_OPTIONS = sorted({option for options in OPTIONS.values() for option in options})
 _IP_SCOPE_FIELD = {"indicators": "scope", "conntrack": "destination_scope"}
+_BOUNDARIES = ("cluster_boundary", "external_unspecified")
 
 
 def _typed_screen(screen):
@@ -47,6 +49,7 @@ def schema(*, combined=True, has_code=True) -> dict:
     comes first: which process, then which screens, then the need."""
     screen = {"type": "object", "additionalProperties": False, "required": ["view"],
               "properties": {"view": {"type": "string", "enum": list(VIEWS)},
+                             "inherit": {"anyOf": [query_context.INHERIT_SCHEMA, {"type": "null"}]},
                              "kind": {"type": "string", "enum": _ALL_KINDS},
                              "query": {"type": "string", "minLength": 1, "maxLength": 80},
                              "value_match": {"type": "string", "enum": list(VALUE_MATCHES)},
@@ -60,9 +63,14 @@ def schema(*, combined=True, has_code=True) -> dict:
     # Otherwise an omitted field is indistinguishable from an unscoped request.
     scoped_screens = []
     for view, field in _IP_SCOPE_FIELD.items():
-        scoped_screens.append({**screen, "required": ["view", field], "properties": {
-            **screen["properties"], "view": {"const": view},
-            field: {"type": "string", "enum": ["all", *IP_SCOPES]},
+        base = {**screen["properties"], "view": {"const": view}}
+        non_address_choices = ["all", *(_BOUNDARIES if view == "conntrack" else ())]
+        scoped_screens.append({**screen, "required": ["view", "inherit", field], "properties": {
+            **base, field: {"type": "string", "enum": non_address_choices},
+        }})
+        scoped_screens.append({**screen, "required": ["view", "inherit", field, "scope_text"], "properties": {
+            **base, field: {"type": "string", "enum": list(IP_SCOPES)},
+            "scope_text": {"type": "string", "minLength": 1, "maxLength": 80},
         }})
     unscoped_views = [view for view in VIEWS if view not in _IP_SCOPE_FIELD]
     scoped_screens.append({**screen, "properties": {**screen["properties"], "view": {"enum": unscoped_views}}})
@@ -94,7 +102,7 @@ def schema(*, combined=True, has_code=True) -> dict:
 
 def _screen(item) -> dict:
     """One screen, keeping only the selectors rrudrok accepts for it."""
-    if not isinstance(item, dict) or set(item) - {"view", "process", *SELECTORS}:
+    if not isinstance(item, dict) or set(item) - {"view", "process", "scope_text", "inherit", *SELECTORS}:
         raise ValueError("Unexpected screen fields")
     view = item.get("view")
     if view not in VIEWS:
@@ -134,10 +142,21 @@ def _screen(item) -> dict:
     scope_field = _IP_SCOPE_FIELD.get(view)
     if typed_filters.get(scope_field) == "all":
         typed_filters.pop(scope_field)
-    if "value_match" in typed_filters and "query" not in screen:
+    if view == "conntrack" and typed_filters.get("destination_scope") in _BOUNDARIES:
+        screen["network_scope"] = typed_filters.pop("destination_scope")
+    elif view == "conntrack" and typed_filters.get("destination_scope") == "public":
+        screen["network_scope"] = "public_destination"
+    if "value_match" in typed_filters and "query" not in screen and item.get("inherit") is None:
         raise ValueError("A value match requires a query")
     option_arguments(view, screen.get("option"), **typed_filters)
     screen.update(typed_filters)
+    if item.get("inherit") is not None:
+        screen["inherit"] = query_context.parse_inheritance(item["inherit"])
+    if "scope_text" in item:
+        quote = item["scope_text"]
+        if view not in _IP_SCOPE_FIELD or not isinstance(quote, str) or not 1 <= len(quote) <= 80:
+            raise ValueError("Invalid address scope phrase")
+        screen["scope_text"] = quote
     return screen
 
 
@@ -161,7 +180,7 @@ def _parse_plan(value, *, combined) -> dict:
     # basis, process_pid and process_name are the fields target replaced (12-08);
     # stored plans and tests still use them, so they are read as the same target.
     allowed = required | ({"target", "intent", "ask", "compare", "code_request", "basis", "process_pid", "process_name",
-                           "memory_output"} if combined else set())
+                           "memory_output", "network_scope"} if combined else set())
     if not isinstance(value, dict) or not required <= value.keys() <= allowed:
         raise ValueError("Unexpected plan fields")
     if value["need"] not in (_UNIFIED_NEEDS if combined else NEEDS):
@@ -169,12 +188,21 @@ def _parse_plan(value, *, combined) -> dict:
     if "intent" in value and value["intent"] not in (*_READ_INTENTS, NO_INTENT):
         raise ValueError("Invalid read intent")
     intent = value.get("intent") if value.get("intent") != NO_INTENT else None
-    minimum = 0 if intent in _APP_READ_INTENTS else 1
+    minimum = 0 if intent in _APP_READ_INTENTS or value.get("network_scope") in (
+        "external_unspecified", "cluster_boundary"
+    ) else 1
     if not isinstance(value["screens"], list) or not minimum <= len(value["screens"]) <= MAX_SCREENS:
         raise ValueError("Invalid screens")
     screens = []
+    scope_choices = set()
+    if "network_scope" in value:
+        if value["network_scope"] not in network_scope.NETWORK_SCOPE_CHOICES:
+            raise ValueError("Invalid network scope intent")
+        scope_choices.add(value["network_scope"])
     for item in value["screens"]:
         screen = _screen(item)
+        if scope := screen.pop("network_scope", None):
+            scope_choices.add(scope)
         if screen not in screens:
             screens.append(screen)
     need = value["need"]
@@ -182,6 +210,10 @@ def _parse_plan(value, *, combined) -> dict:
     plan = {"need": need, "mode": mode, "screens": screens}
     if intent:
         plan["intent"] = intent
+    if scope_choices:
+        if len(scope_choices) != 1 or not scope_choices.issubset(network_scope.NETWORK_SCOPE_CHOICES):
+            raise ValueError("Invalid network scope intent")
+        plan["network_scope"] = next(iter(scope_choices))
     target = _parse_target(value["target"]) if "target" in value else None
     if "basis" in value and value["basis"] not in ("previous", "current"):
         raise ValueError("Invalid subject basis")
@@ -554,7 +586,8 @@ def _shown_text(agent) -> str:
     return " ".join(part for part in parts if part)
 
 
-def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str | None = None) -> dict:
+def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str | None = None,
+           state: dict | None = None) -> dict:
     """Keep the model's plan; check it against the question; note every change.
 
     The model chooses screens, kinds, options and search words by meaning.
@@ -591,14 +624,19 @@ def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str 
                         for s in plan["screens"])
     changes = []
     screens = []
+    inherited_read = False
     for screen in plan["screens"]:
         screen = dict(screen)
         view = screen["view"]
-        if _typed_screen(screen):
+        inherited = ()
+        if state is not None:
+            screen, inherited = query_context.bind(state, screen, question)
+            inherited_read |= bool(inherited)
+        if _typed_screen(screen) or inherited:
             # An explicit predicate is a single contract. A rejected operand
             # must not turn the planned read into an unfiltered listing.
             query = screen.get("query")
-            if query and query.lower() not in basis_text:
+            if query and query.lower() not in basis_text and "query" not in inherited:
                 octet = query.removesuffix(".")
                 normalized_prefix = (screen.get("value_match") == "prefix" and screen.get("kind") == "ip"
                                      and query.endswith(".") and octet.replace(".", "").isascii()
@@ -691,10 +729,10 @@ def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str 
         if alternative is not None and alternative not in screens and len(plan["screens"]) < MAX_SCREENS:
             screens.append(alternative)
             changes.append(f"질문의 표현과 같은 종류도 함께 조회({view}, kind={named[0]})")
-    if any(_typed_screen(screen) for screen in screens):
+    if inherited_read or any(_typed_screen(screen) for screen in screens):
         # Keep the router's combination intact when it names a precise scope.
         # In particular, do not add a second unfiltered traffic screen.
-        fixed = [screen if _typed_screen(screen) else _ground_selectors(screen, question, text, changes, pid=target_pid)
+        fixed = [screen if _typed_screen(screen) or inherited_read else _ground_selectors(screen, question, text, changes, pid=target_pid)
                  for screen in screens]
         return {**plan, "screens": fixed, **({"adjusted": changes} if changes else {})}
     if overview_only:
@@ -971,10 +1009,11 @@ def run(agent, decision):
                 # delete verb); the app reads it for this intent (12-08).
                 plan["screens"] = [*plan["screens"], {"view": "files"}][-MAX_SCREENS:]
             if plan["screens"]:
+                plan["screens"] = query_context.repair_scopes(agent, plan["screens"], question)
                 memo_last = (agent.state.get("memo") or {}).get("last") or {}
                 named_pod = ((getattr(agent, "targets", None) or {}).get("pod") or {}).get("label")
                 plan = ground(plan, question, previous=memo_last.get("screens") or (), basis=_shown_text(agent),
-                              pod=named_pod or agent.state.get("focus", {}).get("pod_label"))
+                              pod=named_pod or agent.state.get("focus", {}).get("pod_label"), state=agent.state)
             changes = plan.get("adjusted", [])
             plan["screens"], _ = _bind_request(plan["screens"], question, changes)
             if plan.get("intent") == "deleted_files":
@@ -991,6 +1030,11 @@ def run(agent, decision):
                     "message": "의사코드에서 확인할 줄이나 동작을 다시 지정해 주세요."}
         return {"status": "clarification", "message": "조회할 화면을 정하지 못했습니다. 확인할 대상이나 결과를 지정해 주세요."}
     agent.query_plan = plan
+    if plan.get("network_scope") == "public_destination" and not any(
+            screen.get("destination_scope") == "public" for screen in plan["screens"]):
+        return network_scope.resolve({**plan, "network_scope": "external_unspecified"})
+    if early := network_scope.resolve(plan):
+        return early
     if agent.state.get("run_id") and decision.action != "explain_code":
         # The process the model says the question is about, checked against
         # this run's rows and applied to every screen that can take it.

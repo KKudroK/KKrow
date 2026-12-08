@@ -73,8 +73,9 @@ class KeepTheModelPlanTests(unittest.TestCase):
         for view, field in (("indicators", "scope"), ("conntrack", "destination_scope")):
             with self.subTest(view=view):
                 self.assertFalse(validator.is_valid({"view": view}))
-                self.assertTrue(validator.is_valid({"view": view, field: "public"}))
-                self.assertTrue(validator.is_valid({"view": view, field: "all"}))
+                self.assertFalse(validator.is_valid({"view": view, "inherit": None, field: "public"}))
+                self.assertTrue(validator.is_valid({"view": view, "inherit": None, field: "public", "scope_text": "공인"}))
+                self.assertTrue(validator.is_valid({"view": view, "inherit": None, field: "all"}))
                 self.assertEqual(plan({"view": view, field: "all"})["screens"], [{"view": view}])
 
     def test_grouped_indicator_reference_names_the_value_without_inheriting_a_pod(self):

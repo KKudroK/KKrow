@@ -27,10 +27,11 @@ from __future__ import annotations
 
 import re
 
-from mcp_server.rrudrok_cli import OPTION_LIMIT
+from mcp_server.rrudrok_cli import COMMANDS, GLOBAL_FILTERS, OPTION_LIMIT, TYPED_QUERY_FILTERS, option_arguments, selector
 
 MEMO_BUDGET = 1536
 DIALOGUE_TURNS = 4
+DIALOGUE_READS = 4
 DIALOGUE_QUESTION_CHARS = 600
 # One answer as the analyst read it. Answers are a few sentences; a longer one
 # is cut here with a note rather than squeezing the turns before it.
@@ -46,6 +47,8 @@ REFS = tuple(f"#{n}" for n in range(1, MAX_ITEMS + 1))
 _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _POD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)?$")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_EVIDENCE_ID = re.compile(r"E-[a-f0-9]{16}")
+_READ_FILTERS = ("kind", "query", "option", *TYPED_QUERY_FILTERS, "node", "pid")
 _KINDS = {"drift": "변조 흔적", "sessions": "세션", "pods": "파드", "pod": "파드", "between": "통신",
           "secrets": "비밀정보", "timeline": "타임라인", "summary": "요약", "diff": "비교", "nodes": "노드",
           "processes": "프로세스", "code": "함수", "sockets": "소켓", "host-accesses": "호스트 접근",
@@ -267,13 +270,106 @@ def _said(value, limit: int, *, typed=False) -> str:
     return text if len(text) <= limit else text[:limit] + " …(이하 생략)"
 
 
+def _read_selector(view, raw):
+    """Keep only usable selector metadata, without a remembered pod or command options."""
+    from .router import safe_evidence
+
+    accepted = COMMANDS.get(view)
+    if accepted is None or not isinstance(raw, dict):
+        return None
+    result = {}
+    try:
+        for key in ("kind", "query", *TYPED_QUERY_FILTERS):
+            value = raw.get(key)
+            if value is None:
+                continue
+            if (key not in accepted or len(selector(value, key)) > 200 or safe_evidence(value) != value
+                    or _CTRL.search(value) or "<|" in value or value in {"[REDACTED]", "[LOCAL_PATH]", "[PATH]"}):
+                return None
+            result[key] = value
+        options = raw.get("option")
+        filters = {key: result[key] for key in TYPED_QUERY_FILTERS if key in result}
+        filters.update({key: raw[key] for key in ("distinct", "target_only") if key in raw})
+        option_arguments(view, options, **filters)
+        options = list(dict.fromkeys([*(options or []), *(key for key in ("distinct", "target_only") if filters.get(key))]))
+        if len(options) > OPTION_LIMIT:
+            return None
+        if options:
+            result["option"] = options
+        for key in ("node", "pid"):
+            value = raw.get(key)
+            if value is None:
+                continue
+            if key not in GLOBAL_FILTERS.get(view, ()):
+                return None
+            if key == "node" and (not isinstance(value, str) or not _NAME.fullmatch(value)):
+                return None
+            if key == "pid" and (type(value) is not int or not 1 <= value <= 2**31 - 1):
+                return None
+            result[key] = value
+    except ValueError:
+        return None
+    return result
+
+
+def _read_envelopes(result):
+    evidence = result.get("evidence")
+    return [evidence] if isinstance(evidence, dict) else evidence if isinstance(evidence, list) else []
+
+
+def _executed_reads(state, result):
+    run_id = state.get("run_id")
+    if (not run_id or result.get("status") != "ok" or result.get("failed")
+            or result.get("answer_state") not in (None, "complete")
+            or result.get("answer_mode") in ("scoped_memory", "code_followup", "verified_facts", "source_excerpts")):
+        return []
+    records = []
+    for env in _read_envelopes(result)[:DIALOGUE_READS]:
+        records.append(None)  # Keep the same screen position even when a source cannot be reused.
+        if (not isinstance(env, dict) or env.get("run_id") != run_id
+                or not _EVIDENCE_ID.fullmatch(str(env.get("id") or "")) or not isinstance(env.get("data"), (dict, list))):
+            continue
+        digest = env.get("digest")
+        scope = env.get("scope") or {}
+        if (not isinstance(digest, dict) or not isinstance(scope, dict) or scope.get("unscoped_pod")
+                or (env.get("truncated") or digest.get("partial")) and digest.get("known_total") is not True):
+            continue
+        total = digest.get("total")
+        if (total is not None and (type(total) is not int or total < 0)) or (not env["data"] and total != 0):
+            continue
+        view = env.get("view")
+        if not isinstance(view, str) or (chosen := _read_selector(view, env.get("selector"))) is None:
+            continue
+        records[-1] = {"run_id": run_id, "view": view, "selector": chosen}
+    return records if any(records) else []
+
+
+def _dialogue_turns(state):
+    return [turn for turn in ((state.get("memo") or {}).get("dialogue") or []) if isinstance(turn, dict)][-DIALOGUE_TURNS:]
+
+
+def executed_read(state, turn, screen):
+    """Resolve a 1-based dialogue turn and screen to a current-run executed read."""
+    if type(turn) is not int or not 1 <= turn <= DIALOGUE_TURNS or type(screen) is not int or not 1 <= screen <= DIALOGUE_READS:
+        return None
+    turns = _dialogue_turns(state)
+    records = turns[turn - 1].get("executed_reads") if turn <= len(turns) else None
+    record = records[screen - 1] if isinstance(records, list) and screen <= len(records) else None
+    run_id = state.get("run_id")
+    if not isinstance(record, dict) or not run_id or record.get("run_id") != run_id:
+        return None
+    view, raw = record.get("view"), record.get("selector")
+    selected = _read_selector(view, raw) if isinstance(view, str) else None
+    if selected is None or selected != raw:
+        return None
+    return {"run_id": run_id, "view": view, "selector": selected}
+
+
 def reads(result: dict, decision=None) -> str:
     """What one turn looked up: screen, conditions, rows found, how far it was read."""
     from .screens import TITLES
-    evidence = result.get("evidence")
-    envelopes = [evidence] if isinstance(evidence, dict) else evidence if isinstance(evidence, list) else []
     parts = []
-    for env in [env for env in envelopes if isinstance(env, dict) and env.get("view")][:4]:
+    for env in [env for env in _read_envelopes(result) if isinstance(env, dict) and env.get("view")][:DIALOGUE_READS]:
         selector = env.get("selector") if isinstance(env.get("selector"), dict) else {}
         digest = env.get("digest") if isinstance(env.get("digest"), dict) else {}
         conditions = [f"{key}={selector[key]}" for key in ("kind", "query", "section", "pid", "node", "pod",
@@ -313,7 +409,8 @@ def note_turn(state: dict, question: str, result: dict, message: str, decision=N
         # rows are tool output, which never goes into the router's prompt.
         answer = "(글로 쓴 답 없이 결과 화면만 보였습니다)"
     turn = {"question": _said(question, DIALOGUE_QUESTION_CHARS, typed=True),
-            "answer": _said(answer, DIALOGUE_ANSWER_CHARS), "reads": reads(result, decision)}
+            "answer": _said(answer, DIALOGUE_ANSWER_CHARS), "reads": reads(result, decision),
+            "executed_reads": _executed_reads(state, result)}
     refs = [ref["evidence_id"] for ref in result.get("answer_refs") or () if ref.get("evidence_id")]
     if refs:
         turn["evidence_ids"] = list(dict.fromkeys(refs))[:6]
@@ -327,14 +424,21 @@ def note_turn(state: dict, question: str, result: dict, message: str, decision=N
 
 def dialogue_text(state: dict) -> str:
     """[앞 대화]: oldest first, one block per turn."""
-    turns = [turn for turn in ((state.get("memo") or {}).get("dialogue") or []) if isinstance(turn, dict)]
     blocks = []
-    for turn in turns[-DIALOGUE_TURNS:]:
+    for index, turn in enumerate(_dialogue_turns(state), 1):
         block = f"분석가: {turn.get('question', '')}\n답: {turn.get('answer') or '(답 없음)'}"
         if turn.get("reads"):
             block += f"\n조회: {turn['reads']}"
         if turn.get("evidence_ids"):
             block += "\n근거: " + ", ".join(turn["evidence_ids"])
+        candidates = []
+        for screen in range(1, DIALOGUE_READS + 1):
+            if read := executed_read(state, index, screen):
+                conditions = ", ".join(f"{key}={read['selector'][key]}" for key in _READ_FILTERS if key in read["selector"])
+                suffix = f"({conditions})" if conditions else ""
+                candidates.append(f"조회 {screen}={read['view']}{suffix}")
+        if candidates:
+            block += f"\n턴 {index}의 실제 조회: " + " / ".join(candidates)
         blocks.append(block)
     return "\n---\n".join(blocks)
 
@@ -348,6 +452,8 @@ def reset_screen(state: dict) -> None:
     memo.pop("last_process_memory", None)
     memo.pop("last_receipt", None)
     memo.pop("subject", None)
+    for turn in _dialogue_turns(state):
+        turn.pop("executed_reads", None)
 
 
 def last_code(state: dict) -> dict | None:

@@ -253,12 +253,14 @@ class OllamaClient:
             return "timeout", "모델 서버의 처리 시간이 초과됐습니다."
         return "http", "모델 요청에 실패했습니다."
 
-    def chat(self, messages: list[dict], schema: dict | None = None) -> str:
+    def chat(self, messages: list[dict], schema: dict | None = None, *, thinking_limit: int | None = None) -> str:
+        if thinking_limit is not None and (type(thinking_limit) is not int or thinking_limit < 1):
+            raise ValueError("Invalid thinking limit")
         if self.memory_gate is None:
-            return self._chat(messages, schema)
+            return self._chat(messages, schema, thinking_limit)
         try:
             with self.memory_gate.admit("model", notice=self.memory_notice):
-                return self._chat(messages, schema)
+                return self._chat(messages, schema, thinking_limit)
         except ModelError as exc:
             if exc.code != "memory" or self.small_batch:
                 raise
@@ -266,7 +268,7 @@ class OllamaClient:
         self.small_batch = True
         self.memory_notice("Memory is tight. Retrying with a smaller prompt batch.")
         with self.memory_gate.admit("model", notice=self.memory_notice):
-            return self._chat(messages, schema)
+            return self._chat(messages, schema, thinking_limit)
 
     def _send(self, url, payload) -> dict:
         """One completed Ollama response body (an object), or ModelError."""
@@ -308,12 +310,15 @@ class OllamaClient:
             "prompt_eval_count", "prompt_eval_duration", "eval_count", "eval_duration", "total_duration")
             if isinstance(body.get(key), int)}
 
-    def _think(self, prefix: str) -> str:
+    def _think(self, prefix: str, thinking_limit=None) -> str:
         """The thinking turn: the model reasons in the analysis channel and stops before answering."""
+        budget = _THINKING_TOKENS[self.reasoning]
+        if thinking_limit is not None:
+            budget = min(budget, thinking_limit)
         body = self._send(self.generate_url, {
             "model": self.config.name, "prompt": prefix + "<|start|>assistant<|channel|>analysis<|message|>",
             "raw": True, "stream": False, "think": False, "keep_alive": self.keep_alive,
-            "options": self._options(num_predict=_THINKING_TOKENS[self.reasoning], stop=_THINKING_STOP)})
+            "options": self._options(num_predict=budget, stop=_THINKING_STOP)})
         # A thinking turn cut at its token budget is still usable: the answer
         # turn reads what was thought so far.
         if body.get("done") is not True or body.get("done_reason") not in ("stop", "length"):
@@ -327,12 +332,12 @@ class OllamaClient:
         self.last_stats = self._stats(body, "thinking_")
         return thinking.strip()
 
-    def _chat(self, messages, schema):
+    def _chat(self, messages, schema, thinking_limit=None):
         self.last_reasoning = None
         try:
             if self.raw_harmony:
-                return self._chat_harmony(messages, schema)
-            return self._chat_messages(messages, schema)
+                return self._chat_harmony(messages, schema, thinking_limit)
+            return self._chat_messages(messages, schema, thinking_limit)
         except TimeoutError:
             raise ModelError("Ollama 응답 대기 시간이 초과됐습니다.", code="timeout") from None
         except urllib.error.URLError as exc:
@@ -342,7 +347,7 @@ class OllamaClient:
         except (OSError, ValueError, KeyError) as exc:
             raise ModelError(f"Ollama 응답을 읽을 수 없습니다: {type(exc).__name__}", code="invalid_response") from None
 
-    def _chat_harmony(self, messages, schema):
+    def _chat_harmony(self, messages, schema, thinking_limit=None):
         """Raw Harmony: the app writes each channel header, the model only continues it.
 
         With reasoning on this takes two generations: the model thinks in the
@@ -354,7 +359,7 @@ class OllamaClient:
         if self.reasoning == "off":
             prompt = prefix + "<|start|>assistant<|channel|>final<|message|>"
         else:
-            thinking = self._think(prefix)
+            thinking = self._think(prefix, thinking_limit)
             self.last_reasoning = thinking
             prompt = (prefix + "<|start|>assistant<|channel|>analysis<|message|>" + thinking.replace("<|", "< |")
                       + "<|end|><|start|>assistant<|channel|>final<|message|>")
@@ -386,10 +391,11 @@ class OllamaClient:
             json.loads(content)
         return content
 
-    def _chat_messages(self, messages, schema):
+    def _chat_messages(self, messages, schema, thinking_limit=None):
         """Other models (Qwen and others) through Ollama's chat endpoint; thinking comes back separately."""
         thinking = self.reasoning != "off"
-        budget = 1024 + (_THINKING_TOKENS[self.reasoning] if thinking else 0)
+        thinking_tokens = _THINKING_TOKENS[self.reasoning] if thinking else 0
+        budget = 1024 + (min(thinking_tokens, thinking_limit) if thinking_limit is not None else thinking_tokens)
         payload = {"model": self.config.name, "messages": messages, "stream": False,
                    "think": thinking, "keep_alive": self.keep_alive,
                    "options": self._options(num_predict=budget)}
@@ -553,13 +559,14 @@ _PLAN_GUIDE = (
     "  · from=none: 특정 프로세스를 묻지 않는다(파드·주소·지표·전체 목록 등).\n"
     "- screens: 답에 필요한 화면 0~3개. 한 화면에서 함께 볼 수 있는 값은 그 화면 하나로 읽는다. "
     "intent가 none이 아니면 앱이 그 확인에 필요한 화면을 직접 읽으므로 screens=[]로 둘 수 있다.\n"
-    "- query: 질문이나 메모에 나온 값(IP·경로·포트·함수 이름·검색어)만 그대로 쓴다. 값을 지어내지 않는다. "
+    "- query: 질문이나 메모에 나온 값만 쓴다. 값 검색이 없으면 query·value_match를 생략한다. "
     "프로세스는 query가 아니라 target으로 정한다.\n"
-    "- indicators의 value_match는 시작값 prefix, 포함 contains, 일치 eq. 외부 IOC 목록은 kind=ip, scope=public. "
-    "도메인·전체 목록은 scope=all. 값 목록은 distinct로 묶는다.\n"
-    "- 외부 통신은 conntrack의 destination_scope=public. 범위 조건이 없으면 all, 모호하면 되묻는다. "
-    "이전 범위는 그 결과를 이어서 요청할 때만 쓴다.\n"
-    "- kind·option: 이번 질문의 뜻이 그 조건일 때만 쓴다. 이전 질문의 조건을 가져오지 않는다. option은 최대 3개 배열.\n"
+    "- indicators의 value_match는 시작값 prefix, 포함 contains, 일치 eq. 주소 범위는 scope, conntrack 목적지는 destination_scope. "
+    "범위가 없으면 all, 범위 지정은 질문의 원문을 scope_text에 쓴다.\n"
+    "- conntrack의 destination_scope는 공인 목적지 public, 클러스터 밖 cluster_boundary, "
+    "‘외부’의 의미가 불명확하면 external_unspecified.\n"
+    "- 먼저 inherit를 정한다. 이전 목록 안에서 묻는 질문은 turn/read/fields로 이어갈 조건을 지정한다. 새 조회면 null. "
+    "이어받는 scope는 all, scope_text에는 이번 질문에서 새로 말한 범위만 복사한다. option 최대 3개.\n"
     "- need: show = 고른 화면을 보여 주면 답이 된다(목록·건수·있는지·상세·원문). "
     "explain = 읽은 근거로 설명·비교·판단해야 답이 된다. "
     "investigate = 먼저 읽은 값으로 다른 화면을 이어서 찾아야 답이 된다.\n"
@@ -609,15 +616,11 @@ _EXAMPLE_MEMO_ITEMS = ("[현재 선택] case=lab-b run=lab-b-2(완료) pod=없�
 _EXAMPLE_MEMO_ASKED = ("[현재 선택] case=없음 run=없음 pod=없음\n[등록 덤프] blue-team, lab-b\n"
                        "[직전 질문] 분석 시작해\n[직전 처리] analyze · start_analysis → 되물음\n"
                        "[되물은 말] 어느 덤프를 분석할까요? 등록된 덤프: blue-team, lab-b (하려던 일: analyze/start_analysis)")
-_EXAMPLE_MEMO_SUBJECT = ("[현재 선택] case=lab-b run=lab-b-2(완료) pod=없음\n"
-                         "[현재 조사 대상] 프로세스 api-worker · PID 42 · 노드 n1 · 파드 lab/api\n"
-                         "[직전 질문] PID 42 프로세스 정보 보여 줘\n[직전 처리] query · 고정 · 프로세스 → 성공\n[되물은 말] 없음")
 _NO_TARGET = {"from": "none"}
 # Format examples, one or two per route. Knowledge of the tools lives in the
 # manual (agent/manual.py); these only show the shape of an answer.
 _EXAMPLES = (
     ("남은 저장 공간을 확인할래", None, _answer("서버 저장 공간 확인", "project", "server", action="server_status")),
-    ("돌린 분석들 목록 좀", None, _answer("분석 결과(run) 목록", "project", "server", action="list_runs")),
     ("case blue-team을 새로 분석해", None, _answer("blue-team 덤프 새 분석", "project", "analyze", action="start_analysis",
                                                    mentions={"case": "blue-team"})),
     ("lab-b로", _EXAMPLE_MEMO_ASKED,
@@ -628,17 +631,19 @@ _EXAMPLES = (
     ("PID 4242가 연 소켓 보여 줘", None,
      _answer("PID 4242 프로세스의 소켓", "project", "query",
              plan={"target": {"from": "question", "pid": 4242}, "screens": [{"view": "sockets"}], "need": "show"})),
-    ("74로 시작하는 외부 IOC 목록", None,
+    ("공인 IP 지표 중 74로 시작하는 값", None,
      _answer("74로 시작하는 공인 IP 지표", "project", "query",
-             plan={"target": _NO_TARGET, "screens": [{"view": "indicators", "kind": "ip", "query": "74.",
-                       "value_match": "prefix", "scope": "public", "option": ["distinct"]}], "need": "show"})),
+             plan={"target": _NO_TARGET, "screens": [{"view": "indicators", "inherit": None, "kind": "ip", "query": "74.",
+                       "value_match": "prefix", "scope": "public", "scope_text": "공인 IP",
+                       "option": ["distinct"]}], "need": "show"})),
+    ("외부랑 통신한 연결을 볼래", None,
+     _answer("외부 통신의 범위 확인", "project", "query",
+             plan={"target": _NO_TARGET, "screens": [{"view": "conntrack", "inherit": None,
+                       "destination_scope": "external_unspecified"}], "need": "show"})),
     ("kube-proxy 프로세스가 무슨 일을 하는지 알려 줘", None,
      _answer("kube-proxy 프로세스의 역할", "project", "query",
              plan={"target": {"from": "question", "name": "kube-proxy"}, "screens": [], "need": "explain",
                    "intent": "process_purpose"})),
-    ("얘가 열어 둔 파일도 보여 줘", _EXAMPLE_MEMO_SUBJECT,
-     _answer("현재 조사 대상 api-worker(PID 42)가 열어 둔 파일", "project", "query",
-             plan={"target": {"from": "current"}, "screens": [{"view": "open-files"}], "need": "show"})),
     ("방금 그 세션이 뭘 했는지 엮어서 봐 줘", _EXAMPLE_MEMO_ITEMS,
      _answer("직전 화면 #2 세션이 한 일을 조사", "project", "query", refs=["#2"],
              plan={"target": {"from": "refs"}, "screens": [{"view": "sessions"}, {"view": "activities"}],
@@ -652,9 +657,11 @@ _EXAMPLES = (
      "[직전 확인 근거] 프로세스 worker · PID 42 · 부모 startup [E-aaaaaaaaaaaaaaaa]",
      _answer("직전 설명에 쓰인 메모리 근거 확인", "project", "query",
              plan={"target": _NO_TARGET, "screens": [], "need": "explain", "intent": "provenance"})),
-    ("192.0.2.17로 자료가 유출된 근거가 있어?", None,
-     _answer("192.0.2.17로 실제 전송했는지 확인", "project", "query",
-             plan={"target": _NO_TARGET, "screens": [], "need": "explain", "intent": "network_delivery"})),
+    ("그 목록 중 74로 시작하는 것만", "턴 1의 실제 조회: 조회 1=indicators(kind=ip, scope=public)",
+     _answer("앞선 IP 목록에서 74로 시작하는 값", "project", "query",
+             plan={"target": _NO_TARGET, "screens": [{"view": "indicators", "query": "74.",
+                       "kind": "ip", "scope": "all", "value_match": "prefix",
+                       "inherit": {"turn": 1, "read": 1, "fields": ["scope"]}}], "need": "show"})),
     ("TIME_WAIT로 남은 연결이 몇 개야?", None,
      _answer("TIME_WAIT 상태로 남은 소켓 수", "project", "query",
              plan={"target": _NO_TARGET, "screens": [{"view": "sockets", "option": ["timewait"]}], "need": "show",
@@ -710,7 +717,8 @@ class Router:
     def _examples():
         messages = []
         for question, memo_text, answer in _EXAMPLES:
-            messages.extend(({"role": "user", "content": user_message(question, memo_text or "")},
+            dialogue = memo_text if memo_text and memo_text.startswith("턴 ") else ""
+            messages.extend(({"role": "user", "content": user_message(question, "" if dialogue else memo_text or "", dialogue)},
                              {"role": "assistant", "content": answer}))
         return messages
 

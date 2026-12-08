@@ -14,6 +14,7 @@ from agent.router import RouteDecision, Router, set_local_roots
 from agent.state import initial_state
 
 E1 = "E-0123456789abcdef"
+RUN = "example-run"
 
 
 def indicators(total, query="45"):
@@ -24,6 +25,11 @@ def indicators(total, query="45"):
 def turn(state, question, answer, result=None, decision=None, **kw):
     result = {"status": "ok", "answer_lead": answer, **(result or {})}
     memo.note_turn(state, question, result, answer + "\n\n■ 지표 …", decision, **kw)
+
+
+def executed(view, selector, *, run_id=RUN, total=0, **extra):
+    return {"id": E1, "run_id": run_id, "view": view, "selector": selector,
+            "digest": {"total": total}, "data": [] if not total else [{"observed": True}], **extra}
 
 
 class DialogueTests(unittest.TestCase):
@@ -115,6 +121,63 @@ class DialogueTests(unittest.TestCase):
         # Without that turn the search word has no basis and goes (no false "없음" from an invented word).
         bare = ground(plan, "그중에 소켓에 나온 거 보여 줘", basis="")
         self.assertEqual(bare["screens"], [{"view": "sockets"}])
+
+    def test_only_numbered_current_run_reads_are_reusable(self):
+        state = dict(initial_state(), run_id=RUN)
+        turn(state, "이전 텍스트", "지표 18건", {"evidence": [indicators(18)]})
+        selector = {"kind": "ip", "query": "45.", "value_match": "prefix", "scope": "public", "distinct": True,
+                    "pod": "private-pod", "node": "node-a", "pid": 42, "limit": 10, "offset": 0, "detail": False,
+                    "where": {"host_pid": 42}, "fields": ["indicator_value"]}
+        unrelated = executed("sockets", {}, run_id="earlier-run")
+        turn(state, "공인 주소", "확인된 지표 없음", {"evidence": [unrelated, executed("indicators", selector)]})
+        self.assertIsNone(memo.executed_read(state, 1, 1))  # Legacy string summary, no executed record.
+        self.assertIsNone(memo.executed_read(state, 2, 1))  # Foreign run, original index stays occupied.
+        chosen = memo.executed_read(state, 2, 2)
+        self.assertEqual(chosen, {"run_id": RUN, "view": "indicators",
+                                "selector": {"kind": "ip", "query": "45.", "value_match": "prefix", "scope": "public",
+                                             "node": "node-a", "pid": 42, "option": ["distinct"]}})
+        self.assertIn("턴 2의 실제 조회: 조회 2=indicators", memo.dialogue_text(state))
+        chosen["selector"]["option"].append("public")
+        self.assertEqual(memo.executed_read(state, 2, 2)["selector"]["option"], ["distinct"])
+        self.assertIsNone(memo.executed_read(state, True, 1))
+        self.assertIsNone(memo.executed_read(state, 2, 0))
+
+    def test_successful_complete_scope_and_known_total_only(self):
+        state = dict(initial_state(), run_id=RUN)
+        connection = executed("conntrack", {"destination_scope": "public"}, total=200,
+                              digest={"total": 200, "partial": True, "known_total": True})
+        turn(state, "공인 연결", "200건", {"evidence": connection})
+        self.assertEqual(memo.executed_read(state, 1, 1),
+                         {"run_id": RUN, "view": "conntrack", "selector": {"destination_scope": "public"}})
+        cases = (
+            {"status": "error", "evidence": connection},
+            {"status": "limited", "evidence": connection},
+            {"answer_state": "mismatch", "evidence": connection},
+            {"evidence": {**connection, "scope": {"unscoped_pod": "selected"}}},
+            {"evidence": {**connection, "digest": {"total": 1, "partial": True}}},
+            {"evidence": executed("conntrack", {"destination_scope": "unknown"})},
+            {"evidence": executed("conntrack", {"destination_scope": "public", "pid": 42})},
+            {"evidence": executed("indicators", {"query": "[REDACTED]"})},
+        )
+        for outcome in cases:
+            with self.subTest(outcome=outcome):
+                bad_state = dict(initial_state(), run_id=RUN)
+                turn(bad_state, "확인해 줘", "화면 출력", outcome)
+                self.assertIsNone(memo.executed_read(bad_state, 1, 1))
+
+    def test_turn_indices_track_retention_and_run_changes_clear_the_sources(self):
+        state = dict(initial_state(), run_id=RUN)
+        for i in range(memo.DIALOGUE_TURNS + 1):
+            turn(state, f"질문 {i}", f"답 {i}", {"evidence": executed("indicators", {"query": str(i)})})
+        self.assertEqual(memo.executed_read(state, 1, 1)["selector"], {"query": "1"})
+        self.assertIn("턴 4의 실제 조회: 조회 1=indicators(query=4)", memo.dialogue_text(state))
+        state["run_id"] = "other-run"
+        self.assertIsNone(memo.executed_read(state, 4, 1))
+        self.assertNotIn("실제 조회:", memo.dialogue_text(state))
+        memo.reset_screen(state)
+        state["run_id"] = RUN
+        self.assertIsNone(memo.executed_read(state, 4, 1))
+        self.assertIn("분석가: 질문 4", memo.dialogue_text(state))
 
 
 if __name__ == "__main__":
