@@ -220,7 +220,7 @@ class AgentTests(unittest.TestCase):
         code = "#" + "x" * 3990
         responses = [json.dumps({"route": "query", "plan": {"screens": [{"view": "processes"}, {"view": "drift"}],
                                                                    "need": "investigate"}}),
-                     json.dumps({"kind": "codeact", "text": "", "facts": [], "counts": [], "lookup": None})]
+                     json.dumps({"kind": "codeact", "lookup": None})]
         responses.extend(json.dumps({"kind": "code", "code": code, "answer": ""}) for _ in range(8))
         model = FakeModel(responses)
         call = self.service.call

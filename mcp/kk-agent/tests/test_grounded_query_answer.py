@@ -22,10 +22,16 @@ def _result(eid=FIRST, view="processes", *, count=1, selector=None):
     }}
 
 
-def _response(text="PID 41을 확인했습니다.", facts=None, counts=None, *, kind="answer", lookup=None):
-    return json.dumps({"kind": kind, "text": text, "lookup": lookup, "counts": counts or [],
+def _response(text="PID 41을 확인했습니다.", facts=None, counts=None):
+    """The answer call: text and the values it cites."""
+    return json.dumps({"text": text, "counts": counts or [],
                        "facts": ([{"evidence_id": FIRST, "path": "/0/host_pid", "value": 41}]
                                  if facts is None else facts)})
+
+
+def _next(kind, lookup=None):
+    """The step-choice call (12-08: separate from the answer)."""
+    return json.dumps({"kind": kind, "lookup": lookup})
 
 
 def _agent(*responses):
@@ -96,7 +102,7 @@ class GroundedQueryAnswerTest(unittest.TestCase):
 
     def test_followup_uses_same_observed_process_and_node_once(self):
         lookup = {"view": "open-files", "evidence_id": FIRST, "path": "/0/host_pid"}
-        agent = _agent(_response("", [], kind="follow_up", lookup=lookup), _response())
+        agent = _agent(_next("follow_up", lookup), _response())
         follow_up = Mock(return_value=_result(SECOND, "open-files"))
         result = respond(agent, {"need": "investigate"}, _result(), follow_up=follow_up)
         follow_up.assert_called_once_with({"view": "open-files", "where": {
@@ -107,7 +113,7 @@ class GroundedQueryAnswerTest(unittest.TestCase):
 
     def test_query_executes_one_same_run_followup_through_the_actual_dispatch(self):
         lookup = {"view": "open-files", "evidence_id": FIRST, "path": "/0/host_pid"}
-        agent = _agent(_response("", [], kind="follow_up", lookup=lookup), _response())
+        agent = _agent(_next("follow_up", lookup), _response())
         agent.offline = False
         agent.state["focus"] = {"pod": "ns/selected-pod"}
         predicates = {"host_pid": 41, "node_id": {"op": "eq", "value": "node-east"}}
@@ -132,18 +138,42 @@ class GroundedQueryAnswerTest(unittest.TestCase):
                        {"view": "sockets", "evidence_id": SECOND, "path": "/0/host_pid"},
                        {"view": "sockets", "evidence_id": FIRST, "path": "/0/not_real"}):
             with self.subTest(lookup=lookup):
-                agent = _agent(_response("", [], kind="follow_up", lookup=lookup))
+                agent = _agent(_next("follow_up", lookup), _response())
                 follow_up = Mock()
-                respond(agent, {"need": "investigate"}, _result(), follow_up=follow_up)
+                answer = respond(agent, {"need": "investigate"}, _result(), follow_up=follow_up)
                 follow_up.assert_not_called()
+                # A follow-up that cannot be read is no reason to leave the question unanswered.
+                self.assertIn("grounded_conclusion", answer)
 
     def test_codeact_requires_a_live_selection_and_positive_evidence(self):
         for plan, count, allowed in [("explain", 1, False), ("investigate", 0, False), ("investigate", 1, True)]:
             with self.subTest(plan=plan, count=count):
-                agent = _agent(_response("", [], kind="codeact"))
+                # Without CodeAct on offer there is no step choice: the one call writes the answer.
+                agent = _agent(_next("codeact") if allowed else _response())
                 codeact = Mock(return_value={"status": "limited"})
                 respond(agent, {"need": plan}, _result(count=count), codeact=codeact)
                 self.assertEqual(codeact.call_count, int(allowed))
+                self.assertEqual(agent.model.chat.call_count, 1)
+
+    def test_choosing_the_step_and_writing_the_answer_are_separate_calls(self):
+        agent = _agent(_next("answer"), _response())
+        answer = respond(agent, {"need": "investigate"}, _result(), follow_up=Mock())
+        self.assertIn("grounded_conclusion", answer)
+        step, write = [call.args for call in agent.model.chat.call_args_list]
+        self.assertIn("다음 할 일", step[0][0]["content"])
+        self.assertEqual(set(step[1]["properties"]), {"kind", "lookup"})
+        self.assertIn("[답변 원칙]", write[0][0]["content"])
+        self.assertEqual(set(write[1]["properties"]), {"text", "facts", "counts"})
+
+    def test_explanation_prompts_are_korean_and_share_one_policy(self):
+        import inspect
+        from agent import answer, query_answer
+        self.assertIn(answer.ANSWER_POLICY, answer._ANSWER_SYSTEM)
+        self.assertIn(answer.ANSWER_POLICY, query_answer._SYSTEM)
+        source = inspect.getsource(query_answer)
+        self.assertEqual(source.count("+ ANSWER_POLICY"), 3)  # explanation, its check, the row answer
+        for english in ("Answer in Korean", "Decide whether", "natural Korean"):
+            self.assertNotIn(english, source)
 
 
 if __name__ == "__main__":

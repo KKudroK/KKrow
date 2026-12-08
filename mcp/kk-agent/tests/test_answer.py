@@ -288,7 +288,7 @@ class CodeActAnswerTests(unittest.TestCase):
         call = service.call
         service.call = lambda name, args: observed(args, EVIDENCE["data"]) if name == "get_result" else call(name, args)
         plan = {"need": "investigate", "screens": [{"view": "sessions"}, {"view": "processes"}]}
-        select = json.dumps({"kind": "codeact", "text": "", "facts": [], "counts": [], "lookup": None})
+        select = json.dumps({"kind": "codeact", "lookup": None})
         model = FakeModel([route(plan=plan), select, answer])
         agent = InvestigationAgent(service, model_client=model)
         agent.handle("/use drive-1")
