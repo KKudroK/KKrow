@@ -1,6 +1,6 @@
 {
   "indicators": ["--scope", "--distinct"],
-  "conntrack": ["--destination-scope"],
+  "conntrack": ["--destination-scope", "--destination-ip", "--destination-match", "--destination-counts"],
   "timeline": ["--target-only", "--exclude-namespace"],
   "activities": ["--target-only", "--exclude-namespace"],
   "processes": ["--target-only", "--exclude-namespace"],

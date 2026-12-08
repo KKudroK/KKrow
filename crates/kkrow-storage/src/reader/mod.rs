@@ -27,6 +27,16 @@ use std::path::{Path, PathBuf};
 pub use capabilities::{build_capabilities_catalog, CapabilitiesCatalog, ShowCommandCapability};
 pub use models::*;
 
+fn append_value_match(sql: &mut String, column: &'static str, mode: ValueMatch) {
+    // Only catalog column names supplied by the reader are interpolated.
+    // The comparison value is a bound SQL parameter in every case.
+    sql.push_str(&match mode {
+        ValueMatch::Prefix => format!(" AND instr(lower({column}), lower(?)) = 1"),
+        ValueMatch::Contains => format!(" AND instr(lower({column}), lower(?)) > 0"),
+        ValueMatch::Eq => format!(" AND {column} = ? COLLATE NOCASE"),
+    });
+}
+
 /// Default page limit when caller leaves `QueryFilter.limit` unset.
 pub const DEFAULT_READER_LIMIT: usize = 50;
 

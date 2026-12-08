@@ -1,14 +1,19 @@
 """Apply only the filters a query explicitly inherits from recorded views."""
 
 import json
+from ipaddress import ip_address
+import re
 
-from mcp_server.rrudrok_cli import option_arguments
+from mcp_server.rrudrok_cli import VALUE_MATCHES, option_arguments
 
 from . import memo
 
 
 FIELDS = ("kind", "query", "value_match", "scope", "destination_scope", "option")
 SCOPE_FIELDS = ("scope", "destination_scope")
+REFINEMENT_FILTERS = {("conntrack", "orig_dst_ip"): ("destination_ip", "destination_match")}
+_ADDRESS_FRAGMENT = re.compile(r"[0-9a-fA-F.:]{1,80}")
+_PUBLIC_SCOPE = re.compile(r"공인|전역\s*라우팅|공개\s*(?:ip|주소)|\bpublic\b|globally\s+routable", re.I)
 INHERIT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -19,6 +24,77 @@ INHERIT_SCHEMA = {
         "fields": {"type": "array", "minItems": 1, "maxItems": len(FIELDS), "items": {"enum": list(FIELDS)}},
     },
 }
+REFINEMENT_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["turn", "read", "filter"],
+    "properties": {
+        key: INHERIT_SCHEMA["properties"][key] for key in ("turn", "read")
+    } | {
+        "filter": {
+            "type": "object", "additionalProperties": False, "required": ["field", "match", "value"],
+            "properties": {
+                "field": {"enum": sorted({field for _, field in REFINEMENT_FILTERS})},
+                "match": {"enum": list(VALUE_MATCHES)},
+                "value": {"type": "string", "minLength": 1, "maxLength": 80},
+            },
+        },
+    },
+}
+
+
+class RefinementError(ValueError):
+    """A previous result or a restriction could not safely be replayed."""
+
+
+def parse_refinement(value):
+    if not isinstance(value, dict) or set(value) != {"turn", "read", "filter"}:
+        raise ValueError("Invalid refinement")
+    for key in ("turn", "read"):
+        maximum = REFINEMENT_SCHEMA["properties"][key]["maximum"]
+        if type(value[key]) is not int or not 1 <= value[key] <= maximum:
+            raise ValueError("Invalid refinement source")
+    condition = value["filter"]
+    if not isinstance(condition, dict) or set(condition) != {"field", "match", "value"}:
+        raise ValueError("Invalid refinement filter")
+    field, match, operand = (condition[key] for key in ("field", "match", "value"))
+    if (field not in REFINEMENT_SCHEMA["properties"]["filter"]["properties"]["field"]["enum"]
+            or match not in VALUE_MATCHES or not isinstance(operand, str) or not _ADDRESS_FRAGMENT.fullmatch(operand)):
+        raise ValueError("Invalid address filter")
+    if match == "eq":
+        ip_address(operand)
+    return value
+
+
+def _keeps_previous_address_filter(value, match, previous, previous_match):
+    """Can the new predicate replace the previous one without adding any rows?"""
+    value, previous = value.lower(), previous.lower()
+    if previous_match == "eq":
+        return match == "eq" and value == previous
+    if previous_match == "prefix":
+        return match in ("eq", "prefix") and value.startswith(previous)
+    return previous in value
+
+
+def refine(state, request, question):
+    """Derive the view and every retained selector from an executed read."""
+    read = memo.refinable_read(state, request["turn"], request["read"])
+    if not read:
+        raise RefinementError("가리킨 조회의 범위를 확인할 수 없습니다. 먼저 좁혀 볼 목록을 다시 열어 주세요.")
+    view = read["view"]
+    condition = request["filter"]
+    flags = REFINEMENT_FILTERS.get((view, condition["field"]))
+    if not flags:
+        raise RefinementError("그 화면에서 좁혀 볼 주소 필드를 확인할 수 없습니다. 목적지 연결 목록을 먼저 열어 주세요.")
+    value, match = condition["value"], condition["match"]
+    operands = (value, value.removesuffix(".")) if match == "prefix" else (value,)
+    if not any(operand and re.search(rf"(?<![a-z0-9.:]){re.escape(operand)}(?![a-z0-9.:])", question, re.I)
+               for operand in operands):
+        raise RefinementError("좁힐 주소나 접두사를 질문에 적어 주세요.")
+    value_key, match_key = flags
+    selected = read["selector"]
+    if (previous := selected.get(value_key)) and not _keeps_previous_address_filter(
+            value, match, previous, selected.get(match_key, "eq")):
+        raise RefinementError("이전 주소 조건과 새 조건을 함께 적용할 수 없습니다. 넓은 목록을 다시 열어 좁혀 주세요.")
+    return {"view": view, **selected, value_key: value, match_key: match, "destination_counts": True}
 
 
 def parse_inheritance(value):
@@ -112,6 +188,10 @@ def bind(state, screen, question):
             screen.pop(field, None)
     elif not _normalized(quote) or _normalized(quote) not in _normalized(question):
         raise ValueError("The address scope was not stated in the current question")
+    elif screen.get("destination_scope") == "public" and not _PUBLIC_SCOPE.search(quote):
+        # A literal quote can still describe an ambiguous network boundary.
+        # Let the existing network-scope handler ask which boundary to use.
+        screen.pop("destination_scope")
     if quote is not None and screen.get("query") == "*" and "*" not in question:
         # Some model outputs encode an unrestricted list with a wildcard.
         # Only the current request can supply that literal as a search value.

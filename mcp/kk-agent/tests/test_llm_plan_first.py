@@ -69,7 +69,7 @@ class KeepTheModelPlanTests(unittest.TestCase):
     def test_model_makes_address_scope_explicit_for_indicator_and_conntrack_reads(self):
         from jsonschema import Draft202012Validator
         from agent.cells.query import schema
-        validator = Draft202012Validator(schema()["properties"]["screens"]["items"])
+        validator = Draft202012Validator(schema()["oneOf"][0]["properties"]["screens"]["items"])
         for view, field in (("indicators", "scope"), ("conntrack", "destination_scope")):
             with self.subTest(view=view):
                 self.assertFalse(validator.is_valid({"view": view}))

@@ -8,8 +8,8 @@ use crate::workspace;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use kkrow_storage::{
-    build_capabilities_catalog, AnalysisReader, BindingFilter, IndicatorFilter,
-    IndicatorValueMatch, QueryFilter,
+    build_capabilities_catalog, AnalysisReader, BindingFilter, ConntrackFilter, IndicatorFilter,
+    QueryFilter, ValueMatch,
 };
 use serde_json::{json, Value};
 use std::io::Write;
@@ -352,6 +352,15 @@ pub enum ShowView {
         /// Filter by the address scope of the original destination
         #[arg(long, value_parser = ["public", "private", "link_local", "loopback", "other"], ignore_case = true)]
         destination_scope: Option<String>,
+        /// Match the original destination IP literally (exact match by default)
+        #[arg(long)]
+        destination_ip: Option<String>,
+        /// Select how to match --destination-ip
+        #[arg(long, requires = "destination_ip", value_parser = ["prefix", "contains", "eq"])]
+        destination_match: Option<String>,
+        /// With JSON, include exact counts for up to 100 original destinations
+        #[arg(long)]
+        destination_counts: bool,
     },
 
     /// Kernel ARP/NDP neighbor cache entries
@@ -860,6 +869,15 @@ fn active_filters_json(cmd: &ShowCmd, extra: Value) -> Value {
     Value::Object(map)
 }
 
+fn literal_value_match(mode: &str) -> ValueMatch {
+    match mode {
+        "prefix" => ValueMatch::Prefix,
+        "contains" => ValueMatch::Contains,
+        "eq" => ValueMatch::Eq,
+        _ => unreachable!("clap validates the literal value match mode"),
+    }
+}
+
 pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> {
     let view = cmd.view.as_ref().unwrap_or(&ShowView::Summary);
 
@@ -1342,18 +1360,37 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
             port,
             translated_only,
             destination_scope,
+            destination_ip,
+            destination_match,
+            destination_counts,
         } => {
             validate_global_filters(cmd, "conntrack", &["--node"])?;
-            let page = reader.conntrack_with_destination_scope(
+            anyhow::ensure!(
+                json_out || !*destination_counts,
+                "--destination-counts requires --json"
+            );
+            let mode = destination_ip
+                .as_ref()
+                .map(|_| destination_match.as_deref().unwrap_or("eq"));
+            let (page, counts) = reader.filtered_conntrack(
                 &filter,
-                protocol.as_deref(),
-                ip.as_deref(),
-                *port,
-                *translated_only,
-                destination_scope.as_deref(),
+                ConntrackFilter {
+                    protocol: protocol.as_deref(),
+                    ip: ip.as_deref(),
+                    port: *port,
+                    translated_only: *translated_only,
+                    destination_scope: destination_scope.as_deref(),
+                    destination: destination_ip.as_deref().zip(mode.map(literal_value_match)),
+                },
+                *destination_counts,
             )?;
             if json_out {
-                render::emit_list_json(
+                let metadata = counts
+                    .map(|counts| {
+                        serde_json::to_value(counts).map(|value| ("destination_counts", value))
+                    })
+                    .transpose()?;
+                render::emit_list_json_with_metadata(
                     "conntrack/v1",
                     &page,
                     active_filters_json(
@@ -1364,8 +1401,12 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                             "port": port,
                             "translated_only": translated_only,
                             "destination_scope": destination_scope.as_ref().map(|scope| scope.to_ascii_lowercase()),
+                            "destination_ip": destination_ip,
+                            "destination_match": mode,
+                            "destination_counts": destination_counts.then_some(true),
                         }),
                     ),
+                    metadata,
                 )?;
             } else {
                 render::render_conntrack(&page, col);
@@ -2060,12 +2101,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
             with_reputation,
         } => {
             validate_global_filters(cmd, "indicators", &["--node", "--pod", "--pid"])?;
-            let mode = value_match.as_deref().map(|mode| match mode {
-                "prefix" => IndicatorValueMatch::Prefix,
-                "contains" => IndicatorValueMatch::Contains,
-                "eq" => IndicatorValueMatch::Eq,
-                _ => unreachable!("clap validates the indicator value match mode"),
-            });
+            let mode = value_match.as_deref().map(literal_value_match);
             let page = reader.indicators_with_value_match(
                 &filter,
                 IndicatorFilter {

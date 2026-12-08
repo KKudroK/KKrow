@@ -179,6 +179,45 @@ class DialogueTests(unittest.TestCase):
         self.assertIsNone(memo.executed_read(state, 4, 1))
         self.assertIn("분석가: 질문 4", memo.dialogue_text(state))
 
+    def test_refinable_read_preserves_all_applied_match_fields_and_same_run(self):
+        state = dict(initial_state(), run_id=RUN)
+        semantic = {"kind": "tcp", "destination_scope": "public", "destination_ip": "45.",
+                    "destination_match": "prefix", "node": "node-a"}
+        envelope = executed("conntrack", {**semantic, "limit": 10, "offset": 2, "detail": False,
+                                          "destination_counts": True, "where": {}})
+        turn(state, "목적지 주소 보여 줘", "확인된 연결 없음", {"evidence": [envelope]})
+        self.assertEqual(memo.refinable_read(state, 1, 1), {"run_id": RUN, "view": "conntrack", "selector": semantic})
+        self.assertIn("좁혀 조회 가능", memo.dialogue_text(state))
+        state["run_id"] = "run-next"
+        self.assertIsNone(memo.refinable_read(state, 1, 1))
+
+    def test_refinement_cannot_drop_a_previously_applied_constraint(self):
+        cases = (
+            ({"where": {"orig_src_ip": "192.0.2.1"}}, {}),
+            ({"pod": "selected-pod"}, {}),
+            ({"run_id": "earlier-run"}, {}),
+            ({"view": "sockets"}, {}),
+            ({}, {"pod": "selected-pod"}),
+            ({}, {"pinned": True}),
+            ({"future_constraint": "bound"}, {}),
+            ({"destination_match": "prefix"}, {}),
+        )
+        for extra, scope in cases:
+            with self.subTest(extra=extra, scope=scope):
+                state = dict(initial_state(), run_id=RUN)
+                selector = {"destination_scope": "public", **extra}
+                turn(state, "공인 연결", "확인된 항목 없음", {"evidence": executed("conntrack", selector, scope=scope)})
+                self.assertIsNotNone(memo.executed_read(state, 1, 1))  # The older projected reference still works.
+                self.assertIsNone(memo.refinable_read(state, 1, 1))
+                self.assertIn("원래 조건 재사용 불가", memo.dialogue_text(state))
+
+    def test_legacy_executed_reference_is_not_assumed_complete(self):
+        state = dict(initial_state(), run_id=RUN)
+        record = {"run_id": RUN, "view": "conntrack", "selector": {"destination_scope": "public"}}
+        state["memo"]["dialogue"] = [{"executed_reads": [record]}]
+        self.assertEqual(memo.executed_read(state, 1, 1), record)
+        self.assertIsNone(memo.refinable_read(state, 1, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -173,7 +173,16 @@ pub fn emit_list_json<T: Serialize>(
     page: &Page<T>,
     filters: Value,
 ) -> anyhow::Result<()> {
-    if crate::agent_json::enabled() {
+    emit_list_json_with_metadata(schema, page, filters, None)
+}
+
+pub fn emit_list_json_with_metadata<T: Serialize>(
+    schema: &str,
+    page: &Page<T>,
+    filters: Value,
+    metadata: Option<(&str, Value)>,
+) -> anyhow::Result<()> {
+    if metadata.is_none() && crate::agent_json::enabled() {
         if endpoint_fields(schema).is_empty() {
             println!("{}", serde_json::to_string(&page.items)?);
         } else {
@@ -185,6 +194,9 @@ pub fn emit_list_json<T: Serialize>(
     }
     let mut envelope = list_json(schema, page, filters);
     add_endpoint_scopes(schema, &mut envelope["items"]);
+    if let Some((key, value)) = metadata {
+        envelope[key] = value;
+    }
     println!("{}", serde_json::to_string_pretty(&envelope)?);
     Ok(())
 }

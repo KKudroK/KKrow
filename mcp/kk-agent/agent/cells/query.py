@@ -64,6 +64,8 @@ def schema(*, combined=True, has_code=True) -> dict:
     scoped_screens = []
     for view, field in _IP_SCOPE_FIELD.items():
         base = {**screen["properties"], "view": {"const": view}}
+        if view == "conntrack":
+            base.pop("value_match")
         non_address_choices = ["all", *(_BOUNDARIES if view == "conntrack" else ())]
         scoped_screens.append({**screen, "required": ["view", "inherit", field], "properties": {
             **base, field: {"type": "string", "enum": non_address_choices},
@@ -73,7 +75,8 @@ def schema(*, combined=True, has_code=True) -> dict:
             "scope_text": {"type": "string", "minLength": 1, "maxLength": 80},
         }})
     unscoped_views = [view for view in VIEWS if view not in _IP_SCOPE_FIELD]
-    scoped_screens.append({**screen, "properties": {**screen["properties"], "view": {"enum": unscoped_views}}})
+    unscoped = {key: spec for key, spec in screen["properties"].items() if key != "value_match"}
+    scoped_screens.append({**screen, "properties": {**unscoped, "view": {"enum": unscoped_views}}})
     screen = {"oneOf": scoped_screens}
     properties = {}
     if combined:
@@ -97,7 +100,12 @@ def schema(*, combined=True, has_code=True) -> dict:
                                               "facets": {"type": "array", "maxItems": len(CODE_FACETS),
                                                          "items": {"type": "string", "enum": list(CODE_FACETS)}}}}
     required = ["target", "screens", "need"] if combined else ["screens", "need"]
-    return {"type": "object", "additionalProperties": False, "required": required, "properties": properties}
+    ordinary = {"type": "object", "additionalProperties": False, "required": required, "properties": properties}
+    if not combined:
+        return ordinary
+    refinement = {"type": "object", "additionalProperties": False, "required": ["refine"],
+                  "properties": {"refine": query_context.REFINEMENT_SCHEMA}}
+    return {"oneOf": [ordinary, refinement]}
 
 
 def _screen(item) -> dict:
@@ -176,6 +184,11 @@ def _parse_target(value) -> dict | None:
 
 
 def _parse_plan(value, *, combined) -> dict:
+    if isinstance(value, dict) and "refine" in value:
+        if not combined or set(value) != {"refine"}:
+            raise ValueError("A refinement cannot include a new lookup")
+        item = query_context.parse_refinement(value["refine"])
+        return {"need": SHOW, "mode": "fixed", "screens": [{"refine": item}]}
     required = {"need", "screens"}
     # basis, process_pid and process_name are the fields target replaced (12-08);
     # stored plans and tests still use them, so they are read as the same target.
@@ -997,6 +1010,16 @@ def run(agent, decision):
                                   combined=True)
             plan = pick(agent.model, _base_messages(agent), instruction, combined=True,
                         explain_code=decision.action == "explain_code")
+        if len(plan["screens"]) == 1 and (refinement := plan["screens"][0].get("refine")):
+            if decision.action == "explain_code":
+                raise ValueError("Code follow-up action required")
+            screen = query_context.refine(agent.state, refinement, question)
+            agent.query_plan = {**plan, "screens": [screen]}
+            _record(agent, decision, "fixed", screen["view"],
+                    {key: screen[key] for key in query_fixed.FIXED_SELECTORS if screen.get(key)})
+            # Scope comes from the executed lookup. The current focus and
+            # slots guessed for a new query must not change these rows.
+            return query_fixed.run(agent, decision, whole_run=True, infer_pid=False)
         intent = plan.get("intent")
         if intent in _CHECKED_INTENTS or intent == "process_memory":
             if decision.action == "explain_code":
@@ -1023,6 +1046,9 @@ def run(agent, decision):
                         changes.append("삭제 상태를 확인하도록 파일 조회에 링크 해제 조건을 적용")
             if changes:
                 plan["adjusted"] = changes
+    except query_context.RefinementError as exc:
+        agent.query_plan = {"screens": [], "invalid": True}
+        return {"status": "clarification", "message": str(exc)}
     except (ValueError, TypeError, KeyError):
         agent.query_plan = {"screens": [], "invalid": True}
         if decision.action == "explain_code":

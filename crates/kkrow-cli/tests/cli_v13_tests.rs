@@ -273,21 +273,7 @@ fn conntrack_destination_scope_matches_only_original_destination_before_paging()
         ("10.0.0.1", "169.254.1.1", "10.0.0.2"),
         ("10.0.0.1", "::1", "10.0.0.2"),
     ];
-    for (index, (source, destination, reply_source)) in tuples.into_iter().enumerate() {
-        db.execute(
-            "INSERT INTO conntrack(node_id, ct_addr_be, protocol, orig_src_ip, orig_src_port,
-                                  orig_dst_ip, orig_dst_port, reply_src_ip, reply_src_port,
-                                  reply_dst_ip, reply_dst_port, translated)
-             VALUES ('node:w1', ?1, 'tcp', ?2, 50000, ?3, 443, ?4, 443, ?2, 50000, 0)",
-            params![
-                &addr_to_blob(index as u64 + 1)[..],
-                source,
-                destination,
-                reply_source
-            ],
-        )
-        .unwrap();
-    }
+    seed_conntrack_tuples(&db, &tuples);
     for (offset, address) in [("0", "8.8.8.8"), ("1", "::ffff:8.8.8.8")] {
         let page = show_json(
             dir.path(),
@@ -319,6 +305,113 @@ fn conntrack_destination_scope_matches_only_original_destination_before_paging()
     let legacy = show_json(dir.path(), &["conntrack"]);
     assert_eq!(legacy["total"], 6);
     assert!(legacy["filters"].get("destination_scope").is_none());
+}
+
+fn seed_conntrack_tuples(db: &Connection, tuples: &[(&str, &str, &str)]) {
+    for (index, &(source, destination, reply_source)) in tuples.iter().enumerate() {
+        db.execute(
+            "INSERT INTO conntrack(node_id, ct_addr_be, protocol, orig_src_ip, orig_src_port,
+                                  orig_dst_ip, orig_dst_port, reply_src_ip, reply_src_port,
+                                  reply_dst_ip, reply_dst_port, translated)
+             VALUES ('node:w1', ?1, 'tcp', ?2, 50000, ?3, 443, ?4, 443, ?2, 50000, 0)",
+            params![
+                &addr_to_blob(index as u64 + 1)[..],
+                source,
+                destination,
+                reply_source
+            ],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn conntrack_destination_match_filters_only_original_destination_and_groups_entire_result() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    seed_conntrack_tuples(
+        &db,
+        &[
+            ("8.8.4.4", "1.1.1.1", "8.8.1.1"),
+            ("10.0.0.1", "8.8.8.8", "10.0.0.2"),
+            ("10.0.0.1", "8.8.8.8", "10.0.0.2"),
+            ("10.0.0.1", "8.8.4.4", "10.0.0.2"),
+            ("10.0.0.1", "18.8.4.4", "10.0.0.2"),
+        ],
+    );
+    let prefix = show_json(
+        dir.path(),
+        &[
+            "--limit",
+            "1",
+            "--offset",
+            "2",
+            "conntrack",
+            "--destination-scope",
+            "public",
+            "--destination-ip",
+            "8.8.",
+            "--destination-match",
+            "prefix",
+            "--destination-counts",
+        ],
+    );
+    assert_eq!(prefix["total"], 3);
+    assert_eq!(prefix["items"].as_array().unwrap().len(), 1);
+    assert_eq!(prefix["filters"]["destination_match"], "prefix");
+    assert_eq!(
+        prefix["destination_counts"],
+        json!({
+            "unique_total": 2,
+            "buckets": [
+                {"destination_ip": "8.8.8.8", "count": 2},
+                {"destination_ip": "8.8.4.4", "count": 1},
+            ],
+            "complete": true,
+        })
+    );
+
+    let eq = show_json(dir.path(), &["conntrack", "--destination-ip", "8.8.8.8"]);
+    assert_eq!(eq["total"], 2);
+    assert_eq!(eq["filters"]["destination_match"], "eq");
+    assert!(eq.get("destination_counts").is_none());
+    let contains = show_json(
+        dir.path(),
+        &[
+            "conntrack",
+            "--destination-ip",
+            "8.8.",
+            "--destination-match",
+            "contains",
+        ],
+    );
+    assert_eq!(contains["total"], 4);
+    let legacy = show_json(dir.path(), &["conntrack", "--ip", "8.8."]);
+    assert_eq!(legacy["total"], 5);
+}
+
+#[test]
+fn conntrack_destination_counts_cap_bucket_sample_but_preserve_unique_total() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    let ips: Vec<_> = (1..=102).map(|end| format!("8.8.0.{end}")).collect();
+    let tuples: Vec<_> = ips
+        .iter()
+        .map(|ip| ("10.0.0.1", ip.as_str(), "10.0.0.2"))
+        .collect();
+    seed_conntrack_tuples(&db, &tuples);
+    let result = show_json(
+        dir.path(),
+        &["--limit", "1", "conntrack", "--destination-counts"],
+    );
+    assert_eq!(result["total"], 102);
+    assert_eq!(result["items"].as_array().unwrap().len(), 1);
+    let counts = &result["destination_counts"];
+    assert_eq!(counts["unique_total"], 102);
+    assert_eq!(counts["buckets"].as_array().unwrap().len(), 100);
+    assert_eq!(counts["complete"], false);
 }
 
 #[test]
@@ -1306,10 +1399,15 @@ fn capabilities_works_without_output_dir_and_covers_all_51_tables() {
         .iter()
         .find(|cmd| cmd["command"] == "conntrack")
         .unwrap();
-    assert!(conntrack["command_filters"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("--destination-scope")));
+    let conntrack_filters = conntrack["command_filters"].as_array().unwrap();
+    for flag in [
+        "--destination-scope",
+        "--destination-ip",
+        "--destination-match",
+        "--destination-counts",
+    ] {
+        assert!(conntrack_filters.contains(&json!(flag)));
+    }
     assert_eq!(v["item"]["table_coverage"].as_object().unwrap().len(), 51);
     assert_eq!(v["item"]["optional_tables"]["ioc_reputation"], "indicators");
     assert_eq!(

@@ -557,14 +557,15 @@ _PLAN_GUIDE = (
     "  · from=current: 질문이 메모의 [현재 조사 대상]을 이어서 묻는다. pid·name은 쓰지 않는다.\n"
     "  · from=refs: 질문이 [직전 화면]의 #번호 항목을 가리킨다. 번호는 refs에 쓴다.\n"
     "  · from=none: 특정 프로세스를 묻지 않는다(파드·주소·지표·전체 목록 등).\n"
-    "- screens: 답에 필요한 화면 0~3개. 한 화면에서 함께 볼 수 있는 값은 그 화면 하나로 읽는다. "
-    "intent가 none이 아니면 앱이 그 확인에 필요한 화면을 직접 읽으므로 screens=[]로 둘 수 있다.\n"
+    "- screens: 필요한 화면 0~3개. intent가 앱에서 조회를 정하면 []로 둘 수 있다.\n"
     "- query: 질문이나 메모에 나온 값만 쓴다. 값 검색이 없으면 query·value_match를 생략한다. "
     "프로세스는 query가 아니라 target으로 정한다.\n"
     "- indicators의 value_match는 시작값 prefix, 포함 contains, 일치 eq. 주소 범위는 scope, conntrack 목적지는 destination_scope. "
     "범위가 없으면 all, 범위 지정은 질문의 원문을 scope_text에 쓴다.\n"
     "- conntrack의 destination_scope는 공인 목적지 public, 클러스터 밖 cluster_boundary, "
     "‘외부’의 의미가 불명확하면 external_unspecified.\n"
+    "- 앞 conntrack에서 IP를 좁히면 plan에 refine만 쓴다. "
+    "turn/read는 실제 조회 번호, filter는 orig_dst_ip·prefix/contains/eq·질문의 값이다. 기존 범위는 앱이 적용한다.\n"
     "- 먼저 inherit를 정한다. 이전 목록 안에서 묻는 질문은 turn/read/fields로 이어갈 조건을 지정한다. 새 조회면 null. "
     "이어받는 scope는 all, scope_text에는 이번 질문에서 새로 말한 범위만 복사한다. option 최대 3개.\n"
     "- need: show = 고른 화면을 보여 주면 답이 된다(목록·건수·있는지·상세·원문). "
@@ -625,9 +626,6 @@ _EXAMPLES = (
                                                    mentions={"case": "blue-team"})),
     ("lab-b로", _EXAMPLE_MEMO_ASKED,
      _answer("되물은 질문의 답: lab-b 덤프 분석", "project", "analyze", action="start_analysis", mentions={"case": "lab-b"})),
-    ("lab-b-2 결과에서 파드들 볼래", None,
-     _answer("lab-b-2 결과의 파드 목록", "project", "query", mentions={"run": "lab-b-2"},
-             plan={"target": _NO_TARGET, "screens": [{"view": "pods"}], "need": "show"})),
     ("PID 4242가 연 소켓 보여 줘", None,
      _answer("PID 4242 프로세스의 소켓", "project", "query",
              plan={"target": {"from": "question", "pid": 4242}, "screens": [{"view": "sockets"}], "need": "show"})),
@@ -640,6 +638,10 @@ _EXAMPLES = (
      _answer("외부 통신의 범위 확인", "project", "query",
              plan={"target": _NO_TARGET, "screens": [{"view": "conntrack", "inherit": None,
                        "destination_scope": "external_unspecified"}], "need": "show"})),
+    ("거기서 74로 시작하는 IP만", "턴 2의 실제 조회: 조회 1=conntrack(destination_scope=public)",
+     _answer("앞 연결 목록의 목적지 IP 좁히기", "project", "query",
+             plan={"refine": {"turn": 2, "read": 1,
+                              "filter": {"field": "orig_dst_ip", "match": "prefix", "value": "74."}}})),
     ("kube-proxy 프로세스가 무슨 일을 하는지 알려 줘", None,
      _answer("kube-proxy 프로세스의 역할", "project", "query",
              plan={"target": {"from": "question", "name": "kube-proxy"}, "screens": [], "need": "explain",

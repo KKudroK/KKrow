@@ -49,6 +49,8 @@ _POD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)?$
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _EVIDENCE_ID = re.compile(r"E-[a-f0-9]{16}")
 _READ_FILTERS = ("kind", "query", "option", *TYPED_QUERY_FILTERS, "node", "pid")
+_READ_CONTROLS = frozenset({"run_id", "view", "limit", "offset", "fields", "detail", "budget", "destination_counts"})
+_REPLAYED_FILTERS = frozenset({*_READ_FILTERS, "distinct", "target_only"})
 _KINDS = {"drift": "변조 흔적", "sessions": "세션", "pods": "파드", "pod": "파드", "between": "통신",
           "secrets": "비밀정보", "timeline": "타임라인", "summary": "요약", "diff": "비교", "nodes": "노드",
           "processes": "프로세스", "code": "함수", "sockets": "소켓", "host-accesses": "호스트 접근",
@@ -338,9 +340,19 @@ def _executed_reads(state, result):
         if (total is not None and (type(total) is not int or total < 0)) or (not env["data"] and total != 0):
             continue
         view = env.get("view")
-        if not isinstance(view, str) or (chosen := _read_selector(view, env.get("selector"))) is None:
+        actual = env.get("selector")
+        if not isinstance(view, str) or (chosen := _read_selector(view, actual)) is None:
             continue
-        records[-1] = {"run_id": run_id, "view": view, "selector": chosen}
+        # A general reference may project only transferable fields, but using it to narrow
+        # a prior result must not lose any restriction the first query actually used.
+        same_scope = actual.get("run_id", run_id) == run_id and actual.get("view", view) == view
+        refinable = same_scope and not (scope.get("pod") or scope.get("pinned")) and all(
+            key in _READ_CONTROLS or key in _REPLAYED_FILTERS or value in (None, "", [], {})
+            for key, value in actual.items()
+        )
+        refinable = refinable and all(key not in chosen or target in chosen for key, target in
+                                      (("value_match", "query"), ("destination_match", "destination_ip")))
+        records[-1] = {"run_id": run_id, "view": view, "selector": chosen, "refinable": refinable}
     return records if any(records) else []
 
 
@@ -348,8 +360,7 @@ def _dialogue_turns(state):
     return [turn for turn in ((state.get("memo") or {}).get("dialogue") or []) if isinstance(turn, dict)][-DIALOGUE_TURNS:]
 
 
-def executed_read(state, turn, screen):
-    """Resolve a 1-based dialogue turn and screen to a current-run executed read."""
+def _archived_read(state, turn, screen, *, require_refinable=False):
     if type(turn) is not int or not 1 <= turn <= DIALOGUE_TURNS or type(screen) is not int or not 1 <= screen <= DIALOGUE_READS:
         return None
     turns = _dialogue_turns(state)
@@ -358,11 +369,23 @@ def executed_read(state, turn, screen):
     run_id = state.get("run_id")
     if not isinstance(record, dict) or not run_id or record.get("run_id") != run_id:
         return None
+    if require_refinable and record.get("refinable") is not True:
+        return None
     view, raw = record.get("view"), record.get("selector")
     selected = _read_selector(view, raw) if isinstance(view, str) else None
     if selected is None or selected != raw:
         return None
     return {"run_id": run_id, "view": view, "selector": selected}
+
+
+def executed_read(state, turn, screen):
+    """Resolve a 1-based dialogue turn and screen to a current-run executed read."""
+    return _archived_read(state, turn, screen)
+
+
+def refinable_read(state, turn, read):
+    """Resolve a current-run read whose complete original filter is safe to replay."""
+    return _archived_read(state, turn, read, require_refinable=True)
 
 
 def reads(result: dict, decision=None) -> str:
@@ -373,7 +396,7 @@ def reads(result: dict, decision=None) -> str:
         selector = env.get("selector") if isinstance(env.get("selector"), dict) else {}
         digest = env.get("digest") if isinstance(env.get("digest"), dict) else {}
         conditions = [f"{key}={selector[key]}" for key in ("kind", "query", "section", "pid", "node", "pod",
-                                                         "scope", "destination_scope", "value_match")
+                                                         *TYPED_QUERY_FILTERS)
                       if selector.get(key) not in (None, "", [], {})]
         if selector.get("option"):
             conditions.append("option=" + "+".join(str(o) for o in selector["option"]))
@@ -436,7 +459,8 @@ def dialogue_text(state: dict) -> str:
             if read := executed_read(state, index, screen):
                 conditions = ", ".join(f"{key}={read['selector'][key]}" for key in _READ_FILTERS if key in read["selector"])
                 suffix = f"({conditions})" if conditions else ""
-                candidates.append(f"조회 {screen}={read['view']}{suffix}")
+                availability = "좁혀 조회 가능" if refinable_read(state, index, screen) else "원래 조건 재사용 불가"
+                candidates.append(f"조회 {screen}={read['view']}{suffix} · {availability}")
         if candidates:
             block += f"\n턴 {index}의 실제 조회: " + " / ".join(candidates)
         blocks.append(block)

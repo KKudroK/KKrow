@@ -1245,12 +1245,38 @@ pub struct IndicatorFilter<'a> {
     pub with_reputation: bool,
 }
 
-/// Literal comparison against the stored indicator value.
-#[derive(Debug, Clone, Copy)]
-pub enum IndicatorValueMatch {
+/// Literal comparison against a stored catalog value.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum ValueMatch {
     Prefix,
     Contains,
+    #[default]
     Eq,
+}
+
+pub use ValueMatch as IndicatorValueMatch;
+
+#[derive(Debug, Default)]
+pub struct ConntrackFilter<'a> {
+    pub protocol: Option<&'a str>,
+    pub ip: Option<&'a str>,
+    pub port: Option<i64>,
+    pub translated_only: bool,
+    pub destination_scope: Option<&'a str>,
+    pub destination: Option<(&'a str, ValueMatch)>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConntrackDestinationBucket {
+    pub destination_ip: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConntrackDestinationCounts {
+    pub unique_total: usize,
+    pub buckets: Vec<ConntrackDestinationBucket>,
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

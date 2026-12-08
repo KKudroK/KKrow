@@ -54,6 +54,41 @@ MAX_PAGE_ROWS = 1000
 # Pod lists need rrudrok's enrichment profile, and pod dossiers and function
 # details are item-shaped. Socket-filter rarity also uses the whole list.
 PAGED_VIEWS = frozenset(GLOBAL_FILTERS) - {"summary", "pods", "pod", "flow"}
+_NATIVE_DESTINATION_BUCKETS = 100
+_SHOWN_DESTINATION_BUCKETS = 10
+
+
+def _native_destination_counts(page):
+    """Keep exact matching totals and a bounded set of native per-IP counts."""
+    counts = page.get("destination_counts") or {}
+    if not isinstance(counts, dict):
+        return None
+    total = page["total"]
+    unique, buckets, complete = (counts.get(key) for key in ("unique_total", "buckets", "complete"))
+    if (type(unique) is not int or not 0 <= unique <= total or not isinstance(buckets, list)
+            or len(buckets) != min(unique, _NATIVE_DESTINATION_BUCKETS)
+            or complete is not (len(buckets) == unique)):
+        return None
+    ips, checked = set(), []
+    for bucket in buckets:
+        if not isinstance(bucket, dict):
+            return None
+        address, count = bucket.get("destination_ip"), bucket.get("count")
+        if not isinstance(address, str) or len(address) > 45 or "%" in address or type(count) is not int or count < 1:
+            return None
+        try:
+            parsed = ip_address(address)
+        except ValueError:
+            return None
+        if parsed in ips:
+            return None
+        ips.add(parsed)
+        checked.append({"destination_ip": address, "count": count})
+    matched = sum(bucket["count"] for bucket in checked)
+    if (complete and matched != total) or (not complete and matched + unique - len(checked) > total):
+        return None
+    shown = checked[:_SHOWN_DESTINATION_BUCKETS]
+    return {"unique_total": unique, "buckets": shown, "complete": len(shown) == unique}
 
 NODE_FIELDS = frozenset({"node", "node_id", "node_name"})
 POD_FIELDS = frozenset({"pod_uid", "pod_name", "pod_namespace"})
@@ -577,6 +612,7 @@ class Service:
             selector(process_comm, "process_comm")
         if view=="code" and (kwargs.get("query") or unit or process_comm):
             return self._code(run_id,path,kwargs,limit,offset,unit=unit,process_comm=process_comm)
+        wants_destinations = view == "conntrack" and kwargs.get("destination_counts") is True
         native = self._native_page(path, view, 0, max(limit, PAGE_ROWS), **kwargs)
         if native is not None:
             full = native["items"]
@@ -589,7 +625,8 @@ class Service:
             if native["has_more"]:
                 table.update(partial=True, known_total=True, digest_rows=len(full))
                 if offset + limit > len(full):
-                    current = self._native_page(path, view, offset, limit, **kwargs)
+                    page_filters = {key: value for key, value in kwargs.items() if key != "destination_counts"}
+                    current = self._native_page(path, view, offset, limit, **page_filters)
                     if current is None or current["total"] != native["total"]:
                         raise CLIError("rrudrok list changed while querying")
                     full = current["items"]
@@ -613,6 +650,12 @@ class Service:
         if view=="find":
             shown=self._find_values(shown)
         raw = full
+        if wants_destinations:
+            if native is not None and (counts := _native_destination_counts(native)) is not None:
+                table["destination_counts"] = counts
+                raw = {"rows": full, "destination_counts": counts}
+            else:
+                table["destination_counts_unavailable"] = True
         if view == "pods" and (counts := table.get("pod_counts")) is not None:
             raw = {"rows": full, "pod_counts": counts}
         if socket_filters and not table.get("partial") and not (kwargs.get("pod") or kwargs.get("pid")):
@@ -625,7 +668,8 @@ class Service:
                 raw = {"rows": full, "pod_netns_observations": pod_rows}
         filtered = kwargs.get("kind") or kwargs.get("query")
         legacy_list = native is None and isinstance(full,list) and not table.get("partial")
-        if filtered and view != "find" and not socket_filters and (legacy_list or table.get("total") == 0):
+        if (filtered and view != "find" and not socket_filters and not wants_destinations
+                and (legacy_list or table.get("total") == 0)):
             # Native pages already have an exact total; probe only a definitive zero.
             # Legacy views retain the comparison when the bounded probe fits.
             base_selectors = {k:v for k,v in kwargs.items() if k not in ("kind", "query", "value_match")}

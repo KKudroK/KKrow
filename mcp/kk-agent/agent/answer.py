@@ -62,6 +62,8 @@ def first_line(question: str, plan: dict | None, result: dict) -> str | None:
     counts = []
     for env in envelopes:
         digest = env.get("digest") if isinstance(env, dict) else None
+        if isinstance(env, dict) and (env.get("selector") or {}).get("destination_counts"):
+            return None  # The destination screen states both units from the same query.
         if not isinstance(digest, dict) or type(digest.get("total")) is not int or env.get("view") in ("summary", "pod"):
             return None
         lower_bound = bool((digest.get("partial") or env.get("truncated")) and not digest.get("known_total"))

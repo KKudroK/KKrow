@@ -315,7 +315,7 @@ class RouterEvaluationTests(unittest.TestCase):
             def chat(inner, messages, schema=None):
                 inner.calls.append(messages)
                 inner.last_stats = {"prompt_eval_count": 10, "prompt_eval_duration": 1_000_000, "total_duration": 2_000_000}
-                return inner.plans.pop(0) if "need" in schema["properties"] else routed
+                return routed if "route" in schema.get("properties", {}) else inner.plans.pop(0)
         corpus = {"questions": [
             {"id": "Q1", "question": "변조 있어?", "expected": {"route": "query", "mode": "fixed", "view": "drift"}},
             {"id": "M1", "question": "변조랑 세션 같이 보여 줘", "expected": {"route": "query", "mode": "fixed", "views": ["sessions", "drift"]}},

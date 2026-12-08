@@ -5,7 +5,7 @@
 //! - Indicators, KAIROS 9-verb provenance activities + activity evidence, and chronological timeline
 
 use super::{
-    append_limit_offset, opt_addr_hex, opt_sha_hex, parse_json_or_empty_arr,
+    append_limit_offset, append_value_match, opt_addr_hex, opt_sha_hex, parse_json_or_empty_arr,
     parse_json_or_empty_obj, parse_opt_json, push_in_clause, ActivityEvidenceView, ActivityView,
     AnalysisReader, DriftFileView, IndicatorFilter, IndicatorLookupTarget, IndicatorValueMatch,
     IndicatorView, Page, PeerRelationView, PodCounts, PodDossierView, PodView, QueryFilter,
@@ -795,17 +795,12 @@ impl AnalysisReader {
             params.push(SqlVal::from(k.to_string()));
         }
         if let Some(v) = value {
-            where_sql.push_str(match value_match {
+            if let Some(mode) = value_match {
+                append_value_match(&mut where_sql, "i.indicator_value", mode);
+            } else {
                 // The existing filter accepts SQL LIKE wildcard characters.
-                None => " AND lower(i.indicator_value) LIKE '%' || lower(?) || '%'",
-                Some(IndicatorValueMatch::Prefix) => {
-                    " AND instr(lower(i.indicator_value), lower(?)) = 1"
-                }
-                Some(IndicatorValueMatch::Contains) => {
-                    " AND instr(lower(i.indicator_value), lower(?)) > 0"
-                }
-                Some(IndicatorValueMatch::Eq) => " AND i.indicator_value = ? COLLATE NOCASE",
-            });
+                where_sql.push_str(" AND lower(i.indicator_value) LIKE '%' || lower(?) || '%'");
+            }
             params.push(SqlVal::from(v.to_string()));
         }
         if let Some(scope) = scope {

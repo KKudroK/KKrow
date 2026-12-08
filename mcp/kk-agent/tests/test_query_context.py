@@ -84,3 +84,53 @@ class QueryContextTests(unittest.TestCase):
                 self.assertEqual(query_context.repair_scopes(agent, [screen], "81로 시작하는 IP"),
                                  [{"view": "indicators", "query": "81.", **expected}])
             model.chat.assert_called_once()
+
+    def test_refine_keeps_the_executed_selector_and_reads_once(self):
+        agent = SimpleNamespace(offline=False, call=Mock(return_value={"status": "ok"}),
+                                state={"run_id": "rs", "question": "이중에서 45로 시작하는 IP만"})
+        screen = {"refine": {"turn": 2, "read": 1, "filter": {
+            "field": "orig_dst_ip", "match": "prefix", "value": "45.",
+        }}}
+        old = {"run_id": "rs", "view": "conntrack", "selector": {"destination_scope": "public", "node": "n1"}}
+        with patch("agent.memo.refinable_read", return_value=old) as reference:
+            result = run(agent, RouteDecision("query", plan=screen))
+        self.assertEqual(result["status"], "ok")
+        reference.assert_called_once_with(agent.state, 2, 1)
+        agent.call.assert_called_once_with("get_result", {
+            "run_id": "rs", "view": "conntrack", "limit": 10, "offset": 0,
+            "node": "n1", "destination_scope": "public", "destination_ip": "45.",
+            "destination_match": "prefix", "destination_counts": True,
+        })
+
+    def test_refinement_refuses_unknown_values_and_wider_prefixes(self):
+        query = {"turn": 1, "read": 1, "filter": {"field": "orig_dst_ip", "match": "prefix", "value": "45."}}
+        old = {"run_id": "rs", "view": "conntrack", "selector": {
+            "destination_scope": "public", "destination_ip": "45.9.", "destination_match": "prefix",
+        }}
+        with patch("agent.memo.refinable_read", return_value=old):
+            with self.assertRaisesRegex(query_context.RefinementError, "주소나 접두사"):
+                query_context.refine(self.state, query, "그중 54로 시작하는 주소")
+            with self.assertRaisesRegex(query_context.RefinementError, "함께 적용"):
+                query_context.refine(self.state, query, "그중 45.로 시작하는 주소")
+            exact = {**query, "filter": {**query["filter"], "match": "eq", "value": "45.9.0.10"}}
+            self.assertEqual(query_context.refine(self.state, exact, "그중 45.9.0.10만")["destination_match"], "eq")
+
+    def test_missing_reference_never_runs_a_wider_lookup(self):
+        agent = SimpleNamespace(offline=False, call=Mock(),
+                                state={"run_id": "other", "question": "그중 45로 시작하는 주소"})
+        screen = {"refine": {"turn": 2, "read": 1, "filter": {
+            "field": "orig_dst_ip", "match": "prefix", "value": "45.",
+        }}}
+        result = run(agent, RouteDecision("query", plan=screen))
+        self.assertEqual(result["status"], "clarification")
+        self.assertIn("목록을 다시 열어", result["message"])
+        agent.call.assert_not_called()
+
+    def test_an_ambiguous_quote_cannot_select_a_public_destination(self):
+        agent = SimpleNamespace(offline=False, call=Mock(),
+                                state={"run_id": "rs", "question": "외부 통신 흔적 보여줘"})
+        screen = {"view": "conntrack", "destination_scope": "public", "scope_text": "외부 통신 흔적"}
+        result = run(agent, RouteDecision("query", plan={"need": "show", "screens": [screen]}))
+        self.assertEqual(result["status"], "clarification")
+        self.assertIn("공인 목적지만", result["message"])
+        agent.call.assert_not_called()

@@ -4,8 +4,9 @@
 //! - Kernel logs (`dmesg`/`printk`) and carved artifacts
 
 use super::{
-    append_limit_offset, opt_addr_hex, opt_sha_hex, parse_json_or_empty_arr, parse_opt_json,
-    push_in_clause, req_addr_hex, AnalysisReader, CarvedArtifactView, ConntrackView,
+    append_limit_offset, append_value_match, opt_addr_hex, opt_sha_hex, parse_json_or_empty_arr,
+    parse_opt_json, push_in_clause, req_addr_hex, AnalysisReader, CarvedArtifactView,
+    ConntrackDestinationBucket, ConntrackDestinationCounts, ConntrackFilter, ConntrackView,
     DataBufferView, FileExtentView, FileView, HostAccessView, KernelLogView, NeighborView,
     OpenFileView, Page, PipeView, QueryFilter, SocketFilterView, SocketOwnerView, SocketView,
     DEFAULT_READER_LIMIT,
@@ -14,6 +15,8 @@ use crate::blob_store::parse_hex_addr;
 use anyhow::Result;
 use rusqlite::{params, params_from_iter, types::Value as SqlVal};
 use std::collections::HashMap;
+
+const MAX_CONNTRACK_DESTINATION_BUCKETS: usize = 100;
 
 impl AnalysisReader {
     // =========================================================================
@@ -644,6 +647,34 @@ impl AnalysisReader {
         translated_only: bool,
         destination_scope: Option<&str>,
     ) -> Result<Page<ConntrackView>> {
+        self.filtered_conntrack(
+            filter,
+            ConntrackFilter {
+                protocol,
+                ip,
+                port,
+                translated_only,
+                destination_scope,
+                destination: None,
+            },
+            false,
+        )
+        .map(|(page, _)| page)
+    }
+
+    pub fn filtered_conntrack(
+        &self,
+        filter: &QueryFilter,
+        ConntrackFilter {
+            protocol,
+            ip,
+            port,
+            translated_only,
+            destination_scope,
+            destination,
+        }: ConntrackFilter<'_>,
+        include_destination_counts: bool,
+    ) -> Result<(Page<ConntrackView>, Option<ConntrackDestinationCounts>)> {
         let node_ids = self.scope_nodes(filter)?;
         let mut where_sql = String::from("FROM conntrack WHERE 1=1");
         let mut params: Vec<SqlVal> = Vec::new();
@@ -680,7 +711,38 @@ impl AnalysisReader {
             );
             params.push(SqlVal::from(scope.to_owned()));
         }
+        if let Some((value, mode)) = destination {
+            append_value_match(&mut where_sql, "orig_dst_ip", mode);
+            params.push(SqlVal::from(value.to_owned()));
+        }
         let total = self.count_rows(&where_sql, &params)?;
+        let destination_counts = if include_destination_counts {
+            let sql = format!(
+                "SELECT orig_dst_ip, COUNT(*) AS matched_count, COUNT(*) OVER ()
+                 {where_sql}
+                 GROUP BY orig_dst_ip
+                 ORDER BY matched_count DESC, orig_dst_ip
+                 LIMIT {MAX_CONNTRACK_DESTINATION_BUCKETS}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(params.iter()))?;
+            let mut unique_total = 0;
+            let mut buckets = Vec::new();
+            while let Some(row) = rows.next()? {
+                unique_total = row.get(2)?;
+                buckets.push(ConntrackDestinationBucket {
+                    destination_ip: row.get(0)?,
+                    count: row.get(1)?,
+                });
+            }
+            Some(ConntrackDestinationCounts {
+                unique_total,
+                complete: buckets.len() == unique_total,
+                buckets,
+            })
+        } else {
+            None
+        };
         let mut sql = format!(
             "SELECT node_id, ct_addr_be, netns_inum, zone_id, protocol,
                     orig_src_ip, orig_src_port, orig_dst_ip, orig_dst_port,
@@ -713,7 +775,10 @@ impl AnalysisReader {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Page::new(items, total, offset, eff_limit))
+        Ok((
+            Page::new(items, total, offset, eff_limit),
+            destination_counts,
+        ))
     }
 
     pub fn neighbors(

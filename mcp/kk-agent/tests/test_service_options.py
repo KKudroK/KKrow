@@ -61,6 +61,17 @@ class ScenarioCLIOptions(unittest.TestCase):
         self.assertEqual(self.args("conntrack", destination_scope="public")[-3:],
                          ["conntrack", "--destination-scope", "public"])
 
+    def test_conntrack_destination_predicates_do_not_use_the_general_ip_selector(self):
+        argv = self.args("conntrack", query="123.0.2.1", destination_scope="public",
+                         destination_ip="45.", destination_match="prefix", destination_counts=True, offset=10)
+        self.assertEqual(argv[argv.index("conntrack"):], [
+            "conntrack", "--ip", "123.0.2.1", "--destination-scope", "public", "--destination-ip", "45.",
+            "--destination-match", "prefix", "--destination-counts",
+        ])
+        self.assertEqual(argv[argv.index("--offset") + 1], "10")
+        with self.assertRaisesRegex(ValueError, "requires a destination_ip"):
+            self.args("conntrack", destination_match="prefix")
+
     def test_target_only_and_multiple_exclusions_compose_on_each_view(self):
         for view in ("timeline", "activities", "processes", "files"):
             for targets in ({"option": ["target_only"]}, {"target_only": True}):

@@ -488,6 +488,20 @@ def _count_line(view, table) -> str:
 SAME_NAMES = 3  # same-name pods listed by name; the rest are counted
 
 
+def _destination_count_lines(table):
+    counts = table.get("destination_counts")
+    if not isinstance(counts, dict) or type(counts.get("unique_total")) is not int or not isinstance(counts.get("buckets"), list):
+        return []
+    unique, buckets = counts["unique_total"], counts["buckets"]
+    lines = [f"목적지 IP {unique}개 · 연결 흔적 {table['total']}건"]
+    for bucket in buckets:
+        if isinstance(bucket, dict) and (address := v(bucket.get("destination_ip"), 45)) and type(bucket.get("count")) is int:
+            lines.append(f"· {address} {bucket['count']}건")
+    if counts.get("complete") is False and unique >= len(buckets):
+        lines.append(f"목적지 IP {unique - len(buckets)}개의 개별 집계는 생략했습니다.")
+    return lines
+
+
 def digest_lines(view: str, table: dict, rows=()) -> list[str]:
     if not isinstance(table, dict) or not (table or rows):
         return []
@@ -555,7 +569,10 @@ def digest_lines(view: str, table: dict, rows=()) -> list[str]:
                       f"명령어 {table['instructions']}개" if type(table.get("instructions")) is int else None,
                       v(table.get("status"), 20))]
     if "total" in table:
-        lines.append(_count_line(view, table))
+        destinations = _destination_count_lines(table) if view == "conntrack" else []
+        lines.extend(destinations or [_count_line(view, table)])
+        if view == "conntrack" and table.get("destination_counts_unavailable"):
+            lines.append("목적지 IP 개수는 확인하지 못했습니다.")
         whole = table.get("unfiltered_total")
         if type(whole) is int and type(table.get("total")) is int and whole != table["total"] and table["total"] > 0:
             lines.append(f"조건 없이 보면 {COUNT_NAMES.get(view, TITLES.get(view, '결과'))} {whole}{UNITS.get(view, '건')}입니다.")
@@ -701,7 +718,7 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
     selector = envelope.get("selector") if isinstance(envelope.get("selector"), dict) else {}
     conditions = [f"{key}={v(selector[key], 40)}" for key in
                   ("kind", "query", "value_match", "section", "node", "pid", "comm",
-                   "scope", "destination_scope", "distinct", "target_only") if selector.get(key)]
+                   "scope", "destination_scope", "destination_ip", "destination_match", "distinct", "target_only") if selector.get(key)]
     excluded = selector.get("exclude_namespace")
     if excluded:
         names = excluded if isinstance(excluded, list) else [excluded]

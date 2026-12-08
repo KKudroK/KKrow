@@ -25,6 +25,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from agent import query_context
 from agent.cells.query import parse_plan, pick, request as pick_request
 from agent.manual import VIEWS
 from agent.router import ModelError, OllamaClient, Router
@@ -88,7 +89,8 @@ def evaluate(router, corpus, *, threshold):
                             picked = model.last_stats
                             if isinstance(picked, dict):
                                 row["ollama_picker"] = {k: picked.get(k) for k in _STATS}
-                    views = [screen["view"] for screen in plan["screens"]]
+                    views = [query_context.refine(state, screen["refine"], entry["question"])["view"]
+                             if "refine" in screen else screen["view"] for screen in plan["screens"]]
                     actual.update(need=plan["need"], mode=plan["mode"], views=views,
                                   view=views[0] if plan["mode"] == "fixed" and len(views) == 1 else "none")
                     row["plan"] = plan

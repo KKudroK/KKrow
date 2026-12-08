@@ -35,7 +35,9 @@ COMMANDS = {
     "namespaces": {"kind": "--kind"}, "open-files": {"kind": "--kind", "query": "--path"},
     "files": {"query": "--path", "exclude_namespace": "--exclude-namespace"}, "pipes": {},
     "sockets": {"kind": "--protocol", "query": "--ip"},
-    "conntrack": {"kind": "--protocol", "query": "--ip", "destination_scope": "--destination-scope"},
+    "conntrack": {"kind": "--protocol", "query": "--ip", "destination_scope": "--destination-scope",
+                  "destination_ip": "--destination-ip", "destination_match": "--destination-match",
+                  "destination_counts": "--destination-counts"},
     "neighbors": {"query": "--ip"}, "buffers": {"kind": "--kind", "query": "--search"},
     "host-accesses": {"kind": "--kind"}, "log": {"query": "--search"},
     "carved": {"kind": "--kind", "query": "--search"},
@@ -51,10 +53,11 @@ COMMANDS = {
     "find": {"query": POSITIONAL},
 }
 OPTION_LIMIT = 3
-SHOW_FILTERS = ("scope", "destination_scope", "value_match", "distinct", "target_only", "exclude_namespace", "comm")
+SHOW_FILTERS = ("scope", "destination_scope", "destination_ip", "destination_match", "destination_counts",
+                "value_match", "distinct", "target_only", "exclude_namespace", "comm")
 IP_SCOPES = ("public", "private", "link_local", "loopback", "other")
 VALUE_MATCHES = ("prefix", "contains", "eq")
-TYPED_QUERY_FILTERS = ("scope", "destination_scope", "value_match")
+TYPED_QUERY_FILTERS = ("scope", "destination_scope", "destination_ip", "destination_match", "value_match")
 OPTIONS = {
     "sockets": {"filters": ("--filters",), "timewait": ("--timewait-only",)},
     "secrets": {"cross_pod": ("--cross-pod",), "cross_node": ("--cross-node",), "sightings": ("--sightings",)},
@@ -113,11 +116,17 @@ def option_arguments(view, option, **filters):
         flag = COMMANDS.get(view, {}).get(name)
         if not flag:
             raise ValueError(f"show {view} does not take {name}")
+        if name == "destination_counts":
+            if type(value) is not bool:
+                raise ValueError("Invalid destination count request")
+            if value:
+                arguments.append((flag,))
+            continue
         if name == "scope" and (value not in IP_SCOPES or ("public" in option and value != "public")):
             raise ValueError("Invalid indicator scope")
         if name == "destination_scope" and value not in IP_SCOPES:
             raise ValueError("Invalid destination IP scope")
-        if name == "value_match" and value not in VALUE_MATCHES:
+        if name in ("value_match", "destination_match") and value not in VALUE_MATCHES:
             raise ValueError("Invalid value match")
         values = value if name == "exclude_namespace" and isinstance(value, list) else [value]
         arguments.extend((flag, selector(item, name)) for item in values)
@@ -242,6 +251,8 @@ class RrudrokCLI:
             raise ValueError("Unsupported rrudrok view")
         if filters.get("value_match") is not None and query is None:
             raise ValueError("value_match requires an indicator query")
+        if filters.get("destination_match") is not None and not filters.get("destination_ip"):
+            raise ValueError("destination_match requires a destination_ip")
         if type(limit) is not int or not 1<=limit<=1000 or type(offset) is not int or offset<0:
             raise ValueError("Invalid pagination")
         args=["show","--out",str(result_dir),"--limit",str(limit),"--offset",str(offset)]

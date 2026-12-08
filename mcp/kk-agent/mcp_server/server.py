@@ -79,9 +79,11 @@ def create_server(service: Service, *, capability: str | None = None):
                    distinct: bool | None = None, target_only: bool | None = None,
                    exclude_namespace: list[str] | str | None = None, comm: str | None = None,
                    budget: int | None = None, value_match: str | None = None,
-                   destination_scope: str | None = None) -> dict:
+                   destination_scope: str | None = None, destination_ip: str | None = None,
+                   destination_match: str | None = None, destination_counts: bool | None = None) -> dict:
         """Read a bounded kkrow view. Indicator value_match is prefix, contains or eq.
         Indicator scope and conntrack destination_scope accept public, private, link_local, loopback or other.
+        Conntrack destination_ip matches the original destination. destination_counts adds a grouped summary.
         budget (bytes) allows a page of up to 1000 rows in that size."""
         arguments = {key: value for key, value in locals().items() if key in TOOL_ARGUMENTS["get_result"] and value is not None}
         return invoke("get_result", arguments)
@@ -93,7 +95,8 @@ def create_server(service: Service, *, capability: str | None = None):
                   node: str | None = None, scope: str | None = None, distinct: bool | None = None,
                   target_only: bool | None = None, exclude_namespace: list[str] | str | None = None,
                   comm: str | None = None, offset: int | None = None, budget: int | None = None,
-                  value_match: str | None = None, destination_scope: str | None = None) -> dict:
+                  value_match: str | None = None, destination_scope: str | None = None,
+                  destination_ip: str | None = None, destination_match: str | None = None) -> dict:
         """Search every page with the same show filters as get_result. Check complete before using counts.
         offset skips matches; budget (bytes) is the size of rows handed back."""
         arguments = {key: value for key, value in locals().items() if key in TOOL_ARGUMENTS["find_rows"] and value is not None}

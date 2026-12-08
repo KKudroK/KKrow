@@ -67,10 +67,12 @@ class ManualTests(unittest.TestCase):
 
     def test_commands_are_chosen_before_the_need(self):
         # Who the question is about, then the screens, then the need (12-08).
-        self.assertEqual(list(schema()["properties"])[:3], ["target", "screens", "need"])
-        self.assertEqual(schema()["required"], ["target", "screens", "need"])
+        ordinary, refinement = schema()["oneOf"]
+        self.assertEqual(list(ordinary["properties"])[:3], ["target", "screens", "need"])
+        self.assertEqual(ordinary["required"], ["target", "screens", "need"])
+        self.assertEqual(refinement["required"], ["refine"])
         self.assertEqual(schema(combined=False)["required"], ["screens", "need"])
-        self.assertEqual(schema()["properties"]["screens"]["maxItems"], manual.MAX_SCREENS)
+        self.assertEqual(ordinary["properties"]["screens"]["maxItems"], manual.MAX_SCREENS)
 
     def test_one_command_is_shown_not_investigated(self):
         # 11-29 EC2: "memfd 흔적 있어?" → investigate with one screen → CodeAct 5 min.

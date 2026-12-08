@@ -149,6 +149,63 @@ class ScreenTests(unittest.TestCase):
                          {"observations": 4, "unique_uids": 2, "active_uids": 1, "target_uids": 1})
         self.assertIn("파드 관측 4건 · 고유 파드 2개", screens.pod_counts_lead(result))
 
+    def test_conntrack_destination_counts_describe_more_than_the_displayed_page(self):
+        counts = {"unique_total": 2, "complete": True, "buckets": [
+            {"destination_ip": "192.0.2.5", "count": 3}, {"destination_ip": "192.0.2.8", "count": 1},
+        ]}
+        native = {"items": [{"orig_dst_ip": "192.0.2.5", "protocol": "TCP"}], "total": 4, "offset": 0, "has_more": True,
+                  "destination_counts": counts}
+        with patch.object(self.service, "_native_page", return_value=native) as read:
+            result = self.get("conntrack", limit=1, destination_ip="192.0.2.", destination_match="prefix",
+                              destination_counts=True)
+        read.assert_called_once()
+        table = result["evidence"]["digest"]
+        self.assertEqual(table["destination_counts"], counts)
+        self.assertEqual(table["shown"], 1)
+        text = render_result(result)
+        self.assertIn("목적지 IP 2개 · 연결 흔적 4건", text)
+        self.assertIn("destination_ip=192.0.2.", text)
+        self.assertLess(text.index("· 192.0.2.5 3건"), text.index("· 192.0.2.8 1건"))
+        self.assertLess(text.index("· 192.0.2.8 1건"), text.index("1. "))
+
+    def test_conntrack_destination_counts_reject_inconsistent_or_unrequested_summaries(self):
+        native = {"items": [{"orig_dst_ip": "192.0.2.5"}], "total": 4, "offset": 0, "has_more": True,
+                  "destination_counts": {"unique_total": 1, "complete": True,
+                                         "buckets": [{"destination_ip": "192.0.2.5", "count": 1}]}}
+        with patch.object(self.service, "_native_page", return_value=native):
+            requested = self.get("conntrack", limit=1, destination_counts=True)
+            ordinary = self.get("conntrack", limit=1)
+        for result in (requested, ordinary):
+            self.assertNotIn("destination_counts", result["evidence"]["digest"])
+            self.assertNotIn("목적지 IP 1개", render_result(result))
+        self.assertIn("목적지 IP 개수는 확인하지 못했습니다", render_result(requested))
+        self.assertNotIn("목적지 IP 개수는 확인하지 못했습니다", render_result(ordinary))
+
+    def test_conntrack_keeps_total_when_individual_ip_buckets_are_clipped(self):
+        buckets = [{"destination_ip": f"2001:db8::{i:x}", "count": 1} for i in range(1, 13)]
+        native = {"items": [{"orig_dst_ip": "2001:db8::1"}], "total": 12, "offset": 0, "has_more": True,
+                  "destination_counts": {"unique_total": 12, "complete": True, "buckets": buckets}}
+        with patch.object(self.service, "_native_page", return_value=native):
+            result = self.get("conntrack", limit=1, destination_counts=True)
+        summary = result["evidence"]["digest"]["destination_counts"]
+        self.assertEqual(summary, {"unique_total": 12, "complete": False, "buckets": buckets[:10]})
+        text = render_result(result)
+        self.assertIn("목적지 IP 12개 · 연결 흔적 12건", text)
+        self.assertIn("목적지 IP 2개의 개별 집계는 생략했습니다", text)
+
+    def test_conntrack_does_not_reaggregate_to_reach_a_later_page(self):
+        counts = {"unique_total": 1, "complete": True, "buckets": [{"destination_ip": "192.0.2.5", "count": 4}]}
+        first = {"items": [{"orig_dst_ip": "192.0.2.5"}], "total": 4, "offset": 0, "has_more": True,
+                 "destination_counts": counts}
+        next_page = {**first, "offset": 2}
+        next_page.pop("destination_counts")
+        with patch.object(self.service, "_native_page", side_effect=[first, next_page]) as read:
+            result = self.get("conntrack", limit=1, offset=2, destination_counts=True)
+        self.assertEqual([call.args[2] for call in read.call_args_list], [0, 2])
+        self.assertIs(read.call_args_list[0].kwargs["destination_counts"], True)
+        self.assertNotIn("destination_counts", read.call_args_list[1].kwargs)
+        self.assertEqual(result["evidence"]["digest"]["destination_counts"], counts)
+
     def test_pod_native_aggregates_are_independent_of_the_page_and_optional_for_older_binaries(self):
         page = {"items": PODS[:2], "total": 99, "offset": 0, "has_more": True}
         counts = {"observations": 99, "unique_uids": 43, "active_uids": 33, "target_uids": 7}
