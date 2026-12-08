@@ -5823,6 +5823,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retained_go_request_cannot_bind_to_the_next_requests_socket() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::blob_store::SCHEMA_V13).unwrap();
+        db.execute_batch(
+            "INSERT INTO analysis_runs(run_id,schema_version,tool_version,mode,started_at,finished_at,overall_status,view_state)
+             VALUES ('r',13,'test','single','t','t','complete','building');
+             INSERT INTO capture_nodes(node_id,run_id,node_name,boot_id,capture_id,kernel_release,capture_policy,policy_status,overall_status,isf_path)
+             VALUES ('n','r','n','b','c','6','full','ok','complete','k');
+             INSERT INTO processes(node_id,process_key,lifecycle,target_id,host_pid,comm,starttime_ticks)
+             VALUES ('n','p','live','100:123',100,'http',123);
+             INSERT INTO sockets(node_id,sock_addr_be,family,protocol,state,src_ip,src_port,dst_ip,dst_port)
+             VALUES ('n',X'FFFF000000000001','AF_INET','TCP','ESTABLISHED','10.0.0.1',8080,'10.0.0.2',45000);
+             INSERT INTO open_files(node_id,process_key,fd,kind,path,sk_addr_be)
+             VALUES ('n','p',5,'socket','socket:[1]',X'FFFF000000000001');
+             INSERT INTO socket_owners(node_id,sock_addr_be,process_key,fd,host_pid)
+             VALUES ('n',X'FFFF000000000001','p',5,100);"
+        ).unwrap();
+        let mut rt = TargetAnalysisResult {
+            target_id: "100:123".into(),
+            runtime: "go".into(),
+            ..Default::default()
+        };
+        for (uri, current, fd) in [
+            ("/fast", false, None),
+            ("/hold", true, Some(5)),
+            ("/partial", true, None),
+        ] {
+            rt.records.push(kkrow_runtime::EvidenceRecordItem {
+                record_id:uri.into(),target_id:rt.target_id.clone(),input_id:"core".into(),kind:"go_http_request".into(),
+                detail_file:None,json_pointer:None,payload:json!({
+                    "uri":uri, "method":"GET","protocol":"HTTP/1.1","request_state":if current {"current"} else {"not_current"},
+                    "fd":fd,"observed_fd":5,"handler_done":!current,"goid":current.then_some(7),
+                    "local_endpoint":"10.0.0.1:8080","remote_endpoint":"10.0.0.2:45000","request_remote":"10.0.0.2:45000",
+                })
+            });
+        }
+        populate_sessions_and_bindings_v13(&db, &mut BlobWriter::new(), "n", &[rt], None).unwrap();
+        for (uri, time, status, fd, goid) in [
+            ("/fast", "retained", "not_current", None, None),
+            ("/hold", "in_progress", "linked", Some(5), Some(7)),
+            ("/partial", "in_progress", "unresolved", None, Some(7)),
+        ] {
+            let row = db
+                .query_row(
+                    "SELECT temporal_state,json_extract(detail_json,'$.socket_status'),fd,
+                    json_extract(detail_json,'$.goid'),json_extract(detail_json,'$.observed_fd')
+                    FROM sessions WHERE source_kind='go_http_request' AND path_or_uri=?1",
+                    [uri],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(row, (time.into(), status.into(), fd, goid, 5));
+        }
+        let bound:Vec<String> = db.prepare("SELECT object_id FROM resource_bindings WHERE binding_kind='go_http_request_socket'")
+            .unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(bound, ["/hold"]);
+    }
+
+    #[test]
     fn extract_runtime_handle_fields_unwraps_interface_and_net_addr() {
         let val = json!({
             "fields": {
