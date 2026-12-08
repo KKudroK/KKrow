@@ -164,7 +164,7 @@ class RouterRegressionTests(unittest.TestCase):
         for tool in ("extract_iocs", "lookup_iocs"):
             self.assertNotIn(tool, _SYSTEM)
         # IoC questions reach indicators by the screen's own description, not a separate rule (12-08).
-        self.assertIn("indicators IoC", _SYSTEM)
+        self.assertIn("indicators: 메모리에서 관측한 IOC", _SYSTEM)
 
     def test_prompt_contains_varied_valid_examples_without_changing_raw_answer(self):
         class Model:

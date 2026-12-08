@@ -31,8 +31,9 @@ class ManualTests(unittest.TestCase):
         for section in manual.POD_SECTIONS:
             self.assertIn(section, manual.VIEW_MANUAL)
         for view, options in rrudrok_cli.OPTIONS.items():
-            self.assertEqual(set(manual.OPTION_WORDS[view]), set(options))
-            for option in options:
+            exposed = options.keys() - rrudrok_cli.INTERNAL_OPTIONS
+            self.assertEqual(set(manual.OPTION_WORDS.get(view, {})), exposed)
+            for option in exposed:
                 self.assertIn(option, manual.VIEW_MANUAL)
 
     def test_router_uses_compact_guide_and_codeact_uses_detailed_manual(self):
@@ -41,10 +42,9 @@ class ManualTests(unittest.TestCase):
         from agent.router import _PLAN_GUIDE, _SYSTEM
         self.assertIn(manual.ROUTE_MANUAL, _SYSTEM)
         self.assertIn(_PLAN_GUIDE, _SYSTEM)
-        # The fixed prefix stays well inside num_ctx with room for thinking (GPU profile, 12-08:
-        # 16,384 tokens; the CPU budget was 16,194 bytes before the target examples).
+        # Keep the fixed prefix bounded including typed roster and IOC status instructions.
         from agent.router import Router
-        self.assertLess(sum(len(m["content"].encode()) for m in Router.prefix()), 18000)
+        self.assertLess(sum(len(m["content"].encode()) for m in Router.prefix()), 19500)
         for view in manual.VIEWS:
             self.assertIn(view, _PLAN_GUIDE)
         # Every kind and option reaches the router with its meaning, not as a bare name.

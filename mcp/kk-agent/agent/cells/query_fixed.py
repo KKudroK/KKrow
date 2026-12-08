@@ -9,7 +9,7 @@ from ..manual import SELECTORS
 from ..resolve import pod_scope
 from ..router import VIEWS, RouteDecision, safe_text
 
-FIXED_SELECTORS = (*SELECTORS, "process_comm", "pid", "node", "where", "group_by")
+FIXED_SELECTORS = (*SELECTORS, "process_comm", "pid", "node", "pod", "where", "group_by", "k8s_scope")
 _COUNTABLE_VIEWS = frozenset({"activities", "between", "conntrack", "drift", "files", "open-files",
                              "processes", "sessions", "sockets", "timeline"})
 _PID_END = r"(?=$|[\s`?!,)]|\.(?![0-9])|(?:에서|으로|에게|부터|까지|번|의|와|과|을|를|이|가|은|는|도|만)(?=$|[\s?!.,)]))"
@@ -207,7 +207,14 @@ def run(agent, decision, *, run_id=None, whole_run=False, infer_pid=True, answer
         args["pid"] = decision.filters["pid"]
     if isinstance(decision.filters.get("node"), str) and "node" in GLOBAL_FILTERS.get(decision.view, ()):
         args["node"] = decision.filters["node"]  # the one process's node (agent/subject.py)
-    pod, scope = pod_scope(agent, decision.view, run_id=run_id, options=args.get("option", ()), whole_run=whole_run)
+    if decision.view == "pods" and decision.filters.get("group_by") == "namespace":
+        args["option"] = list(dict.fromkeys([*args.get("option", ()), "group_namespace"]))
+    roster = decision.filters.get("k8s_scope")
+    pod, scope = pod_scope(agent, decision.view, run_id=run_id, options=args.get("option", ()),
+                           whole_run=whole_run or bool(roster))
+    if roster and roster["kind"] == "pod":
+        pod = decision.filters["pod"]
+        scope = {"pod": roster["value"], "pinned": False}
     if pod:
         args["pod"] = pod
     if decision.view == "pod" and "pod" not in args:

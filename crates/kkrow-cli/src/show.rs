@@ -187,6 +187,11 @@ pub enum ShowView {
         namespace: Option<String>,
         #[arg(long, help = "Filter by pod state")]
         state: Option<String>,
+        #[arg(
+            long,
+            help = "Group Pod observations by Kubernetes namespace (pod_namespaces/v1 JSON)"
+        )]
+        group_by_namespace: bool,
     },
 
     /// Single-pod forensic dossier combining processes, sockets, sessions, secrets, drift, peers, and activities
@@ -983,9 +988,26 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                 render::render_diagnostics(&page, col);
             }
         }
-        ShowView::Pods { namespace, state } => {
+        ShowView::Pods {
+            namespace,
+            state,
+            group_by_namespace,
+        } => {
             validate_global_filters(cmd, "pods", &["--node", "--pod"])?;
-            if json_out && crate::agent_json::enabled() {
+            if *group_by_namespace {
+                let page =
+                    reader.pod_namespaces(&filter, namespace.as_deref(), state.as_deref())?;
+                if json_out {
+                    render::emit_list_json_with_metadata(
+                        "pod_namespaces/v1",
+                        &page,
+                        active_filters_json(cmd, json!({"namespace": namespace, "state": state})),
+                        Some(("group_by", json!("namespace"))),
+                    )?;
+                } else {
+                    render::render_pod_namespaces(&page, col);
+                }
+            } else if json_out && crate::agent_json::enabled() {
                 let page = reader.pods(&filter, namespace.as_deref(), state.as_deref())?;
                 let names = crate::agent_json::node_names(&reader)?;
                 let rows = page

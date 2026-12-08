@@ -13,10 +13,10 @@ use kkrow_storage::{
     KernelFieldReadView, KernelLogView, KernelStructureDetailView, KernelStructureView,
     KernelTypeLayoutView, MemoryExtentView, MemoryGapView, MemoryRegionView, NamespaceView,
     NeighborView, OpenFileView, Page, PeerRelationView, PipeView, PodCounts, PodDossierView,
-    PodView, ProcessCandidateView, ProcessView, ReplicaDifferenceView, ResourceBindingView,
-    RunSummaryView, RuntimeLinkView, RuntimeObjectView, RuntimeRootView, SaveFileResult,
-    SecretSightingView, SecretView, SessionView, SingleNodeWriteSummary, SocketFilterView,
-    SocketView, ThreadView, TimelineEntryView, VmaView,
+    PodNamespaceView, PodView, ProcessCandidateView, ProcessView, ReplicaDifferenceView,
+    ResourceBindingView, RunSummaryView, RuntimeLinkView, RuntimeObjectView, RuntimeRootView,
+    SaveFileResult, SecretSightingView, SecretView, SessionView, SingleNodeWriteSummary,
+    SocketFilterView, SocketView, ThreadView, TimelineEntryView, VmaView,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -537,6 +537,17 @@ pub fn render_pods(page: &Page<PodView>, counts: &PodCounts, col: Colorizer) {
             p.secret_count,
             p.drift_count,
             p.activity_count
+        ));
+    }
+}
+
+pub fn render_pod_namespaces(page: &Page<PodNamespaceView>, col: Colorizer) {
+    page_header("KUBERNETES NAMESPACES OBSERVED IN PODS", page, col);
+    for row in &page.items {
+        terminal::line(format_args!(
+            "  {}  pod_observations={}",
+            col.cyan(&row.namespace),
+            row.observations
         ));
     }
 }

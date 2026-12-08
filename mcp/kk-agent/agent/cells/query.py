@@ -5,7 +5,7 @@ from ipaddress import IPv4Address, AddressValueError
 import json
 import re
 
-from mcp_server.rrudrok_cli import (COMMANDS, GLOBAL_FILTERS, IP_SCOPES, OPTIONS, OPTION_LIMIT,
+from mcp_server.rrudrok_cli import (COMMANDS, GLOBAL_FILTERS, INTERNAL_OPTIONS, IP_SCOPES, OPTIONS, OPTION_LIMIT,
                                    TYPED_QUERY_FILTERS, VALUE_MATCHES, option_arguments)
 
 from ..manual import (KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OLD_VERBS, OPTION_STEMS, OPTION_WORDS,
@@ -20,9 +20,10 @@ EXPLAIN = "explain"
 _UNIFIED_NEEDS = (SHOW, EXPLAIN, INVESTIGATE)
 _CHECKED_INTENTS = ("provenance", "process_purpose", "incident_assessment", "indicator_inventory")
 _SUBJECT_INTENTS = ("provenance", "process_purpose", "process_memory")
-_READ_INTENTS = ("network_delivery", "deleted_files", "process_memory", *_CHECKED_INTENTS)
+_READ_INTENTS = ("network_delivery", "deleted_files", "process_memory", "indicator_status", *_CHECKED_INTENTS)
 # Intents whose reads the app chooses itself: the plan may name no screen.
-_APP_READ_INTENTS = (*_SUBJECT_INTENTS, "incident_assessment", "network_delivery", "deleted_files")
+_APP_READ_INTENTS = (*_SUBJECT_INTENTS, "incident_assessment", "network_delivery", "deleted_files",
+                     "indicator_inventory", "indicator_status")
 NO_INTENT = "none"
 # Where the process a question is about comes from (plan.target, 12-08): named in
 # the question (pid and/or name), the memo's current subject, the #refs, or none.
@@ -35,16 +36,23 @@ _NAMESPACE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _EXCLUSION = re.compile(r"제외|빼|뺀|말고|생략|건너뛰|걸러|거르|\b(?:exclu|except|omit|skip|without)")
 _COMPARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,95}$")
 _ALL_KINDS = sorted({kind for kinds in KINDS.values() for kind in kinds})
-_ALL_OPTIONS = sorted({option for options in OPTIONS.values() for option in options})
+_ALL_OPTIONS = sorted({option for options in OPTIONS.values() for option in options} - INTERNAL_OPTIONS)
 _IP_SCOPE_FIELD = {"indicators": "scope", "conntrack": "destination_scope"}
 _BOUNDARIES = ("cluster_boundary", "external_unspecified")
+_K8S_SCOPE_KINDS = ("node", "namespace", "pod")
+_K8S_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}")
+
+
+class IncompleteQueryPlan(ValueError):
+    """The model left out a read or selected an unsupported roster option."""
 
 
 def _typed_screen(screen):
-    return any(key in screen for key in TYPED_QUERY_FILTERS)
+    return ("k8s_scope" in screen or screen.get("group_by") == "namespace"
+            or any(key in screen for key in TYPED_QUERY_FILTERS))
 
 
-def schema(*, combined=True, has_code=True) -> dict:
+def schema(*, combined=True, has_code=True, recover=False) -> dict:
     """The plan the model writes. With combined (the router's plan) the target
     comes first: which process, then which screens, then the need."""
     screen = {"type": "object", "additionalProperties": False, "required": ["view"],
@@ -74,8 +82,23 @@ def schema(*, combined=True, has_code=True) -> dict:
             **base, field: {"type": "string", "enum": list(IP_SCOPES)},
             "scope_text": {"type": "string", "minLength": 1, "maxLength": 80},
         }})
-    unscoped_views = [view for view in VIEWS if view not in _IP_SCOPE_FIELD]
+    scope = {"type": "object", "required": ["kind", "value"], "additionalProperties": False,
+             "properties": {"kind": {"enum": list(_K8S_SCOPE_KINDS)},
+                            "value": {"type": "string", "minLength": 1, "maxLength": 317}}}
     unscoped = {key: spec for key, spec in screen["properties"].items() if key != "value_match"}
+    for view in ("pods", "pod"):
+        selectors = {**unscoped, "view": {"const": view}, "k8s_scope": scope}
+        selectors.pop("option")
+        required = ["view"]
+        if view == "pods":
+            selectors["group_by"] = {"enum": ["node", "namespace", "none"]}
+            selectors["query"] = {**selectors["query"], "pattern": f"^{_NAMESPACE_NAME.pattern}$"}
+            if recover:
+                required.append("group_by")
+        else:
+            selectors["k8s_scope"] = {**scope, "properties": {**scope["properties"], "kind": {"const": "pod"}}}
+        scoped_screens.append({**screen, "required": required, "properties": selectors})
+    unscoped_views = [view for view in VIEWS if view not in (*_IP_SCOPE_FIELD, "pods", "pod")]
     scoped_screens.append({**screen, "properties": {**unscoped, "view": {"enum": unscoped_views}}})
     screen = {"oneOf": scoped_screens}
     properties = {}
@@ -100,6 +123,8 @@ def schema(*, combined=True, has_code=True) -> dict:
                                               "facets": {"type": "array", "maxItems": len(CODE_FACETS),
                                                          "items": {"type": "string", "enum": list(CODE_FACETS)}}}}
     required = ["target", "screens", "need"] if combined else ["screens", "need"]
+    if combined and recover:
+        required.append("intent")
     ordinary = {"type": "object", "additionalProperties": False, "required": required, "properties": properties}
     if not combined:
         return ordinary
@@ -110,7 +135,9 @@ def schema(*, combined=True, has_code=True) -> dict:
 
 def _screen(item) -> dict:
     """One screen, keeping only the selectors rrudrok accepts for it."""
-    if not isinstance(item, dict) or set(item) - {"view", "process", "scope_text", "inherit", *SELECTORS}:
+    if not isinstance(item, dict) or set(item) - {
+        "view", "process", "scope_text", "inherit", "k8s_scope", "group_by", *SELECTORS,
+    }:
         raise ValueError("Unexpected screen fields")
     view = item.get("view")
     if view not in VIEWS:
@@ -122,7 +149,8 @@ def _screen(item) -> dict:
     if isinstance(kind, str) and kind in KINDS.get(view, ()):
         screen["kind"] = kind
     if (isinstance(query, str) and view in QUERY_VIEWS and 0 < len(query) <= 80
-            and not query.startswith("-") and not any(ord(c) < 32 for c in query)):
+            and not query.startswith("-") and not any(ord(c) < 32 for c in query)
+            and (view != "pods" or _NAMESPACE_NAME.fullmatch(query))):
         screen["query"] = query
     if isinstance(section, str) and view == "pod" and section in POD_SECTIONS:
         screen["section"] = section
@@ -139,9 +167,11 @@ def _screen(item) -> dict:
         # The process the question is about; code resolves it to one PID and node.
         screen["process_comm"] = process
     option = item.get("option")
+    if view in ("pods", "pod") and option:
+        raise IncompleteQueryPlan("Pod grouping is a separate selector")
     if isinstance(option, list) and len(option) <= OPTION_LIMIT:
         allowed = OPTIONS.get(view, {})
-        chosen = list(dict.fromkeys(o for o in option if isinstance(o, str) and o in allowed))
+        chosen = list(dict.fromkeys(o for o in option if isinstance(o, str) and o in allowed and o not in INTERNAL_OPTIONS))
         if chosen:
             screen["option"] = chosen
     typed_filters = {key: item[key] for key in TYPED_QUERY_FILTERS if key in item}
@@ -165,6 +195,28 @@ def _screen(item) -> dict:
         if view not in _IP_SCOPE_FIELD or not isinstance(quote, str) or not 1 <= len(quote) <= 80:
             raise ValueError("Invalid address scope phrase")
         screen["scope_text"] = quote
+    if "group_by" in item:
+        if view != "pods" or item["group_by"] not in ("node", "namespace", "none"):
+            raise ValueError("Invalid Pod grouping")
+        if item["group_by"] != "none":
+            screen["group_by"] = item["group_by"]
+    if "k8s_scope" in item:
+        scope = item["k8s_scope"]
+        if (view not in ("pods", "pod") or not isinstance(scope, dict) or scope.keys() != {"kind", "value"}
+                or scope["kind"] not in _K8S_SCOPE_KINDS or not isinstance(scope["value"], str)):
+            raise ValueError("Invalid Kubernetes scope")
+        kind, value = scope["kind"], scope["value"]
+        if kind == "pod":
+            parts = value.split("/")
+            valid = (len(parts) == 1 and _K8S_NAME.fullmatch(value)
+                     or len(parts) == 2 and _NAMESPACE_NAME.fullmatch(parts[0]) and _K8S_NAME.fullmatch(parts[1]))
+        elif kind == "namespace":
+            valid = view == "pods" and _NAMESPACE_NAME.fullmatch(value)
+        else:
+            valid = view == "pods" and _K8S_NAME.fullmatch(value)
+        if not valid or "query" in screen:
+            raise ValueError("Invalid or conflicting Kubernetes name")
+        screen["k8s_scope"] = scope
     return screen
 
 
@@ -204,6 +256,8 @@ def _parse_plan(value, *, combined) -> dict:
     minimum = 0 if intent in _APP_READ_INTENTS or value.get("network_scope") in (
         "external_unspecified", "cluster_boundary"
     ) else 1
+    if minimum and value["screens"] == []:
+        raise IncompleteQueryPlan("A read needs a screen or an app-owned intent")
     if not isinstance(value["screens"], list) or not minimum <= len(value["screens"]) <= MAX_SCREENS:
         raise ValueError("Invalid screens")
     screens = []
@@ -218,6 +272,16 @@ def _parse_plan(value, *, combined) -> dict:
             scope_choices.add(scope)
         if screen not in screens:
             screens.append(screen)
+    if intent in ("indicator_inventory", "indicator_status"):
+        if any(screen["view"] != "indicators" for screen in screens) or (
+                intent == "indicator_status" and len(screens) > 1):
+            raise ValueError("Indicator inventory needs indicator screens")
+        if not screens and intent == "indicator_inventory":
+            screens = [{"view": "indicators"}]
+    if screens and all(screen["view"] in ("pods", "pod") for screen in screens):
+        # Pod rosters and dossiers use Kubernetes scope. No process selector
+        # participates in that lookup, even if the model filled the field.
+        value = {key: item for key, item in value.items() if key not in ("target", "process_name", "process_pid")}
     need = value["need"]
     mode = "fixed" if need == SHOW else "evidence" if combined else "codeact"
     plan = {"need": need, "mode": mode, "screens": screens}
@@ -242,6 +306,8 @@ def _parse_plan(value, *, combined) -> dict:
         target = {"from": "current"}
     if target:
         plan["target"] = target
+        if intent == "indicator_status" and not screens:
+            plan["screens"] = [{"view": "indicators"}]
     if intent in _SUBJECT_INTENTS:
         # The checked reads (grounded.py, lookup.py) take the subject as these fields.
         if target and target["from"] == "question":
@@ -259,7 +325,7 @@ def _parse_plan(value, *, combined) -> dict:
             raise ValueError("Invalid ask")
         plan["ask"] = value["ask"]
     if "compare" in value:
-        if intent in _CHECKED_INTENTS or intent == "process_memory":
+        if intent in (*_CHECKED_INTENTS, "process_memory", "indicator_status"):
             raise ValueError("Scoped read intent cannot compare runs")
         if not isinstance(value["compare"], str) or not _COMPARE_NAME.fullmatch(value["compare"]):
             raise ValueError("Invalid comparison run")
@@ -350,6 +416,7 @@ _LIFECYCLE_IN_COMPOUND = {
     "exited_slab": re.compile(r"(?:종료된|끝난)\s+[a-z0-9_.-]{1,64}\s+프로세스"),
 }
 _IP_LITERAL = re.compile(r"(?<![a-z0-9_.:])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![a-z0-9_.])")
+# Older plans without a typed roster scope retain their namespace shorthand.
 _NAMESPACE = re.compile(r"(?<![\w./-])([a-z0-9][a-z0-9.-]{0,62})\s+(?:네임스페이스(?:의)?\s+)?파드\s*목록")
 _FIND_LITERAL = re.compile(r"(?<![\w./-])([A-Za-z0-9/][A-Za-z0-9_./:%-]{0,79})\s+전체\s*검색")
 _GROUP_BY_NODE = re.compile(r"노드\s*(?:별(?:로)?|단위로)|\bby node\b", re.I)
@@ -365,7 +432,7 @@ def _bind_request(screens, question, changes):
     bound = []
     for original in screens:
         screen = dict(original)
-        if screen["view"] == "pods" and _GROUP_BY_NODE.search(question):
+        if screen["view"] == "pods" and "group_by" not in screen and _GROUP_BY_NODE.search(question):
             screen["group_by"] = "node"
         if screen not in bound:
             bound.append(screen)
@@ -645,6 +712,10 @@ def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str 
         if state is not None:
             screen, inherited = query_context.bind(state, screen, question)
             inherited_read |= bool(inherited)
+        if (view == "pods" and (namespace := screen.get("query")) and "query" not in inherited
+                and not _literal_name(namespace, text)):
+            screen.pop("query")
+            changes.append("이번 질문과 참조한 조회에 없는 네임스페이스 조건을 제외")
         if _typed_screen(screen) or inherited:
             # An explicit predicate is a single contract. A rejected operand
             # must not turn the planned read into an unfiltered listing.
@@ -835,10 +906,11 @@ def request(state: dict, matched=None, *, scope=None, explain_code=False, combin
     return "\n".join(lines)
 
 
-def pick(model, base_messages: list[dict], request_text: str, *, combined=False, explain_code=False) -> dict:
+def pick(model, base_messages: list[dict], request_text: str, *, combined=False, explain_code=False, recover=False) -> dict:
     """Resolve a deferred plan in the router's own conversation (its manual and rules included)."""
     messages = [*base_messages, {"role": "user", "content": request_text}]
-    return parse_plan(model.chat(messages, schema(combined=combined, has_code=explain_code)), combined=combined)
+    return parse_plan(model.chat(messages, schema(combined=combined, has_code=explain_code, recover=recover)),
+                      combined=combined)
 
 
 def _base_messages(agent) -> list[dict]:
@@ -850,6 +922,25 @@ def _base_messages(agent) -> list[dict]:
     # No router answer for this question (tests, direct calls): same prefix,
     # memo and question; only the router's answer is missing.
     return router.messages(question, agent.state)
+
+
+def _read_plan(agent, decision, raw_plan):
+    retry = False
+    if raw_plan is not None:
+        try:
+            return _parse_plan(raw_plan, combined=True)
+        except IncompleteQueryPlan:
+            retry = True
+    from ..resolve import pod_scope
+    matched = (getattr(agent, "targets", None) or {}).get("matched")
+    step = getattr(agent, "step", None)
+    if callable(step):
+        step("분석기 명령 고르는 중 (모델)")
+    _, scope = pod_scope(agent)
+    explain_code = decision.action == "explain_code"
+    instruction = request(agent.state, matched, scope=scope, explain_code=explain_code, combined=True)
+    messages = agent.router.messages(agent.state["question"], agent.state) if retry else _base_messages(agent)
+    return pick(agent.model, messages, instruction, combined=True, explain_code=explain_code, recover=retry)
 
 
 def _record(agent, decision, mode, view, filters):
@@ -997,19 +1088,7 @@ def run(agent, decision):
                 "message": "어떤 결과를 볼까요? 요약, 파드 목록, 변조 흔적, 통신, 세션, 타임라인 중에서 알려 주세요."}
     raw_plan = getattr(decision, "plan", None)
     try:
-        if raw_plan is not None:
-            plan = _parse_plan(raw_plan, combined=True)
-        else:
-            from ..resolve import pod_scope
-            matched = (getattr(agent, "targets", None) or {}).get("matched")
-            step = getattr(agent, "step", None)
-            if callable(step):
-                step("분석기 명령 고르는 중 (모델)")
-            _, scope = pod_scope(agent)
-            instruction = request(agent.state, matched, scope=scope, explain_code=decision.action == "explain_code",
-                                  combined=True)
-            plan = pick(agent.model, _base_messages(agent), instruction, combined=True,
-                        explain_code=decision.action == "explain_code")
+        plan = _read_plan(agent, decision, raw_plan)
         if len(plan["screens"]) == 1 and (refinement := plan["screens"][0].get("refine")):
             if decision.action == "explain_code":
                 raise ValueError("Code follow-up action required")
@@ -1056,12 +1135,32 @@ def run(agent, decision):
                     "message": "의사코드에서 확인할 줄이나 동작을 다시 지정해 주세요."}
         return {"status": "clarification", "message": "조회할 화면을 정하지 못했습니다. 확인할 대상이나 결과를 지정해 주세요."}
     agent.query_plan = plan
+    if agent.state.get("run_id"):
+        from ..resolve import mention_scope, roster_selectors
+        for screen in plan["screens"]:
+            if screen["view"] == "pods" and "k8s_scope" not in screen:
+                scope, early = mention_scope(agent)
+                if early:
+                    return early
+                if scope:
+                    screen["k8s_scope"] = scope
+                    if screen.get("query") == scope["value"] and scope["kind"] != "namespace":
+                        screen.pop("query")
+            if k8s_scope := screen.get("k8s_scope"):
+                selectors, early = roster_selectors(agent, screen["view"], k8s_scope)
+                if early:
+                    return early
+                screen.update(selectors)
     if plan.get("network_scope") == "public_destination" and not any(
             screen.get("destination_scope") == "public" for screen in plan["screens"]):
         return network_scope.resolve({**plan, "network_scope": "external_unspecified"})
     if early := network_scope.resolve(plan):
         return early
-    if agent.state.get("run_id") and decision.action != "explain_code":
+    screens = plan["screens"]
+    takes_process = (intent in (*_SUBJECT_INTENTS, "network_delivery")
+                     or any(screen["view"] == "activities" or "pid" in GLOBAL_FILTERS.get(screen["view"], ())
+                            for screen in screens))
+    if agent.state.get("run_id") and decision.action != "explain_code" and takes_process:
         # The process the model says the question is about, checked against
         # this run's rows and applied to every screen that can take it.
         from .. import subject
@@ -1072,6 +1171,14 @@ def run(agent, decision):
         return _run_checked(agent, decision, plan, question)
     if not agent.state["run_id"]:
         return agent.need_run()
+    inventory_counts = plan.get("ask") == "count" and plan["need"] == SHOW and screens == [{"view": "indicators"}]
+    if intent == "indicator_status" or inventory_counts:
+        from . import indicator_status
+        _record(agent, decision, "fixed", "indicators", {})
+        scope = (getattr(agent, "targets", None) or {}).get("pod") or {}
+        if not screens and scope.get("run_id") == agent.state["run_id"] and scope.get("uid"):
+            screens = [{"view": "indicators"}]
+        return indicator_status.run(agent, screens)
     if decision.action == "explain_code":
         result = _explain_displayed_code(agent, decision, plan)
         if result.get("status") == "clarification":
@@ -1084,7 +1191,6 @@ def run(agent, decision):
             plan.update(need=EXPLAIN, mode="evidence")
             return query_answer.respond(agent, plan, result)
         return result
-    screens = plan["screens"]
     if plan.get("intent") == "network_delivery":
         # The app writes the delivery conclusion from the four checks; the
         # model explains it only when the question asks for an explanation.

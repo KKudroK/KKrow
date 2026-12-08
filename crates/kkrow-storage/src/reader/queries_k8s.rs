@@ -8,9 +8,9 @@ use super::{
     append_limit_offset, append_value_match, opt_addr_hex, opt_sha_hex, parse_json_or_empty_arr,
     parse_json_or_empty_obj, parse_opt_json, push_in_clause, ActivityEvidenceView, ActivityView,
     AnalysisReader, DriftFileView, IndicatorFilter, IndicatorLookupTarget, IndicatorValueMatch,
-    IndicatorView, Page, PeerRelationView, PodCounts, PodDossierView, PodView, QueryFilter,
-    ReplicaDifferenceView, SecretSightingView, SecretView, SessionView, TimelineEntryView,
-    DEFAULT_READER_LIMIT,
+    IndicatorView, Page, PeerRelationView, PodCounts, PodDossierView, PodNamespaceView, PodView,
+    QueryFilter, ReplicaDifferenceView, SecretSightingView, SecretView, SessionView,
+    TimelineEntryView, DEFAULT_READER_LIMIT,
 };
 use crate::ioc::{normalize_candidate, reputation_table_exists, IocReputation};
 use anyhow::{bail, Result};
@@ -124,6 +124,37 @@ impl AnalysisReader {
         )?;
         let page = self.pods_page(filter, &where_sql, params, counts.observations)?;
         Ok((page, counts))
+    }
+
+    pub fn pod_namespaces(
+        &self,
+        filter: &QueryFilter,
+        namespace: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<Page<PodNamespaceView>> {
+        let (mut where_sql, mut params) = self.pods_scope(filter, namespace, state)?;
+        where_sql.push_str(" AND TRIM(pod_namespace) <> ''");
+        let total = self.conn.query_row(
+            &format!("SELECT COUNT(DISTINCT pod_namespace) {where_sql}"),
+            params_from_iter(&params),
+            |row| row.get(0),
+        )?;
+        let mut sql = format!(
+            "SELECT pod_namespace, COUNT(*) AS observations {where_sql}
+             GROUP BY pod_namespace ORDER BY observations DESC, pod_namespace"
+        );
+        let (offset, limit) =
+            append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let items = stmt
+            .query_map(params_from_iter(params), |row| {
+                Ok(PodNamespaceView {
+                    namespace: row.get(0)?,
+                    observations: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Page::new(items, total, offset, limit))
     }
 
     fn pods_scope(

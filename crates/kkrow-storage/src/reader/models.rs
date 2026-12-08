@@ -42,6 +42,13 @@ pub struct PodCounts {
     pub target_uids: i64,
 }
 
+/// A namespace name observed in Kubernetes Pod rows and its scoped observation count.
+#[derive(Debug, Clone, Serialize)]
+pub struct PodNamespaceView {
+    pub namespace: String,
+    pub observations: i64,
+}
+
 /// Shared query filter scope passed into `AnalysisReader` queries.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryFilter {

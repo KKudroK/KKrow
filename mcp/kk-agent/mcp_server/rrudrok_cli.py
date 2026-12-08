@@ -53,12 +53,14 @@ COMMANDS = {
     "find": {"query": POSITIONAL},
 }
 OPTION_LIMIT = 3
+INTERNAL_OPTIONS = frozenset({"group_namespace"})
 SHOW_FILTERS = ("scope", "destination_scope", "destination_ip", "destination_match", "destination_counts",
                 "value_match", "distinct", "target_only", "exclude_namespace", "comm")
 IP_SCOPES = ("public", "private", "link_local", "loopback", "other")
 VALUE_MATCHES = ("prefix", "contains", "eq")
 TYPED_QUERY_FILTERS = ("scope", "destination_scope", "destination_ip", "destination_match", "value_match")
 OPTIONS = {
+    "pods": {"group_namespace": ("--group-by-namespace",)},
     "sockets": {"filters": ("--filters",), "timewait": ("--timewait-only",)},
     "secrets": {"cross_pod": ("--cross-pod",), "cross_node": ("--cross-node",), "sightings": ("--sightings",)},
     "between": {"cross_node": ("--cross-node-only",)},
