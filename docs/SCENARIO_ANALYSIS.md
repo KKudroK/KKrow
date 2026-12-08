@@ -87,7 +87,7 @@ rrudrok show --out <OUT_DIR> drift --file-id 1 --save-to <EXTRACT_DIR>
 
 ### 결론부터 보기
 
-여러 노드에 걸친 공격을 볼 때, `frontend-pod`가 쿠버네티스 Service VIP(`10.111.204.229:18080`)로 통신하면 일반 로그와 소켓 목록에는 VIP 주소만 남습니다. `rrudrok v0.3.0`은 **`conntrack DNAT`와 양쪽 노드의 TCP 시퀀스 번호 검증(`tcp_seq_check: matched=true`)**으로 `frontend-pod`(`kkudrok-worker-1`)가 실제로 `backend-pod`(`kkudrok-worker-2`)와 통신한 사실을 증명하고, **메모리에 같은 토큰 문자열(`ATTACKER_INJECTED_TOKEN_9999`)을 가진 `decoy-pod`(`kkudrok-worker-3`)는 네트워크 체인에서 정확히 분리**합니다.
+여러 노드에 걸친 공격을 볼 때, `frontend-pod`가 쿠버네티스 Service VIP(`10.111.204.229:18080`)로 통신하면 일반 로그와 소켓 목록에는 VIP 주소만 남습니다. `rrudrok v0.3.0`은 **`conntrack DNAT`와 양쪽 노드의 TCP 시퀀스 번호 검증**(`tcp_seq_check: matched=true`)으로 `frontend-pod`(`kkudrok-worker-1`)가 실제로 `backend-pod`(`kkudrok-worker-2`)와 통신한 사실을 증명하고, **메모리에 같은 토큰 문자열(`ATTACKER_INJECTED_TOKEN_9999`)을 가진 `decoy-pod`(`kkudrok-worker-3`)는 네트워크 체인에서 정확히 분리**합니다.
 
 ### 기존 운영 정보와 메모리 포렌식 비교
 
