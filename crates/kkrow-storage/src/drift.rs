@@ -89,6 +89,9 @@ fn is_system_readonly_or_infra_path(path: &str) -> bool {
         || p.starts_with("/etc/ld.so")
         || p.starts_with("/etc/ssl/")
         || p.starts_with("/var/lib/containerd/")
+        || p.starts_with("/var/lib/rancher/k3s/agent/containerd/")
+        || p.starts_with("/var/lib/docker/overlay2/")
+        || p.starts_with("/var/lib/containers/storage/overlay/")
         || p.starts_with("/run/containerd/")
         || p.starts_with("/var/lib/kubelet/plugins/")
         || p.starts_with("/var/lib/cni/")
@@ -188,6 +191,68 @@ fn is_host_persistence_config_path(path: &str) -> bool {
         return !rest.is_empty() && !rest.starts_with('.') && !rest.contains('/');
     }
     p.starts_with("/var/spool/cron/crontabs/")
+}
+
+fn is_overlay_snapshot_dir(dir: &str) -> bool {
+    let trimmed = dir.trim().trim_end_matches('/');
+    if let Some(parent) = trimmed.strip_suffix("/fs") {
+        if let Some(pos) = parent.rfind("/snapshots/") {
+            let snap_id = &parent[pos + "/snapshots/".len()..];
+            return !snap_id.is_empty() && !snap_id.contains('/');
+        }
+    }
+    if let Some(parent) = trimmed.strip_suffix("/diff") {
+        for marker in ["/overlay2/", "/overlay/"] {
+            if let Some(pos) = parent.rfind(marker) {
+                let layer_id = &parent[pos + marker.len()..];
+                if !layer_id.is_empty() && !layer_id.contains('/') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Split an OverlayFS snapshot host path into `(snapshot_root, container_relative_path)`.
+///
+/// Matches containerd (`.../snapshots/<id>/fs/...`), Docker `overlay2`
+/// (`.../overlay2/<id>/diff/...`), and CRI-O/Podman (`.../overlay/<id>/diff/...`)
+/// paths only when `<id>` is a single path segment.
+fn extract_overlay_snapshot_path(path: &str) -> Option<(&str, &str)> {
+    let p = path.trim();
+    if p.starts_with("/var/lib/containerd/")
+        || p.starts_with("/var/lib/rancher/k3s/agent/containerd/")
+    {
+        if let Some(pos) = p.find("/snapshots/") {
+            let after_snap = &p[pos + "/snapshots/".len()..];
+            if let Some(fs_pos) = after_snap.find("/fs/") {
+                let snap_id = &after_snap[..fs_pos];
+                if !snap_id.is_empty() && !snap_id.contains('/') {
+                    let root_end = pos + "/snapshots/".len() + fs_pos + "/fs".len();
+                    return Some((&p[..root_end], &p[root_end..]));
+                }
+            }
+        }
+    }
+    for (prefix, marker) in [
+        ("/var/lib/docker/overlay2/", "/overlay2/"),
+        ("/var/lib/containers/storage/overlay/", "/overlay/"),
+    ] {
+        if p.starts_with(prefix) {
+            if let Some(pos) = p.find(marker) {
+                let after = &p[pos + marker.len()..];
+                if let Some(diff_pos) = after.find("/diff/") {
+                    let layer_id = &after[..diff_pos];
+                    if !layer_id.is_empty() && !layer_id.contains('/') {
+                        let root_end = pos + marker.len() + diff_pos + "/diff".len();
+                        return Some((&p[..root_end], &p[root_end..]));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn image_document_path(path: &str) -> bool {
@@ -819,8 +884,12 @@ pub(crate) fn populate_container_drift_v13(
             .unwrap_or("/")
             .to_string();
         for hp in &mnt.host_paths {
-            if hp.contains("/snapshots/") && hp.ends_with("/fs") {
-                overlay_upper_maps.push((hp.clone(), cpath.clone(), owner_opt.clone()));
+            let trimmed = hp.trim_end_matches('/');
+            if is_overlay_snapshot_dir(trimmed)
+                && (kernel_report.overlay_upper_dirs.is_empty()
+                    || kernel_report.overlay_upper_dirs.contains(trimmed))
+            {
+                overlay_upper_maps.push((trimmed.to_string(), cpath.clone(), owner_opt.clone()));
             }
         }
     }
@@ -1332,17 +1401,13 @@ pub(crate) fn populate_container_drift_v13(
                 }
             }
         }
-        // Fallback: recognize `/snapshots/<N>/fs/...` relative paths if host prefix was truncated on dentry walk
-        if mapped_owner.is_none()
-            && (dc_raw.path.starts_with("/var/lib/containerd/")
-                || dc_raw
-                    .path
-                    .starts_with("/var/lib/rancher/k3s/agent/containerd/"))
-        {
-            if let Some(pos) = dc_raw.path.find("/snapshots/") {
-                let after_snap = &dc_raw.path[pos + "/snapshots/".len()..];
-                if let Some(fs_pos) = after_snap.find("/fs/") {
-                    effective_path = after_snap[fs_pos + "/fs".len()..].to_string();
+        // Only promote OverlayFS snapshot paths when kernel VFS confirmed a sibling `work`
+        // directory (active writable upperdir). Committed read-only image layers (`lowerdir`)
+        // have no `work` directory and stay on their read-only host path.
+        if mapped_owner.is_none() {
+            if let Some((snap_root, rel_path)) = extract_overlay_snapshot_path(&dc_raw.path) {
+                if kernel_report.overlay_upper_dirs.contains(snap_root) {
+                    effective_path = rel_path.to_string();
                     from_overlay_upper = true;
                 }
             }
@@ -1936,5 +2001,67 @@ mod tests {
         assert!(reasons.contains(&"mm_argv_vs_stack_argv_mismatch"));
         assert!(reasons.contains(&"memfd_or_unlinked_name_mismatch"));
         assert!(reasons.contains(&"go_buildinfo_module_mismatch"));
+    }
+
+    #[test]
+    fn extracts_and_validates_overlay_snapshot_paths() {
+        assert_eq!(
+            extract_overlay_snapshot_path(
+                "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/18/fs/usr/local/bin/kube-proxy"
+            ),
+            Some((
+                "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/18/fs",
+                "/usr/local/bin/kube-proxy"
+            ))
+        );
+        assert_eq!(
+            extract_overlay_snapshot_path(
+                "/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/42/fs/tmp/implant"
+            ),
+            Some((
+                "/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/42/fs",
+                "/tmp/implant"
+            ))
+        );
+        assert_eq!(
+            extract_overlay_snapshot_path("/var/lib/docker/overlay2/layer99/diff/usr/bin/tool"),
+            Some(("/var/lib/docker/overlay2/layer99/diff", "/usr/bin/tool"))
+        );
+        assert_eq!(
+            extract_overlay_snapshot_path(
+                "/var/lib/containers/storage/overlay/abcd1234/diff/app/drop.bin"
+            ),
+            Some((
+                "/var/lib/containers/storage/overlay/abcd1234/diff",
+                "/app/drop.bin"
+            ))
+        );
+        assert_eq!(
+            extract_overlay_snapshot_path(
+                "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/18/work/work"
+            ),
+            None
+        );
+        assert!(is_overlay_snapshot_dir(
+            "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/134/fs"
+        ));
+        assert!(is_overlay_snapshot_dir("/var/lib/docker/overlay2/abc/diff"));
+        assert!(!is_overlay_snapshot_dir(
+            "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/134/fs/sub/fs"
+        ));
+        assert_eq!(
+            classify_drift_candidate(
+                "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/18/fs/usr/local/bin/kube-proxy",
+                0,
+                false,
+                true,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            classify_drift_candidate("/usr/local/bin/dropped", 0, false, true, true),
+            Some("writable_container_artifact")
+        );
     }
 }

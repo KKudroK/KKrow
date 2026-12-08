@@ -1196,6 +1196,7 @@ fn empty_report(kernel: Arc<LinuxKernel>) -> KernelAnalysisReport {
         vmas: Vec::new(),
         code_anomalies: Vec::new(),
         dcache_files: Vec::new(),
+        overlay_upper_dirs: Default::default(),
         network: NetworkScanResult::default(),
         control_trace: ControlTrace::default(),
         isolation: IsolationSnapshot::default(),

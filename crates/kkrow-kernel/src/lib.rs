@@ -18,7 +18,7 @@ use kkrow_core::capture::DumpCase;
 use kkrow_core::isf::Isf;
 use kkrow_core::linux::LinuxKernel;
 use kkrow_core::progress::Reporter;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -41,6 +41,7 @@ pub struct KernelAnalysisReport {
     pub code_anomalies: Vec<vma::KernelCodeAnomalyRecord>,
     pub coverage: Vec<processes::CoverageRecord>,
     pub dcache_files: Vec<dcache::DcacheFileRecord>,
+    pub overlay_upper_dirs: BTreeSet<String>,
     pub network: network::NetworkScanResult,
     pub control_trace: kkrow_core::control_socket::ControlTrace,
     pub isolation: kkrow_core::isolation::IsolationSnapshot,
@@ -237,6 +238,7 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
             dcache::DcacheScanResult {
                 files: Vec::new(),
                 residuals: Vec::new(),
+                overlay_upper_dirs: BTreeSet::new(),
             }
         }
     };
@@ -355,6 +357,7 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
         code_anomalies: proc_res.code_anomalies,
         coverage: proc_res.coverage,
         dcache_files: dcache_res.files,
+        overlay_upper_dirs: dcache_res.overlay_upper_dirs,
         network: network_res,
         control_trace,
         isolation,
