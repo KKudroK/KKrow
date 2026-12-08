@@ -4,7 +4,6 @@
 use anyhow::Result;
 use kkrow_core::elf_core::{extract_pod_uid_from_cgroup, PodManifestLoaded};
 use kkrow_kernel::network::SocketQueuePayloadRecord;
-use kkrow_kernel::processes::ProcessRecord;
 use kkrow_kernel::slab::{PodPathHint, SlabNamespaceRecord};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -15,6 +14,211 @@ use crate::net::{
     format_capture_timestamp, is_loopback_or_unspecified, normalize_container_id, normalize_ip,
     normalize_pod_uid, parse_pod_path,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob_store::SCHEMA_V13;
+
+    fn inventory_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA_V13).unwrap();
+        db.execute_batch(
+            "INSERT INTO analysis_runs(run_id, schema_version, tool_version, mode, started_at, finished_at, overall_status, view_state)
+             VALUES ('run', 13, '1.0', 'single', 't0', 't1', 'complete', 'building');
+             INSERT INTO capture_nodes(node_id, run_id, node_name, boot_id, capture_id, kernel_release, capture_policy, policy_status, overall_status, isf_path)
+             VALUES ('node', 'run', 'node', 'boot', 'capture', '6.8', 'full', 'ok', 'complete', 'k.isf');",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn shared_pod_name_and_reused_pid_leave_the_old_namespaces_unset() {
+        let db = inventory_db();
+        db.execute_batch(
+            "INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, pod_uid, pod_name, pod_namespace, netns_inum, mntns_inum)
+             VALUES ('node', 'p-old', 'core_only', 70, 'server', 'uid-old', 'replace-probe', 'lab', NULL, NULL),
+                    ('node', 'p-new', 'live', 70, 'server', 'uid-new', 'replace-probe', 'lab', 20, 30);",
+        )
+        .unwrap();
+        let slab = SlabNamespaceRecord {
+            nsproxy_address: "0xffff800000000010".into(),
+            nodename: Some("replace-probe".into()),
+            netns_inum: Some(21),
+            mntns_inum: Some(31),
+            status: "ORPHAN_NETNS".into(),
+        };
+        populate_pods_and_backfill_v13(&db, "node", "node", &[], &[], &[slab], &[]).unwrap();
+        let mut stmt = db
+            .prepare("SELECT pod_uid, netns_inum, mntns_inum FROM pods ORDER BY pod_uid")
+            .unwrap();
+        let rows: Vec<(String, Option<i64>, Option<i64>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("orphan-netns-21".into(), Some(21), Some(31)),
+                ("uid-new".into(), Some(20), Some(30)),
+                ("uid-old".into(), None, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn matching_a_network_namespace_does_not_identify_a_mount_namespace() {
+        let db = inventory_db();
+        db.execute_batch(
+            "INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, pod_uid, pod_name, pod_namespace, netns_inum)
+             VALUES ('node', 'p-live', 'live', 70, 'server', 'uid-live', 'worker', 'lab', 20);",
+        )
+        .unwrap();
+        let slab = SlabNamespaceRecord {
+            nsproxy_address: "0xffff800000000018".into(),
+            nodename: Some("worker".into()),
+            netns_inum: Some(20),
+            mntns_inum: Some(33),
+            status: "live".into(),
+        };
+        populate_pods_and_backfill_v13(&db, "node", "node", &[], &[], &[slab], &[]).unwrap();
+        let ns: (Option<i64>, Option<i64>) = db
+            .query_row(
+                "SELECT netns_inum, mntns_inum FROM pods WHERE pod_uid='uid-live'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ns, (Some(20), None));
+    }
+
+    #[test]
+    fn host_and_shared_namespaces_do_not_provide_pod_ips_or_timewait_owners() {
+        let db = inventory_db();
+        db.execute_batch(
+            "INSERT INTO namespaces(node_id, ns_kind, ns_inum, is_host_init)
+             VALUES ('node', 'net', 10, 1);
+             INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, pod_uid, pod_name, netns_inum)
+             VALUES ('node', 'host-pod', 'live', 2, 'host-pod', 'uid-host', 'host-pod', 10),
+                    ('node', 'shared-a', 'live', 3, 'shared-a', 'uid-a', 'shared-a', 20),
+                    ('node', 'shared-b', 'live', 4, 'shared-b', 'uid-b', 'shared-b', 20),
+                    ('node', 'normal', 'live', 5, 'normal', 'uid-normal', 'normal', 30);
+             INSERT INTO sockets(node_id, sock_addr_be, netns_inum, src_ip, family, protocol, state, is_timewait)
+             VALUES ('node', X'0000000000000001', 10, '10.0.1.10', 'AF_INET', 'TCP', 'ESTABLISHED', 0),
+                    ('node', X'0000000000000002', 20, '10.0.2.20', 'AF_INET', 'TCP', 'ESTABLISHED', 0),
+                    ('node', X'0000000000000003', 30, '10.0.3.30', 'AF_INET', 'TCP', 'TIME_WAIT', 1),
+                    ('node', X'0000000000000004', 10, '10.0.1.10', 'AF_INET', 'TCP', 'TIME_WAIT', 1),
+                    ('node', X'0000000000000005', 20, '10.0.2.20', 'AF_INET', 'TCP', 'TIME_WAIT', 1),
+                    ('node', X'0000000000000006', 40, '10.0.4.40', 'AF_INET', 'TCP', 'TIME_WAIT', 1);
+             INSERT INTO socket_owners(node_id, sock_addr_be, process_key, fd, host_pid, pod_uid)
+             VALUES ('node', X'0000000000000001', 'host-pod', 10, 2, 'uid-host'),
+                    ('node', X'0000000000000002', 'shared-a', 10, 3, 'uid-a');",
+        )
+        .unwrap();
+        let slab = SlabNamespaceRecord {
+            nsproxy_address: "0xffff800000000020".into(),
+            nodename: Some("residual".into()),
+            netns_inum: Some(40),
+            mntns_inum: None,
+            status: "ORPHAN_NETNS".into(),
+        };
+        populate_pods_and_backfill_v13(&db, "node", "node", &[], &[], &[slab], &[]).unwrap();
+
+        crate::timewait::register_pod_ip(&db).unwrap();
+        let mut attributed = db.prepare(crate::timewait::ATTRIBUTED_SOCKETS).unwrap();
+        let owners: Vec<(String, String)> = attributed
+            .query_map([], |row| Ok((row.get(2)?, row.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(owners, [("uid-normal".into(), "timewait_netns".into())]);
+        let mut rows = db.prepare("SELECT pod_uid, netns_inum, pod_ip FROM pods WHERE pod_uid NOT LIKE 'orphan-%' ORDER BY pod_uid").unwrap();
+        let ips: Vec<(String, i64, Option<String>)> = rows
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            ips,
+            [
+                ("uid-a".into(), 20, None),
+                ("uid-b".into(), 20, None),
+                ("uid-host".into(), 10, None),
+                ("uid-normal".into(), 30, Some("10.0.3.30".into()))
+            ]
+        );
+    }
+
+    #[test]
+    fn socket_fd_does_not_fill_in_an_unobserved_namespace() {
+        let db = inventory_db();
+        db.execute_batch(
+            "INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, pod_uid, pod_name, netns_inum)
+             VALUES ('node', 'unknown-socket-ns', 'live', 30, 'server', 'uid-a', 'worker-a', 30),
+                    ('node', 'unknown-task-ns', 'live', 40, 'server', 'uid-b', 'worker-b', NULL);
+             INSERT INTO sockets(node_id, sock_addr_be, netns_inum, src_ip, family, protocol, state, is_timewait)
+             VALUES ('node', X'0000000000000001', NULL, '10.0.4.20', 'AF_INET', 'TCP', 'ESTABLISHED', 0),
+                    ('node', X'0000000000000002', 40, '10.0.4.40', 'AF_INET', 'TCP', 'ESTABLISHED', 0),
+                    ('node', X'0000000000000003', NULL, '10.0.4.20', 'AF_INET', 'TCP', 'TIME_WAIT', 1);
+             INSERT INTO socket_owners(node_id, sock_addr_be, process_key, fd, host_pid, pod_uid)
+             VALUES ('node', X'0000000000000001', 'unknown-socket-ns', 10, 30, 'uid-a'),
+                    ('node', X'0000000000000002', 'unknown-task-ns', 10, 40, 'uid-b');",
+        )
+        .unwrap();
+        populate_pods_and_backfill_v13(&db, "node", "node", &[], &[], &[], &[]).unwrap();
+
+        let mut rows = db
+            .prepare("SELECT netns_inum, pod_ip FROM pods ORDER BY pod_uid")
+            .unwrap();
+        let ips: Vec<(Option<i64>, Option<String>)> = rows
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ips, [(Some(30), None), (None, None)]);
+        let fd_count: i64 = db
+            .query_row("SELECT count(*) FROM socket_owners", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fd_count, 2);
+        crate::timewait::register_pod_ip(&db).unwrap();
+        let mut attributed = db.prepare(crate::timewait::ATTRIBUTED_SOCKETS).unwrap();
+        assert!(attributed.query([]).unwrap().next().unwrap().is_none());
+    }
+
+    #[test]
+    fn timewait_local_ip_fallback_requires_compatible_namespaces() {
+        let db = inventory_db();
+        db.execute_batch(
+            "INSERT INTO pods(node_id, pod_uid, pod_name, netns_inum, pod_ip, state, confidence)
+             VALUES ('node', 'uid-a', 'worker-a', 30, '10.1.2.3', 'active', 'HIGH');
+             INSERT INTO sockets(node_id, sock_addr_be, netns_inum, src_ip, family, protocol, state, is_timewait)
+             VALUES ('node', X'0000000000000001', 90, '10.1.2.3', 'AF_INET', 'TCP', 'TIME_WAIT', 1),
+                    ('node', X'0000000000000002', NULL, '10.1.2.3', 'AF_INET', 'TCP', 'TIME_WAIT', 1),
+                    ('node', X'0000000000000003', 30, '10.1.2.3', 'AF_INET', 'TCP', 'TIME_WAIT', 1);",
+        )
+        .unwrap();
+        crate::timewait::register_pod_ip(&db).unwrap();
+        let sql = format!(
+            "SELECT hex(sock_addr_be), basis FROM ({}) ORDER BY sock_addr_be",
+            crate::timewait::ATTRIBUTED_SOCKETS
+        );
+        let mut attributed = db.prepare(&sql).unwrap();
+        let evidence: Vec<(String, String)> = attributed
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            evidence,
+            [
+                ("0000000000000002".into(), "timewait_local_ip".into()),
+                ("0000000000000003".into(), "timewait_netns".into())
+            ]
+        );
+    }
+}
 
 /// Number of node observations and number of distinct Pod identities in this case.
 pub(crate) fn pod_counts(conn: &Connection) -> Result<(i64, i64)> {
@@ -93,10 +297,20 @@ fn scan_pod_path(pods: &mut HashMap<String, PodAccum>, path_str: &str, src: &str
     }
 }
 
+fn note_netns_owner(owners: &mut HashMap<i64, Option<String>>, netns: i64, uid: &str) {
+    owners
+        .entry(netns)
+        .and_modify(|owner| {
+            if owner.as_deref() != Some(uid) {
+                *owner = None;
+            }
+        })
+        .or_insert_with(|| Some(uid.to_string()));
+}
+
 /// Reconstruct `pods` for a single `node_id` from v13 `processes`, manifests, slab hints/namespaces,
 /// CRI socket payloads, `open_files`, `files`, `sockets`, `kernel_log`, and `carved_artifacts`,
 /// then backfill missing `pod_name`/`pod_namespace` onto `processes`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_pods_and_backfill_v13(
     db: &Connection,
     node_id: &str,
@@ -104,18 +318,24 @@ pub(crate) fn populate_pods_and_backfill_v13(
     manifests: &[PodManifestLoaded],
     slab_hints: &[PodPathHint],
     slab_namespaces: &[SlabNamespaceRecord],
-    kernel_processes: &[ProcessRecord],
     socket_payloads: &[SocketQueuePayloadRecord],
 ) -> Result<()> {
     let mut pods: HashMap<String, PodAccum> = HashMap::new();
     let mut cid_to_uid: HashMap<String, String> = HashMap::new();
-    let mut netns_to_uid: HashMap<i64, String> = HashMap::new();
+    let mut netns_to_uid: HashMap<i64, Option<String>> = HashMap::new();
     let mut pid_to_uid: HashMap<i64, String> = HashMap::new();
     let mut target_ids_seen: HashSet<String> = HashSet::new();
 
-    let mut kproc_by_pid: HashMap<i64, &ProcessRecord> = HashMap::new();
-    for kp in kernel_processes {
-        kproc_by_pid.entry(kp.host_pid).or_insert(kp);
+    {
+        let mut stmt = db.prepare(
+            "SELECT ns_inum FROM namespaces WHERE node_id = ?1 AND ns_kind = 'net' AND is_host_init = 1
+             UNION SELECT netns_inum FROM processes
+             WHERE node_id = ?1 AND host_pid = 1 AND lifecycle = 'live' AND netns_inum IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([node_id])?;
+        while let Some(row) = rows.next()? {
+            netns_to_uid.insert(row.get(0)?, None);
+        }
     }
 
     // 1. All unified `processes` rows for this node (live, exited_slab, core_only, census_only).
@@ -202,6 +422,13 @@ pub(crate) fn populate_pods_and_backfill_v13(
             "live" => {
                 entry.has_live = true;
                 entry.live_proc_count += 1;
+                if let Some(netns) = pr.netns_inum.filter(|&netns| netns > 0) {
+                    entry.netns_inum.get_or_insert(netns);
+                    note_netns_owner(&mut netns_to_uid, netns, &uid);
+                }
+                if let Some(mntns) = pr.mntns_inum.filter(|&mntns| mntns > 0) {
+                    entry.mntns_inum.get_or_insert(mntns);
+                }
                 if !is_pause {
                     entry.non_pause_live_count += 1;
                 }
@@ -233,21 +460,6 @@ pub(crate) fn populate_pods_and_backfill_v13(
                 );
             }
             _ => {}
-        }
-        let netns = pr
-            .netns_inum
-            .or_else(|| kproc_by_pid.get(&pr.host_pid).and_then(|kp| kp.netns_inum));
-        let mntns = pr
-            .mntns_inum
-            .or_else(|| kproc_by_pid.get(&pr.host_pid).and_then(|kp| kp.mntns_inum));
-        if entry.netns_inum.is_none() {
-            entry.netns_inum = netns;
-        }
-        if let Some(ni) = netns {
-            netns_to_uid.entry(ni).or_insert_with(|| uid.clone());
-        }
-        if entry.mntns_inum.is_none() {
-            entry.mntns_inum = mntns;
         }
         if let Some(c) = cid_norm {
             cid_to_uid.entry(c.clone()).or_insert_with(|| uid.clone());
@@ -313,7 +525,38 @@ pub(crate) fn populate_pods_and_backfill_v13(
         }
     }
 
-    // 5. Slab UTS namespaces (matching pod_name + orphan netns recovery)
+    // 5. Prefer live owned socket addresses inside the independently verified Pod netns.
+    {
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT s.netns_inum, s.src_ip, COALESCE(p.pod_uid, so.pod_uid)
+             FROM sockets s
+             JOIN socket_owners so ON so.node_id = s.node_id AND so.sock_addr_be = s.sock_addr_be
+             JOIN processes p ON p.node_id = so.node_id AND p.process_key = so.process_key
+             WHERE s.node_id = ?1 AND p.lifecycle = 'live' AND p.host_pid = so.host_pid AND s.netns_inum > 0
+               AND (p.netns_inum IS NULL OR s.netns_inum = p.netns_inum)
+               AND (p.pod_uid IS NULL OR so.pod_uid IS NULL OR p.pod_uid = so.pod_uid)",
+        )?;
+        let mut rows = stmt.query([node_id])?;
+        while let Some(row) = rows.next()? {
+            let netns: i64 = row.get(0)?;
+            let sip: Option<String> = row.get(1)?;
+            let puid: Option<String> = row.get(2)?;
+            let Some(uid) = normalize_pod_uid(puid.as_deref()) else {
+                continue;
+            };
+            if netns_to_uid.get(&netns).and_then(Option::as_deref) != Some(uid.as_str()) {
+                continue;
+            }
+            if let Some(pod) = pods.get_mut(&uid) {
+                if pod.pod_ip.is_none() && !is_loopback_or_unspecified(sip.as_deref()) {
+                    pod.pod_ip = normalize_ip(sip.as_deref());
+                }
+            }
+        }
+    }
+
+    // 6. A live namespace with a proven owner can provide a UTS name hint.
+    // An orphan nsproxy and a reused hostname do not identify a task or a Pod.
     let node_lc = node_name.trim().to_ascii_lowercase();
     for p in pods.values_mut() {
         if p.pod_name
@@ -329,49 +572,26 @@ pub(crate) fn populate_pods_and_backfill_v13(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.to_ascii_lowercase() != node_lc);
-        if let Some(ni) = ns.netns_inum {
-            if let Some(uid) = netns_to_uid.get(&ni).cloned() {
-                if let Some(p) = pods.get_mut(&uid) {
-                    if let Some(nn) = nn_opt {
-                        fill_opt(&mut p.pod_name, Some(nn.to_string()));
-                    }
-                    if p.mntns_inum.is_none() {
-                        p.mntns_inum = ns.mntns_inum;
-                    }
-                    p.sources.insert("slab_namespace".into());
+        if let Some(Some(uid)) = ns.netns_inum.and_then(|netns| netns_to_uid.get(&netns)) {
+            if ns.status == "live" {
+                if let Some(pod) = pods.get_mut(uid) {
+                    fill_opt(&mut pod.pod_name, nn_opt.map(str::to_string));
+                    pod.sources.insert("slab_namespace".into());
                 }
-                continue;
             }
-        }
-        let Some(nn) = nn_opt else {
             continue;
-        };
-        let mut matched_any = false;
-        for (uid, p) in pods.iter_mut() {
-            if p.pod_name.as_deref() == Some(nn) {
-                matched_any = true;
-                if let Some(ni) = ns.netns_inum {
-                    if p.netns_inum.is_none() {
-                        p.netns_inum = Some(ni);
-                    }
-                    netns_to_uid.entry(ni).or_insert_with(|| uid.clone());
-                }
-                if p.mntns_inum.is_none() {
-                    p.mntns_inum = ns.mntns_inum;
-                }
-                p.sources.insert("slab_namespace".into());
-            }
         }
-        if !matched_any && ns.status == "ORPHAN_NETNS" {
-            let syn_uid = match ns.netns_inum {
-                Some(ni) => format!("orphan-netns-{ni}"),
-                None => format!("orphan-uts-{nn}"),
+        if ns.status == "ORPHAN_NETNS" {
+            let syn_uid = match (ns.netns_inum, nn_opt) {
+                (Some(ni), _) => format!("orphan-netns-{ni}"),
+                (None, Some(nn)) => format!("orphan-uts-{nn}"),
+                (None, None) => continue,
             };
             let entry = pods.entry(syn_uid.clone()).or_insert_with(|| PodAccum {
                 pod_uid: syn_uid,
                 ..Default::default()
             });
-            fill_opt(&mut entry.pod_name, Some(nn.to_string()));
+            fill_opt(&mut entry.pod_name, nn_opt.map(str::to_string));
             if entry.netns_inum.is_none() {
                 entry.netns_inum = ns.netns_inum;
             }
@@ -382,36 +602,7 @@ pub(crate) fn populate_pods_and_backfill_v13(
         }
     }
 
-    // 6. Infer Pod IP & netns from owned sockets and netns-matched sockets
-    {
-        let mut stmt = db.prepare(
-            "SELECT DISTINCT s.netns_inum, s.src_ip, COALESCE(so.pod_uid, p.pod_uid)
-             FROM sockets s
-             JOIN socket_owners so ON so.node_id = s.node_id AND so.sock_addr_be = s.sock_addr_be
-             LEFT JOIN processes p ON p.node_id = so.node_id AND p.process_key = so.process_key
-             WHERE s.node_id = ?1 AND COALESCE(so.pod_uid, p.pod_uid) IS NOT NULL",
-        )?;
-        let mut rows = stmt.query([node_id])?;
-        while let Some(r) = rows.next()? {
-            let netns: Option<i64> = r.get(0)?;
-            let sip: Option<String> = r.get(1)?;
-            let puid: Option<String> = r.get(2)?;
-            let Some(uid) = normalize_pod_uid(puid.as_deref()) else {
-                continue;
-            };
-            if let Some(entry) = pods.get_mut(&uid) {
-                if entry.netns_inum.is_none() {
-                    entry.netns_inum = netns;
-                }
-                if let Some(ni) = netns {
-                    netns_to_uid.entry(ni).or_insert_with(|| uid.clone());
-                }
-                if entry.pod_ip.is_none() && !is_loopback_or_unspecified(sip.as_deref()) {
-                    entry.pod_ip = normalize_ip(sip.as_deref());
-                }
-            }
-        }
-    }
+    // If no owned socket provided an address, use a socket from the unique Pod netns.
     if !netns_to_uid.is_empty() {
         let mut stmt = db.prepare(
             "SELECT DISTINCT netns_inum, src_ip FROM sockets
@@ -424,7 +615,7 @@ pub(crate) fn populate_pods_and_backfill_v13(
             let (Some(ni), false) = (netns, is_loopback_or_unspecified(sip.as_deref())) else {
                 continue;
             };
-            if let Some(uid) = netns_to_uid.get(&ni) {
+            if let Some(Some(uid)) = netns_to_uid.get(&ni) {
                 if let Some(entry) = pods.get_mut(uid) {
                     if entry.pod_ip.is_none() {
                         entry.pod_ip = normalize_ip(sip.as_deref());

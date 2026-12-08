@@ -1471,6 +1471,10 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
     for n in nodes {
         let nk = node_key(n);
         for p in &n.pods {
+            // Residual namespace observations count against uniqueness but cannot own endpoints.
+            if p.pod_uid.starts_with("orphan-netns-") || p.pod_uid.starts_with("orphan-uts-") {
+                continue;
+            }
             if let Some(ref ip) = p.pod_ip {
                 if !is_loopback_or_unspecified(Some(ip))
                     && ip_counts.get(ip).copied().unwrap_or(0) == 1
@@ -1480,7 +1484,10 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 }
             }
             if let Some(ni) = p.netns_inum {
-                netns_to_pod.insert((nk.clone(), ni), (n, p));
+                let key = (nk.clone(), ni);
+                if netns_counts_by_node.get(&key) == Some(&1) {
+                    netns_to_pod.insert(key, (n, p));
+                }
             }
         }
     }
@@ -2086,6 +2093,65 @@ fn is_host_cri_daemon_proc(kp: &kkrow_kernel::processes::ProcessRecord) -> bool 
         )
     };
     is_name(&comm_base) || (!exe_base.is_empty() && is_name(&exe_base))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_timewait_requires_a_unique_real_pod_for_the_namespace() {
+        let client = PodRow {
+            pod_uid: "client-pod".into(),
+            netns_inum: Some(10),
+            ..Default::default()
+        };
+        let orphan = PodRow {
+            pod_uid: "orphan-netns-10".into(),
+            ..client.clone()
+        };
+        let client_node = NodeNetworkEvidence {
+            node_id: "node-a".into(),
+            pods: vec![client.clone()],
+            timewaits: vec![TimewaitRow {
+                src_ip: "10.0.0.10".into(),
+                src_port: 30000,
+                dst_ip: "10.0.1.10".into(),
+                dst_port: 80,
+                netns_inum: Some(10),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let server_node = NodeNetworkEvidence {
+            node_id: "node-b".into(),
+            pods: vec![PodRow {
+                pod_uid: "server-pod".into(),
+                pod_ip: Some("10.0.1.10".into()),
+                ..Default::default()
+            }],
+            sockets: vec![SocketRow {
+                protocol: "TCP".into(),
+                state: "ESTABLISHED".into(),
+                src_ip: "10.0.1.10".into(),
+                src_port: 80,
+                dst_ip: "10.0.0.10".into(),
+                dst_port: 30000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let control = correlate_nodes(&[client_node.clone(), server_node.clone()]);
+        assert_eq!(control.len(), 1);
+        assert_eq!(control[0].src_pod_uid, "client-pod");
+        for pods in [vec![orphan.clone()], vec![client, orphan]] {
+            let unresolved = NodeNetworkEvidence {
+                pods,
+                ..client_node.clone()
+            };
+            assert!(correlate_nodes(&[unresolved, server_node.clone()]).is_empty());
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
