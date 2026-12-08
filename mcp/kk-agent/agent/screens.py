@@ -803,9 +803,12 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
         total = sum(totals.get(k, 0) for k in [k for s in str(table.get("section") or "").split(",") if s in SECTIONS
                                                for k in SECTIONS[s][1]] if type(totals.get(k)) is int) or None
     if type(total) is int and total == 0 and (not table.get("partial") or table.get("known_total")):
-        if type(table.get("unfiltered_total")) is int:
-            lines.append(f"조건 없이 보면 {COUNT_NAMES.get(view, TITLES.get(view, '결과'))} {table['unfiltered_total']}{UNITS.get(view, '건')}입니다.")
-        lines.append("이 조건으로 조회된 항목이 0건입니다. 수집 범위 밖이었을 수 있으니 '없었다'는 뜻은 아닙니다.")
+        if view == "indicators" and "with_reputation" in options:
+            lines.append("조회 범위에 저장된 평판 항목이 없습니다.")
+        else:
+            if type(table.get("unfiltered_total")) is int:
+                lines.append(f"조건 없이 보면 {COUNT_NAMES.get(view, TITLES.get(view, '결과'))} {table['unfiltered_total']}{UNITS.get(view, '건')}입니다.")
+            lines.append("이 조건으로 조회된 항목이 0건입니다. 수집 범위 밖이었을 수 있으니 '없었다'는 뜻은 아닙니다.")
     elif rows and type(total) is int and total > len(rows):
         order = " (중요한 순: Pod 덤프 → 살아 있는 프로세스 → 이름 있는 파드)" if display_view == "pods" else ""
         unit = "개" if grouped_indicators or grouped_namespaces else "건"

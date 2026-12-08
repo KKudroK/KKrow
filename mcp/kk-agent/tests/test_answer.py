@@ -100,6 +100,37 @@ class AnswerNodeTests(unittest.TestCase):
         self.assertIn("인과관계", result["message"])
         self.assertEqual(len(self.model.messages), 2)
 
+    def test_show_list_puts_the_same_conclusion_on_screen_and_in_the_memo(self):
+        agent = self.agent([])
+        agent.query_plan = {"need": "show", "ask": "list"}
+        for total, expected in ((3, "세션 3건입니다"), (0, "이 조건으로 찾은 세션은 없습니다.")):
+            with self.subTest(total=total):
+                evidence = {**EVIDENCE, "digest": {"total": total}, "data": EVIDENCE["data"] if total else []}
+                result = agent._answered("세션 목록 보여 줘", {"status": "ok", "evidence": evidence})
+                text = result["message"]
+                self.assertTrue(text.startswith(expected), text)
+                self.assertEqual(text.split("\n\n", 1)[0], result["answer_lead"])
+                self.assertEqual(text.count(result["answer_lead"]), 1)
+                self.assertIn(f"■ 세션 [{EVIDENCE['id']}]", text)
+        self.assertEqual(self.model.messages, [])
+
+    def test_show_keeps_existing_conclusions_and_does_not_invent_an_empty_lead(self):
+        agent = self.agent([])
+        agent.query_plan = {"need": "show", "ask": "list"}
+        evidence = {**EVIDENCE, "digest": {"total": 3}}
+        for previous in ({"checked_lead": "검사된 결론입니다.", "checked_response": True},
+                         {"command": True, "message": "명령이 완료됐습니다."},
+                         {"message": "해당 입력의 관측 결과입니다."}):
+            with self.subTest(previous=previous):
+                result = agent._answered("세션 목록 보여 줘", {"status": "ok", "evidence": evidence, **previous})
+                expected = previous.get("checked_lead") or previous["message"]
+                self.assertTrue(result["message"].startswith(expected), result["message"])
+                self.assertEqual(result["message"].count(expected), 1)
+                self.assertNotIn("세션 3건입니다", result["message"])
+        empty = agent._answered("세션 목록 보여 줘", {"status": "ok", "evidence": []})
+        self.assertIsNone(empty["answer_lead"])
+        self.assertEqual(self.model.messages, [])
+
     def test_checker_rejects_paging_numbers_and_claims_about_all_rows(self):
         node = self.agent([]).answer
         data = {"evidence": {"id": "E-0123456789abcdef", "selector": {"limit": 30, "offset": 0},

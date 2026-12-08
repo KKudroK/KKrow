@@ -47,6 +47,39 @@ class MemoryQueryBackendTests(unittest.TestCase):
         self.assertEqual([(offset, limit) for _, offset, limit, _ in cli.pages],
                          [(0, PAGE_ROWS), (PAGE_ROWS + 4, 3)])
 
+    def test_saved_indicator_reputation_preserves_native_rank_before_limits(self):
+        rows = [
+            {"indicator_kind": "ip", "indicator_value": "203.0.113.7",
+             "reputation": {"last_analysis_stats": {"malicious": 19}}},
+            {"indicator_kind": "url", "indicator_value": "https://example.test/",
+             "reputation": {"last_analysis_stats": {"malicious": 1}}},
+        ]
+        service = make_service(PagedCLI(rows))
+        options = ["with_reputation", "distinct"]
+        top = service.get_result("run", "indicators", option=options, limit=1)["evidence"]
+        next_row = service.get_result("run", "indicators", option=options, limit=1, offset=1)["evidence"]
+        filtered = service.find_rows("run", "indicators", where={"indicator_kind": ["ip", "url"]},
+                                     fields=["indicator_value"], option=options, limit=1)
+        ordinary = service.get_result("run", "indicators", limit=1)["evidence"]
+        self.assertEqual(top["data"][0]["indicator_value"], "203.0.113.7")
+        self.assertEqual(next_row["data"][0]["indicator_value"], "https://example.test/")
+        self.assertEqual(filtered["evidence"]["data"], [{"indicator_value": "203.0.113.7"}])
+        self.assertEqual(ordinary["data"][0]["indicator_kind"], "url")
+
+    def test_saved_reputation_zero_skips_generic_filtered_comparison(self):
+        cli = PagedCLI([])
+        service = make_service(cli)
+        options = ["with_reputation", "distinct"]
+        ranked = service.get_result("run", "indicators", kind="ip", scope="public", option=options)["evidence"]
+        self.assertEqual(ranked["digest"]["total"], 0)
+        self.assertNotIn("unfiltered_total", ranked["digest"])
+        self.assertEqual(cli.pages, [("indicators", 0, PAGE_ROWS,
+                                      {"kind": "ip", "scope": "public", "option": options})])
+
+        ordinary = service.get_result("run", "indicators", kind="ip")["evidence"]
+        self.assertEqual(ordinary["digest"]["unfiltered_total"], 0)
+        self.assertEqual(cli.pages[-1], ("indicators", 0, 1, {}))
+
     def test_socket_ip_is_exact_and_ip_is_not_a_socket_address(self):
         cli = PagedCLI([{"dst_ip": "192.0.2.10"}, {"dst_ip": "192.0.2.101"},
                         {"src_ip": "192.0.2.10", "dst_ip": "192.0.2.11"},

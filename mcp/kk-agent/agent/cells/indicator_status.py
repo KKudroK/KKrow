@@ -24,7 +24,14 @@ def _checked_read(result):
     return count, envelope, check
 
 
-def run(agent, screens):
+def _read(agent, filters, role, *, whole_run=False):
+    return query_fixed.run(
+        agent, RouteDecision("query", view="indicators", filters=filters),
+        whole_run=whole_run, infer_pid=False, answer_role=role,
+    )
+
+
+def run(agent, screens, *, stored_result=None):
     """Read both totals under the same scope, using one native page per lookup."""
     if not agent.state.get("run_id"):
         return {**agent.need_run(), "checked_response": True}
@@ -35,16 +42,11 @@ def run(agent, screens):
     screen = screens[0] if screens else {}
     filters = _without_reputation({key: screen[key] for key in query_fixed.FIXED_SELECTORS if screen.get(key)})
     stored_filters = {**filters, "option": [*filters.get("option", ()), "with_reputation"]}
-    observed_result = query_fixed.run(
-        agent, RouteDecision("query", view="indicators", filters=filters),
-        whole_run=not screens, infer_pid=False, answer_role="indicator_observations",
-    )
+    observed_result = _read(agent, filters, "indicator_observations", whole_run=not screens)
     if observed_result.get("status") == "clarification":
         return {**observed_result, "checked_response": True}
-    stored_result = query_fixed.run(
-        agent, RouteDecision("query", view="indicators", filters=stored_filters),
-        whole_run=not screens, infer_pid=False, answer_role="indicator_reputation",
-    )
+    if stored_result is None:
+        stored_result = _read(agent, stored_filters, "indicator_reputation", whole_run=not screens)
     if stored_result.get("status") == "clarification":
         return {**stored_result, "checked_response": True}
     observed, observed_evidence, observed_check = _checked_read(observed_result)
@@ -68,3 +70,37 @@ def run(agent, screens):
         "checked_response": True,
         **({"checked_lead": lead, "evidence": evidence} if evidence else {"message": lead}),
     }
+
+
+def show_ranked(agent, screen):
+    """Use native reputation order. Count unranked observations only if the ranked set is empty."""
+    filters = {key: screen[key] for key in query_fixed.FIXED_SELECTORS if screen.get(key)}
+    ranked = _read(agent, filters, "indicator_reputation")
+    count, envelope, _ = _checked_read(ranked)
+    if count is None:
+        if ranked.get("status") not in ("ok", "limited"):
+            return ranked
+        if envelope is None:
+            return {"status": "limited", "message": "요청한 범위의 저장 평판을 확인하지 못했습니다.",
+                    "checked_response": True}
+        return {**ranked, "status": "limited", "checked_response": True,
+                "checked_lead": "전체 저장 평판 건수는 확인하지 못했습니다. 확인된 행을 보여 줍니다."}
+
+    distinct = "distinct" in filters.get("option", ())
+    scope = "공인 IP 지표" if filters.get("kind") == "ip" and filters.get("scope") == "public" else "지표"
+    label = scope if distinct else f"{scope} 관측"
+    unit = "개" if distinct else "건"
+    if count:
+        lead = (f"저장된 VirusTotal 평판이 있는 {label} {count:,}{unit}입니다. "
+                "악성 판정 수가 높은 순이며, 같으면 의심 판정 수로 정렬했습니다.")
+        return {**ranked, "checked_lead": lead, "checked_response": True}
+
+    coverage = run(agent, [screen], stored_result=ranked)
+    counts = coverage.get("indicator_status") or {}
+    if counts.get("with_reputation") != 0:
+        return coverage
+    observed = counts.get("observed")
+    seen = (f"조회 범위에서 {label} {observed:,}{unit} 확인됐습니다. " if observed is not None
+            else "조회 범위의 전체 관측 건수는 확인하지 못했습니다. ")
+    return {**coverage, "checked_lead": seen + "저장된 평판이 0" + unit
+            + "여서 위험도 순위를 매길 수 없습니다."}
