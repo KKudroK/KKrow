@@ -364,6 +364,29 @@ fn coverage_exposes_complete_zero_count_collectors_without_marking_them_capped()
 }
 
 #[test]
+fn summary_points_to_incomplete_fd_coverage() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    db.execute("INSERT INTO coverage(node_id,subsystem,scope_kind,item_count,capped,omitted_count,status,note)
+                VALUES ('node:w1','kernel_fds','live_processes',3,1,2,'capped','PID 37: 2 unreadable FD slots')", []).unwrap();
+    let out = Command::new(bin())
+        .args(["show", "-o"])
+        .arg(dir.path())
+        .arg("summary")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("FD scan incomplete"));
+    let rows = show_json(
+        dir.path(),
+        &["coverage", "--subsystem", "kernel_fds", "--capped-only"],
+    );
+    assert_eq!(rows["items"][0]["omitted_count"], 2);
+    assert_eq!(rows["items"][0]["note"], "PID 37: 2 unreadable FD slots");
+}
+
+#[test]
 fn ioc_key_rejects_visible_values_and_conflicting_commands() {
     let dir = TempDir::new().unwrap();
     let secret = "fake-key-should-not-be-in-diagnostics";
