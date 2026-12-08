@@ -1,8 +1,9 @@
 """ReAct loop (agent/react.py, 12-08): the model reads step by step and answers from what it saw.
 
 Built from the 12-08 RS01 S3 failures:
-- [10]~[13] "45로 시작하는 ip": only a "contains 45" search existed, the model
-  never saw the 18 rows, and the same plan ran four times;
+- [10]~[13] "45로 시작하는 ip": the "contains 45" search found 18 rows, but the
+  model never saw them, and the same plan ran four times. Here the model reads
+  the rows and picks the ones that start with 45 itself;
 - [07]/[14] "없다" from a partial or capped read;
 - [09] every sentence removed in silence, leaving an empty answer.
 """
@@ -37,6 +38,7 @@ class FakeCLI:
     def __init__(self, tables):
         self.tables = tables
         self.pages = []
+        self.timeout_after = None
 
     def capabilities(self):
         return {"commands": {}}
@@ -44,7 +46,10 @@ class FakeCLI:
     def show_page(self, path, view, *, offset, limit, **selectors):
         rows = list(self.tables.get(view, []))
         if view == "indicators" and selectors.get("query"):
-            rows = [row for row in rows if selectors["query"] in row["indicator_value"]]
+            rows = [row for row in rows if selectors["query"] in row["indicator_value"]]  # --value: contains
+        if self.timeout_after is not None and offset >= self.timeout_after:
+            from mcp_server.rrudrok_cli import CLITimeout
+            raise CLITimeout("rrudrok query timed out")
         self.pages.append((view, selectors))
         return {"items": rows[offset:offset + limit], "has_more": offset + limit < len(rows), "total": len(rows),
                 "offset": offset}
@@ -58,7 +63,7 @@ def capture_service(tables=None):
     service = Service.__new__(Service)
     service.config = SimpleNamespace(
         limits=SimpleNamespace(max_rows=50, result_bytes=12000, query_timeout_s=10),
-        model=SimpleNamespace(num_ctx=32768, confidence_threshold=0.6, model_answer=False),
+        model=SimpleNamespace(num_ctx=65536, confidence_threshold=0.6, model_answer=False),
         agent=SimpleNamespace(mode="react"), paths=SimpleNamespace())
     service.cli = FakeCLI(tables or {"indicators": INDICATORS, "processes": PROCESSES})
     service.get_status = Mock(return_value={"status": "complete", "run_id": RUN})
@@ -97,7 +102,7 @@ def agent_with(answers, service=None):
     return agent, service
 
 
-PREFIX = act("rows", view="indicators", kind="ip", where={"indicator_value": {"op": "cidr", "value": "45.0.0.0/8"}})
+PREFIX = act("rows", view="indicators", kind="ip", query="45")
 
 
 def prefix_answer(messages):
@@ -114,17 +119,32 @@ class ReactLoopTests(unittest.TestCase):
                                      model_client=ScriptModel([]))
         self.assertIsNone(classic.react)  # a config without [agent] keeps the classic path
 
-    def test_a_prefix_question_reads_the_rows_and_answers_from_them(self):
+    def test_a_prefix_question_reads_every_contains_match_and_the_model_picks(self):
         agent, service = agent_with([PREFIX, prefix_answer])
         result = agent.handle("45로 시작하는 ip 알려줘")
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result["message"].startswith("45로 시작하는 IP는 45.33.32.156과 45.9.20.1 두 개입니다."))
-        self.assertNotIn("123.245.9.147", result["message"].split("\n\n")[0])
         observation = agent.model.calls[1][0][-1]["content"]
-        self.assertIn("조건에 맞는 행 2건 · 끝까지 읽음", observation)
-        self.assertIn("indicator_value=45.9.20.1", observation)  # the model saw the rows
-        self.assertEqual(service.cli.pages[0], ("indicators", {"kind": "ip", "query": "45."}))
-        self.assertIn("조회: rows view=indicators", result["message"])
+        # Every "contains 45" row is in front of the model, 123.245.9.147 and 10.0.0.45 included.
+        self.assertIn("조건에 맞는 행 4건 · 끝까지 읽음, 전부 보임 · 아래 1~4번째", observation)
+        for value in ("123.245.9.147", "45.33.32.156", "45.9.20.1", "10.0.0.45"):
+            self.assertIn(f"indicator_value={value}", observation)
+        self.assertEqual(service.cli.pages[0], ("indicators", {"kind": "ip", "query": "45"}))
+        self.assertIn("조회: rows view=indicators kind=ip query=45 → 4건", result["message"])
+
+    def test_no_row_count_limit_only_the_room_left_in_the_context(self):
+        many = [{**INDICATORS[0], "indicator_value": f"45.0.{n // 250}.{n % 250}"} for n in range(600)]
+        service = capture_service({"indicators": many})
+        agent, _ = agent_with([PREFIX, act("ask", question="x")], service)
+        agent.handle("45로 시작하는 ip 알려줘")
+        observation = agent.model.calls[1][0][-1]["content"]
+        self.assertIn("아래 1~600번째", observation)  # 600 rows: far past the old 15/50
+        service.config.model.num_ctx = 8192        # a small context: the rest is named, not dropped silently
+        agent, _ = agent_with([PREFIX, act("ask", question="x")], service)
+        agent.handle("45로 시작하는 ip 알려줘")
+        observation = agent.model.calls[1][0][-1]["content"]
+        self.assertIn("끝까지 읽음, 일부만 보임", observation)
+        self.assertRegex(observation, r"나머지는 offset=\d+로 이어 읽기")
 
     def test_the_next_turn_sees_the_previous_question_answer_and_reads(self):
         agent, _ = agent_with([PREFIX, prefix_answer, act("ask", question="어느 IP를 볼까요?")])
@@ -134,7 +154,7 @@ class ReactLoopTests(unittest.TestCase):
         self.assertEqual(messages[1], {"role": "user", "content": "45로 시작하는 ip 알려줘"})
         self.assertEqual(messages[2]["role"], "assistant")
         self.assertIn("45.33.32.156과 45.9.20.1", messages[2]["content"])
-        self.assertIn("(조회: rows view=indicators", messages[2]["content"])
+        self.assertIn("(조회: rows view=indicators kind=ip query=45 → 4건", messages[2]["content"])
         self.assertTrue(messages[3]["content"].endswith("[질문] 그중에 sockets에서 나온 거"))
 
     def test_the_same_read_is_not_run_twice(self):
@@ -166,26 +186,26 @@ class ReactLoopTests(unittest.TestCase):
     def test_absence_needs_a_read_that_reached_the_end(self):
         sockets = [{"node_id": "node-a", "dst_ip": f"10.1.{n // 250}.{n % 250}", "fd": n} for n in range(300)]
         service = capture_service({"sockets": sockets})
-        read = act("rows", view="sockets", where={"dst_ip": {"op": "cidr", "value": "123.0.0.0/8"}})
+        service.cli.timeout_after = 128  # rrudrok times out on the second page
+        read = act("rows", view="sockets", query="123.")
 
         def absent(messages):
             return act("answer", text="외부 IP와 통신한 소켓은 없습니다.", basis="evidence",
                        absence=[last_evidence(messages)])
 
         def honest(messages):
-            return act("answer", text="읽은 소켓 128개 안에서는 123.0.0.0/8 연결이 없었고, 나머지는 확인하지 못했습니다.",
+            return act("answer", text="읽은 소켓 128개 안에서는 123으로 시작하는 연결이 없었고, 나머지는 확인하지 못했습니다.",
                        basis="evidence")
         agent, _ = agent_with([read, absent, honest], service)
-        with patch("mcp_server.service.MAX_SCAN_PAGES", 1):
-            result = agent.handle("외부 통신 흔적이 있어?")
+        result = agent.handle("외부 통신 흔적이 있어?")
         observation = agent.model.calls[1][0][-1]["content"]
         self.assertIn("일부만 읽음(전체를 확인하지 못함)", observation)
         self.assertIn("일부만 읽은 결과라 '없다'의 근거가 될 수 없습니다", agent.model.calls[2][0][-1]["content"])
         self.assertTrue(result["message"].startswith("읽은 소켓 128개 안에서는"))
 
     def test_tool_errors_come_back_as_observations_and_stalls_are_noticed(self):
-        unknown = act("rows", view="indicators", sort={"field": "risk", "desc": True})
-        other = act("rows", view="indicators", group_by="danger")
+        unknown = act("rows", view="indicators", where={"risk": "high"})
+        other = act("rows", view="indicators", where={"danger": 1})
         agent, _ = agent_with([unknown, other, act("ask", question="어떤 기준의 위험도를 말씀하시나요?")])
         result = agent.handle("위험도 높은 순으로 알려줘")
         first = agent.model.calls[1][0][-1]["content"]
@@ -195,7 +215,7 @@ class ReactLoopTests(unittest.TestCase):
         self.assertEqual(result["status"], "clarification")
 
     def test_the_safety_ceiling_asks_for_an_answer_from_what_was_read(self):
-        reads = [act("rows", view="indicators", limit=n) for n in (1, 2)]
+        reads = [act("rows", view="indicators", offset=n) for n in (1, 2)]
 
         def final(messages):
             return act("answer", text="지표는 4건입니다.", basis="evidence")
@@ -247,9 +267,11 @@ class ReactLoopTests(unittest.TestCase):
         for tool in tools:
             self.assertIn(f"- {tool}" if tool not in ("list_dumps", "list_runs", "audit", "select_pod", "select_case")
                           else tool, REACT_SYSTEM)
-        operators = ACTION_SCHEMA["properties"]["args"]["properties"]["where"]["additionalProperties"]["properties"]
-        for op in operators["op"]["enum"]:
-            self.assertIn(op, REACT_SYSTEM)
+        # No condition language of our own (12-08): contains search, equal values, then the model picks.
+        arguments = ACTION_SCHEMA["properties"]["args"]["properties"]
+        for removed in ("sort", "group_by", "limit"):
+            self.assertNotIn(removed, arguments)
+        self.assertNotIn("45", REACT_SYSTEM)
 
 
 class ConfigTests(unittest.TestCase):
@@ -260,7 +282,7 @@ class ConfigTests(unittest.TestCase):
             path = Path(folder) / "c.toml"
             path.write_text("[paths]\n", encoding="utf-8")
             config = Config.load(path)
-            self.assertEqual((config.agent.mode, config.model.num_ctx), ("react", 32768))
+            self.assertEqual((config.agent.mode, config.model.num_ctx), ("react", 65536))
             path.write_text('[agent]\nmode = "classic"\n', encoding="utf-8")
             self.assertEqual(Config.load(path).agent.mode, "classic")
             path.write_text('[agent]\nmode = "auto"\n', encoding="utf-8")

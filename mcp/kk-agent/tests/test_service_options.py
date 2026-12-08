@@ -220,31 +220,20 @@ class ScenarioServiceOptions(unittest.TestCase):
                     self.assertEqual(service.cli.show.call_args.kwargs[key], value)
                     self.assertEqual(result["evidence"]["selector"][key], value)
 
-    def test_conditions_sort_groups_and_pages_on_any_field(self):
-        # 12-08: "45로 시작하는 ip" could only be searched as "contains 45" (123.245.9.147 matched).
-        rows = [{"indicator_kind": "ip", "indicator_value": value, "ip_scope": scope, "occurrence_count": count}
-                for value, scope, count in (("123.245.9.147", "public", 9), ("45.33.32.156", "public", 3),
-                                            ("45.9.20.1", "public", 7), ("10.0.0.45", "private", 1))]
+    def test_offset_budget_and_the_fields_a_screen_has(self):
+        rows = [{"indicator_kind": "ip", "indicator_value": f"10.0.0.{n}", "ip_scope": "private"} for n in range(200)]
         service = self.service(rows)
-        prefix = service.find_rows("r1", "indicators", where={"indicator_value": {"op": "prefix", "value": "45."}})
-        self.assertEqual([r["indicator_value"] for r in prefix["evidence"]["data"]], ["45.33.32.156", "45.9.20.1"])
-        # rrudrok's --value is a substring search: every prefix match contains the text, so it narrows the scan.
-        self.assertEqual(service.cli.show.call_args.kwargs["query"], "45.")
-        network = service.find_rows("r1", "indicators", where={"indicator_value": {"op": "cidr", "value": "45.0.0.0/8"}},
-                                    sort={"field": "occurrence_count", "desc": True})
-        self.assertEqual([r["indicator_value"] for r in network["evidence"]["data"]], ["45.9.20.1", "45.33.32.156"])
-        self.assertEqual(service.cli.show.call_args.kwargs["query"], "45.")
-        counted = service.find_rows("r1", "indicators", group_by="ip_scope",
-                                    where={"occurrence_count": {"op": "ge", "value": 3}}, limit=1, offset=1)
-        self.assertEqual(counted["evidence"]["digest"]["group_counts"], [{"value": "public", "count": 3}])
-        self.assertEqual(len(counted["evidence"]["data"]), 1)
-        self.assertEqual(counted["matched"], 3)
-        for bad in ({"indicator_value": {"op": "cidr", "value": "45.x"}}, {"occurrence_count": {"op": "gt", "value": "3"}},
-                    {"indicator_value": {"op": "regex", "value": "^45"}}):
+        page = service.find_rows("r1", "indicators", limit=100000, offset=150, budget=200000)
+        self.assertEqual(page["matched"], 200)
+        self.assertEqual([r["indicator_value"] for r in page["evidence"]["data"]][:2], ["10.0.0.150", "10.0.0.151"])
+        self.assertEqual(len(page["evidence"]["data"]), 50)  # no 50-row cap: these are simply the last 50
+        whole = service.find_rows("r1", "indicators", limit=100000, budget=200000)
+        self.assertEqual(len(whole["evidence"]["data"]), 200)
+        for bad in ({"offset": -1}, {"budget": 10}, {"limit": 0}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                service.find_rows("r1", "indicators", where=bad)
+                service.find_rows("r1", "indicators", **bad)
         with self.assertRaises(ValueError) as unknown:
-            service.find_rows("r1", "indicators", sort={"field": "risk"})
+            service.find_rows("r1", "indicators", where={"risk": "high"})
         self.assertIn("indicator_value", str(unknown.exception))  # the error names the fields that exist
 
     def test_structured_search_cannot_match_hidden_preview(self):

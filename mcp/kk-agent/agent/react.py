@@ -42,16 +42,17 @@ MAX_STEPS = 15          # safety ceiling: the loop normally ends on its own
 STALL_LIMIT = 2         # reads in a row without new evidence before the reminder
 ANSWER_RETRIES = 2      # times an answer is sent back with reasons
 HISTORY_TURNS = 6
-OBSERVATION_ROWS = 15
-OBSERVATION_BYTES = 3600
 CELL_CHARS = 90
+# No row count limit (12-08): an observation may fill up to half of the
+# context that is left; what does not fit is named, and offset reads on.
+CONTEXT_SHARE = 0.5
+MIN_OBSERVATION_BYTES = 4096
 
 ROW_TOOLS = ("rows", "process", "code", "fragments", "delivery", "behavior", "open")
 ACTION_TOOLS = ("server_status", "list_dumps", "list_runs", "audit", "analysis_status",
                 "select_run", "select_pod", "select_case", "start_analysis", "build_report")
 TOOLS = (*ROW_TOOLS, *ACTION_TOOLS, "ask", "answer")
 _NEEDS_RUN = {*ROW_TOOLS, "audit", "analysis_status", "build_report"}
-OPERATORS = ("eq", "ne", "prefix", "contains", "cidr", "gt", "lt", "ge", "le", "under", "basename")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,159}")
 _EVIDENCE = re.compile(r"E-[0-9a-f]{16}")
 _IP_IN_TEXT = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
@@ -72,14 +73,8 @@ ACTION_SCHEMA = {
             "node": {"type": "string", "maxLength": 128},
             "pod": {"type": "string", "maxLength": 160},
             "whole_run": {"type": "boolean"},
-            "where": {"type": "object", "additionalProperties": {
-                "type": "object", "additionalProperties": False, "required": ["op", "value"],
-                "properties": {"op": {"type": "string", "enum": list(OPERATORS)}, "value": _SCALAR}}},
-            "sort": {"type": "object", "additionalProperties": False, "required": ["field"],
-                     "properties": {"field": {"type": "string", "maxLength": 64}, "desc": {"type": "boolean"}}},
-            "group_by": {"type": "string", "maxLength": 64},
+            "where": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}},
             "fields": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 64}},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
             "offset": {"type": "integer", "minimum": 0, "maximum": 100000},
             "name": {"type": "string", "minLength": 1, "maxLength": 128},
             "process_key": {"type": "string", "maxLength": 128},
@@ -109,9 +104,10 @@ REACT_SYSTEM = (
     "[고르는 법] 매번 {\"tool\": 도구 이름, \"args\": {인자}} 하나를 쓴다. 쓰지 않는 인자는 넣지 않는다.\n"
     "[도구]\n"
     "- rows: 결과 화면의 행을 읽는다. view(화면), kind·option·query·section(화면의 조건), pid·node·pod(범위), "
-    "where(필드 조건), sort(정렬: field, desc), group_by(필드 값별 건수), fields(볼 필드), limit(최대 50), offset(건너뛸 행 수).\n"
-    "  where는 {필드: {\"op\": 조건, \"value\": 값}}. 조건: eq 같음, ne 다름, prefix ~로 시작, contains 포함, "
-    "cidr IP 대역(예: 45.0.0.0/8), gt·lt·ge·le 크기 비교, under 디렉터리 아래, basename 파일 이름.\n"
+    "where, fields(볼 필드), offset(건너뛸 행 수).\n"
+    "  query는 그 화면의 검색어(포함 검색), where는 {필드: 값}으로 그 값과 같은 행만 고른다.\n"
+    "  돌아온 행을 직접 읽고 질문의 조건(시작하는 값, 범위, 순서 등)에 맞는 것을 고른다. "
+    "행이 다 보이지 않으면 offset으로 다음 행을 읽는다.\n"
     "  필드 이름은 관측에 나온 행의 필드를 쓴다. 없는 필드를 쓰면 쓸 수 있는 필드 목록이 돌아온다.\n"
     "  선택된 파드가 있으면 그 파드로 좁혀 읽는다. run 전체를 보려면 whole_run=true.\n"
     "- process: pid나 name으로 이 run의 프로세스를 찾는다. 노드·파드·process_key가 돌아오고, 여러 개면 후보가 모두 돌아온다.\n"
@@ -169,14 +165,16 @@ def _envelopes(value) -> list[dict]:
     return found
 
 
-def _complete(result: dict, envelope: dict) -> bool:
-    """Whether this observation read everything its conditions match."""
+def _complete(result: dict, envelope: dict, offset: int = 0) -> bool:
+    """Whether the model saw every row its conditions match: the scan reached the
+    end and the observation holds all of them (from the first)."""
     digest = envelope.get("digest") if isinstance(envelope.get("digest"), dict) else {}
     if result.get("complete") is False or result.get("status") == "limited" or digest.get("partial"):
         return False
     matched = result.get("matched", digest.get("total"))
-    return not (type(matched) is int and isinstance(envelope.get("data"), list) and envelope.get("truncated")
-                and matched > len(envelope["data"]))
+    if not isinstance(envelope.get("data"), list):
+        return not envelope.get("truncated")
+    return offset == 0 and (type(matched) is not int or len(envelope["data"]) >= matched)
 
 
 def _rows(envelope: dict) -> list:
@@ -232,10 +230,20 @@ class ReactLoop:
         return "\n".join(lines)
 
     # -- run ----------------------------------------------------------------------------
+    def _num_ctx(self) -> int:
+        return int(getattr(getattr(self.agent.service.config, "model", None), "num_ctx", 65536) or 65536)
+
+    def _room(self) -> int:
+        """Bytes the next observation may use: half of the context still free (≈3 bytes a token)."""
+        used = sum(len(m["content"].encode("utf-8")) for m in self.messages) // 3
+        free = int(self._num_ctx() * CONTEXT_SHARE) - used
+        return max(MIN_OBSERVATION_BYTES, free * 3)
+
     def run(self, question: str) -> dict:
         agent = self.agent
         messages = [{"role": "system", "content": REACT_SYSTEM}, *self._history(),
                     {"role": "user", "content": self._situation() + "\n[질문] " + question}]
+        self.messages = messages
         self.seen = {}           # repeated read -> observation number
         self.observed = {}       # evidence id -> (envelope, complete)
         self.reads = []          # one line per tool run, for the next turn and the display
@@ -346,21 +354,26 @@ class ReactLoop:
             selectors["pod"] = self.agent.state["focus"]["pod"]
         return selectors
 
+    def _page_rows(self) -> int:
+        return int(getattr(getattr(self.agent.service.config, "limits", None), "max_rows", 50) or 50)
+
     def _tool_rows(self, args, run_id):
-        from mcp_server.service import ROW_FIELDS
+        from mcp_server.service import MAX_FIND_BYTES, MAX_FIND_ROWS, ROW_FIELDS
         view = args.get("view")
         if view not in VIEWS:
             raise ValueError("view가 필요합니다: " + ", ".join(VIEWS))
         selectors = self._scope(args, view)
         if view in ROW_FIELDS:
-            call = {"run_id": run_id, "view": view, "limit": args.get("limit", 20), **selectors}
-            for key in ("where", "sort", "group_by", "fields", "offset"):
-                if args.get(key) not in (None, {}, []):
+            # Every matching row that fits in the room left; the rest is named in the observation.
+            call = {"run_id": run_id, "view": view, "limit": MAX_FIND_ROWS,
+                    "budget": min(self._room(), MAX_FIND_BYTES), **selectors}
+            for key in ("where", "fields", "offset"):
+                if args.get(key) not in (None, {}, [], 0):
                     call[key] = args[key]
             return self.agent.call("find_rows", call)
-        if any(args.get(key) for key in ("where", "sort", "group_by", "fields")):
-            raise ValueError(f"{view} 화면은 where·sort·group_by·fields를 받지 않습니다(목록 화면이 아님).")
-        return self.agent.call("get_result", {"run_id": run_id, "view": view, "limit": args.get("limit", 20),
+        if any(args.get(key) for key in ("where", "fields")):
+            raise ValueError(f"{view} 화면은 where·fields를 받지 않습니다(목록 화면이 아님).")
+        return self.agent.call("get_result", {"run_id": run_id, "view": view, "limit": self._page_rows(),
                                               "offset": args.get("offset", 0), **selectors})
 
     def _tool_process(self, args, run_id):
@@ -376,7 +389,7 @@ class ReactLoop:
                 "complete": scope.get("complete"), "pod_scoped": scope.get("pod")}
 
     def _tool_code(self, args, run_id):
-        call = {"run_id": run_id, "view": "code", "limit": args.get("limit", 20)}
+        call = {"run_id": run_id, "view": "code", "limit": self._page_rows(), "offset": args.get("offset", 0)}
         for key in ("pid", "node", "query"):
             if args.get(key) is not None:
                 call[key] = args[key]
@@ -421,7 +434,7 @@ class ReactLoop:
         offset = args.get("offset", 0)
         rows = _rows(envelope)
         # Evidence from an earlier turn: how much of it was read is not known here.
-        return {"status": "ok", "evidence": {**envelope, "data": rows[offset:offset + OBSERVATION_ROWS]},
+        return {"status": "ok", "evidence": {**envelope, "data": rows[offset:]},
                 "offset": offset, "complete": self.observed.get(evidence_id, (None, False))[1]}
 
     def _tool_server_status(self, args, run_id):
@@ -483,17 +496,19 @@ class ReactLoop:
             return f"{head} → 앱이 범위를 확인해 달라고 함: {safe_text(result.get('message') or '')[:400]}", False
         envelopes = _envelopes(result)
         lines, new = [], False
+        room = self._room()
         if not envelopes:
             body = {key: value for key, value in result.items() if key not in ("message",)}
             text = json.dumps(body, ensure_ascii=False, default=str)
-            lines.append(safe_text(text)[:OBSERVATION_BYTES])
+            lines.append(safe_text(text)[:room])
             if result.get("message"):
                 lines.append("앱 안내: " + safe_text(result["message"])[:300])
             self.reads.append(f"{tool} {_args_text(args)}")
             return head + " →\n" + "\n".join(lines), True
+        offset = args.get("offset") or 0
         for envelope in envelopes[:3]:
             evidence_id = envelope["id"]
-            complete = _complete(result, envelope)
+            complete = _complete(result, envelope, offset)
             new = new or evidence_id not in self.observed
             self.observed[evidence_id] = (envelope, complete)
             if envelope not in self.evidence:
@@ -501,12 +516,16 @@ class ReactLoop:
             rows = _rows(envelope)
             digest = envelope.get("digest") if isinstance(envelope.get("digest"), dict) else {}
             total = result.get("matched", digest.get("total", len(rows)))
-            state = "끝까지 읽음" if complete else "일부만 읽음(전체를 확인하지 못함)"
-            offset = args.get("offset") or 0
-            shown = min(len(rows), OBSERVATION_ROWS)
-            lines.append(f"{evidence_id} · {envelope.get('view')} · 조건에 맞는 행 {total}건 · {state} · "
-                         f"아래 {offset + 1 if shown else 0}~{offset + shown}번째")
-            summary = {key: digest[key] for key in ("group_counts", "groups", "by_kind", "by_state", "pod_counts", "kinds", "states")
+            scanned = result.get("complete") is not False and result.get("status") != "limited" and not digest.get("partial")
+            shown = len(rows)
+            state = ("끝까지 읽음, 전부 보임" if complete else
+                     "끝까지 읽음, 일부만 보임" if scanned else "일부만 읽음(전체를 확인하지 못함)")
+            line = (f"{evidence_id} · {envelope.get('view')} · 조건에 맞는 행 {total}건 · {state} · "
+                    f"아래 {offset + 1 if shown else 0}~{offset + shown}번째")
+            if type(total) is int and offset + shown < total:
+                line += f" · 나머지는 offset={offset + shown}로 이어 읽기"
+            lines.append(line)
+            summary = {key: digest[key] for key in ("groups", "by_kind", "by_state", "pod_counts", "kinds", "states")
                        if key in digest}
             if summary:
                 lines.append("요약 " + safe_text(json.dumps(summary, ensure_ascii=False, default=str))[:700])
@@ -515,7 +534,7 @@ class ReactLoop:
                 # One object (summary, status, a function): its fields as they are, not cut per cell.
                 lines.append(safe_text(json.dumps(data, ensure_ascii=False, default=str)).replace("<|", "< |")[:2400])
                 rows = []
-            for index, row in enumerate(rows[:OBSERVATION_ROWS], offset + 1):
+            for index, row in enumerate(rows, offset + 1):
                 if isinstance(row, dict):
                     cells = " · ".join(f"{key}={_cell(value)}" for key, value in list(row.items())[:12]
                                        if value not in (None, "", [], {}))
@@ -531,13 +550,13 @@ class ReactLoop:
         if result.get("message"):
             lines.append("앱 안내: " + safe_text(result["message"])[:300])
         text = head + " →\n" + "\n".join(lines)
-        if len(text.encode("utf-8")) > OBSERVATION_BYTES:
-            text = text.encode("utf-8")[:OBSERVATION_BYTES].decode("utf-8", errors="ignore") + "\n…(더 보려면 offset)"
+        if len(text.encode("utf-8")) > room:
+            text = text.encode("utf-8")[:room].decode("utf-8", errors="ignore") + "\n…(남은 자리를 넘어 여기까지; 이어서 보려면 offset)"
         return text, new
 
     def _fit(self, messages) -> None:
         """Fold old observations to their first line when the context fills up (they stay openable)."""
-        budget = int(getattr(getattr(self.agent.service.config, "model", None), "num_ctx", 32768) * 0.6)
+        budget = int(self._num_ctx() * 0.6)
         def size():
             return sum(len(m["content"].encode("utf-8")) for m in messages) // 3
         observations = [i for i, m in enumerate(messages) if m["role"] == "user" and m["content"].startswith("[관측 ")]

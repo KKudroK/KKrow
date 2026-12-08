@@ -312,7 +312,7 @@ def _bounded_digest(value: dict) -> dict:
         value.pop(key, None)
     if len(canonical(value)) <= DIGEST_BYTES:
         return value
-    return {key: value[key] for key in ("total", "pod_counts", "partial", "known_total", "digest_rows", "group_counts") if key in value}
+    return {key: value[key] for key in ("total", "pod_counts", "partial", "known_total", "digest_rows") if key in value}
 
 
 def shape(run_id: str, view: str, data, budget: int, roots=(), selector=None, summary=None, raw=None, protect=()) -> dict:

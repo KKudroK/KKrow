@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 import hashlib
-from ipaddress import ip_address, ip_network
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
@@ -30,8 +30,8 @@ TOOL_ARGUMENTS = {
     "check_case": {"case_id"}, "start_analysis": {"case_id","verify_hashes","fresh"},
     "get_status": {"run_id"}, "list_pods": {"run_id"},
     "get_result": {"run_id","view","pod","kind","query","section","option","limit","offset","pid","node","detail","unit","process_comm",*SHOW_FILTERS},
-    "find_rows": {"run_id","view","where","fields","limit","offset","sort","group_by","pod","kind","query","section","option",
-                  "pid","node",*SHOW_FILTERS},
+    "find_rows": {"run_id","view","where","fields","limit","offset","budget","pod","kind","query","section","option","pid",
+                  "node",*SHOW_FILTERS},
     "get_audit": {"run_id","limit"}, "cleanup": {"target","dry_run"},
     "extract_iocs": {"run_id"}, "lookup_iocs": {"run_id","items"},
     "get_evidence": {"run_id","evidence_id"},
@@ -43,8 +43,10 @@ APP_READ_ARGUMENTS = {
 }
 
 PAGE_ROWS = 128
-MAX_SCAN_PAGES = 16
-MAX_SCAN_SECONDS = 4
+# Rows one find_rows call may hand back (the size budget decides what is shown).
+MAX_FIND_ROWS = 100000
+# Bytes of rows one call may hand back when the caller asks for more than limits.result_bytes.
+MAX_FIND_BYTES = 2 * 1024 * 1024
 
 # Pod lists need rrudrok's enrichment profile, and pod dossiers and function
 # details are item-shaped. Socket-filter rarity also uses the whole list.
@@ -104,10 +106,6 @@ ROW_OPERATORS = {
     "ne": frozenset({"state"}),
     "endpoint_ip": frozenset({"object_label"}),
 }
-# Conditions on any row field, checked here on every scanned row (12-08: "45로
-# 시작하는 IP" could only be asked as "contains 45"). Never pushed to rrudrok,
-# except a text that every match must contain (see _push_search).
-GENERIC_OPERATORS = frozenset({"prefix", "contains", "cidr", "gt", "lt", "ge", "le"})
 
 
 def atomic_json(path: Path, value):
@@ -523,24 +521,25 @@ class Service:
         return {"_timeout_s": seconds}
 
     def _scan_list(self, path, view, **selectors):
-        """Bound native scans by page count and elapsed time; keep completeness explicit."""
-        deadline = time.monotonic() + MAX_SCAN_SECONDS
+        """Read every page (12-08: a 4-second, 2048-row bound left most searches partial).
+
+        Each rrudrok call keeps its own timeout (limits.query_timeout_s); a call
+        that times out leaves the scan partial, and completeness stays explicit.
+        The pages end: rrudrok's total is fixed and every page with more to
+        come has rows (checked in _native_page)."""
         try:
-            first = self._native_page(path, view, 0, PAGE_ROWS, deadline=deadline, **selectors)
+            first = self._native_page(path, view, 0, PAGE_ROWS, **selectors)
             if first is None:
                 # Older wrappers carry no paging metadata. Other legacy failures
-                # still surface as errors; an elapsed budget is partial.
-                return self.cli.show(path, view, limit=1, offset=0, all=True, **selectors,
-                                     **self._scan_timeout(deadline)), True
+                # still surface as errors.
+                return self.cli.show(path, view, limit=1, offset=0, all=True, **selectors), True
         except CLITimeout:
             return [], False
         rows = list(first["items"])
         response = first
-        for _ in range(MAX_SCAN_PAGES - 1):
-            if not response["has_more"] or time.monotonic() >= deadline:
-                break
+        while response["has_more"]:
             try:
-                response = self._native_page(path, view, len(rows), PAGE_ROWS, deadline=deadline, **selectors)
+                response = self._native_page(path, view, len(rows), PAGE_ROWS, **selectors)
             except CLITimeout:
                 return rows, False
             if response is None or response["total"] != first["total"]:
@@ -963,21 +962,9 @@ class Service:
             if isinstance(item, dict):
                 operator = item.get("op")
                 if (set(item) != {"op", "value"} or not isinstance(operator, str)
-                        or (operator not in GENERIC_OPERATORS and key not in ROW_OPERATORS.get(operator, ()))):
+                        or key not in ROW_OPERATORS.get(operator, ())):
                     raise ValueError(f"Unsupported search operator for {key}")
                 item = item["value"]
-                if operator in GENERIC_OPERATORS:
-                    if operator in ("gt", "lt", "ge", "le"):
-                        if type(item) not in (int, float):
-                            raise ValueError(f"Expected a number for {key}")
-                    elif not isinstance(item, str) or not item or len(item) > 512 or any(ord(c) < 32 for c in item):
-                        raise ValueError(f"Expected text for {key}")
-                    elif operator == "cidr":
-                        try:
-                            ip_network(item, strict=False)
-                        except ValueError:
-                            raise ValueError(f"Expected an IP network for {key}") from None
-                    continue
             if type(item) not in (str, int, bool, float) or (isinstance(item,str) and
                     (not item or len(item)>512 or any(ord(c)<32 for c in item))):
                 raise ValueError(f"Invalid search value for {key}")
@@ -1007,18 +994,6 @@ class Service:
             return any(cls._matches_field(key,item,wanted) for item in value)
         if isinstance(wanted, dict):
             operand, operator = wanted["value"], wanted["op"]
-            if operator in ("gt", "lt", "ge", "le"):
-                if type(value) not in (int, float):
-                    return False
-                return {"gt": value > operand, "lt": value < operand, "ge": value >= operand, "le": value <= operand}[operator]
-            if operator == "cidr":
-                address, network = cls._endpoint_ip(value), ip_network(operand, strict=False)
-                return address is not None and address.version == network.version and address in network
-            if operator in ("prefix", "contains"):
-                if type(value) not in (str, int):
-                    return False
-                text, wanted_text = str(value).casefold(), operand.casefold()
-                return text.startswith(wanted_text) if operator == "prefix" else wanted_text in text
             if operator == "eq":
                 return type(value) is type(operand) and value == operand
             if not isinstance(value, str):
@@ -1061,12 +1036,6 @@ class Service:
             selectors.setdefault("pid",pid)
         if selectors.get("query") or (view == "sockets" and "filters" in (selectors.get("option") or ())):
             return selectors
-        if view == "indicators":
-            for key in ("indicator_value", "value"):
-                needle = cls._contained_text(where.get(key))
-                if needle:
-                    selectors["query"] = needle
-                    return selectors
         search_keys = {
             "sockets": ("dst_ip","src_ip"), "conntrack": ("orig_dst_ip","orig_src_ip","reply_dst_ip","reply_src_ip"),
             "sessions": ("path_or_uri","remote_ip"), "processes": ("comm",),
@@ -1086,21 +1055,6 @@ class Service:
                 break
         return selectors
 
-    @staticmethod
-    def _contained_text(wanted):
-        """A text every value matching this condition contains (for rrudrok's substring search), or None."""
-        if not isinstance(wanted, dict) or not isinstance(wanted.get("value"), str):
-            return None
-        operator, operand = wanted.get("op"), wanted["value"]
-        if operator in ("prefix", "contains") and operand.isascii() and not operand.startswith("-"):
-            return operand
-        if operator == "cidr":
-            network = ip_network(operand, strict=False)
-            octets = network.prefixlen // 8 if network.version == 4 else 0
-            if octets:
-                return ".".join(str(network.network_address).split(".")[:octets]) + "."
-        return None
-
     def process_session_fragments(self, run_id, *, pid=None, process_name=None, node=None, process_key=None,
                                   pod=None, preview=False):
         from .session_fragments import read_fragments
@@ -1111,7 +1065,7 @@ class Service:
         path = result_dir if result_dir.is_file() else result_dir / "analysis.db"
         try:
             result = read_fragments(path, pid=pid, process_name=process_name, node=node, process_key=process_key,
-                                    pod=pod, preview=preview, timeout_s=min(MAX_SCAN_SECONDS, self.config.limits.query_timeout_s))
+                                    pod=pod, preview=preview, timeout_s=self.config.limits.query_timeout_s)
         except sqlite3.Error:
             return {"status": "error", "error_code": "session_fragments_read_failed",
                     "error": "복원 조각의 저장 근거를 조회할 수 없습니다."}
@@ -1134,7 +1088,7 @@ class Service:
         result_dir = self._run(run_id)
         path = result_dir if result_dir.is_file() else result_dir / "analysis.db"
         try:
-            result = read_process_behavior(path, owners=owners, timeout_s=min(MAX_SCAN_SECONDS, self.config.limits.query_timeout_s))
+            result = read_process_behavior(path, owners=owners, timeout_s=self.config.limits.query_timeout_s)
         except sqlite3.Error:
             return {"status": "error", "error_code": "process_behavior_read_failed",
                     "error": "프로세스에 연결된 역할 근거를 조회할 수 없습니다."}
@@ -1145,23 +1099,20 @@ class Service:
         self.audit.save_evidence(evidence)
         return {"status": "ok", "evidence": evidence}
 
-    def find_rows(self,run_id,view,where=None,fields=None,limit=20,offset=0,sort=None,group_by=None,**selectors):
-        """Search bounded pages using validated fields and expose incomplete scans.
+    def find_rows(self,run_id,view,where=None,fields=None,limit=20,offset=0,budget=None,**selectors):
+        """Search every page using validated fields and expose incomplete scans.
 
-        offset pages through the matches, sort orders them by one field
-        ({"field", "desc"}), and group_by counts the matches by one field's value."""
-        if type(offset) is not int or not 0 <= offset <= 100000:
+        offset skips matches; budget (bytes) lets a caller that reads the rows
+        itself, such as the ReAct loop, take more than limits.result_bytes."""
+        if type(offset) is not int or not 0 <= offset <= MAX_FIND_ROWS:
             raise ValueError("Invalid row offset")
-        if sort is not None and (not isinstance(sort, dict) or set(sort) - {"field", "desc"}
-                                 or not isinstance(sort.get("field"), str) or not isinstance(sort.get("desc", False), bool)):
-            raise ValueError("sort must be {field, desc}")
-        if group_by is not None and (not isinstance(group_by, str) or not 0 < len(group_by) <= 64):
-            raise ValueError("group_by must be one field name")
+        if budget is not None and (type(budget) is not int or not 1024 <= budget <= MAX_FIND_BYTES):
+            raise ValueError("Invalid result budget")
         if where is not None and (not isinstance(where,dict) or len(where)>6 or not all(isinstance(k,str) and 0<len(k)<=64 for k in where)):
             raise ValueError("where must map up to 6 field names to values")
         if fields is not None and (not isinstance(fields,list) or len(fields)>12 or not all(isinstance(f,str) and 0<len(f)<=64 for f in fields)):
             raise ValueError("fields must list up to 12 field names")
-        if type(limit) is not int or not 1<=limit<=50:raise ValueError("Invalid row limit")
+        if type(limit) is not int or not 1<=limit<=MAX_FIND_ROWS:raise ValueError("Invalid row limit")
         if view != "pod" and view not in ROW_FIELDS:
             raise ValueError("Search requires a row view")
         option_arguments(view, selectors.get("option"), **{key: selectors[key] for key in SHOW_FILTERS if key in selectors})
@@ -1172,8 +1123,7 @@ class Service:
         if view == "pod":
             allowed = allowed.union(*(self._row_fields(POD_VIEW_ALIASES.get(key,key)) for key in keys))
         where=where or {}
-        unknown = (set(where) | set(fields or ()) | ({sort["field"]} if sort else set())
-                   | ({group_by} if group_by else set())) - allowed
+        unknown = (set(where) | set(fields or ())) - allowed
         if unknown:
             usable = ", ".join(sorted(allowed - HIDDEN_SEARCH_FIELDS))[:600]
             raise ValueError(f"Unsupported search field for show {view}: {sorted(unknown)[0]} (fields: {usable})")
@@ -1222,25 +1172,6 @@ class Service:
                     for key, wanted in owner_filters.items()) for owner in owners))
 
         matched = [(name, row) for name, row in rows if matches(name, row)]
-        groups = None
-        if group_by:
-            counts = {}
-            for name, row in matched:
-                key = value(name, row, group_by)
-                key = "(없음)" if key is None else str(key)[:80]
-                counts[key] = counts.get(key, 0) + 1
-            groups = [{"value": key, "count": count}
-                      for key, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:20]]
-        if sort:
-            field, desc = sort["field"], sort.get("desc", False)
-            present = [(name, row) for name, row in matched if value(name, row, field) is not None]
-            absent = [(name, row) for name, row in matched if value(name, row, field) is None]
-            def rank(item):
-                found = value(*item, field)
-                return ((0, found, "") if type(found) in (int, float)
-                        else (1, 0, found.casefold()) if isinstance(found, str) else (2, 0, str(found)))
-            present.sort(key=rank, reverse=desc)
-            matched = present + absent
         def project(name,row):
             visible = self._row_fields(POD_VIEW_ALIASES.get(name,name)) - HIDDEN_SEARCH_FIELDS
             out=({k:value(name,row,k) for k in fields if k in visible}
@@ -1249,20 +1180,17 @@ class Service:
             return out
         shown=[project(n,r) for n,r in matched[offset:offset+limit]]
         selector={**selectors,"where":where,"fields":fields or [],"limit":limit}
-        for key, chosen in (("offset", offset), ("sort", sort), ("group_by", group_by)):
-            if chosen:
-                selector[key] = chosen
+        if offset:
+            selector["offset"] = offset
         table={**summarize(view,[r for _,r in matched],selector), "total":len(matched),"scanned":len(rows)}
-        if groups is not None:
-            table["group_counts"] = groups  # "groups" is the digest's own breakdown
         if not complete:
             table["partial"] = True
-        evidence=shape(run_id,view,shown,self.config.limits.result_bytes,self.roots,selector=selector,summary=table,raw=full)
+        evidence=shape(run_id,view,shown,budget or self.config.limits.result_bytes,self.roots,selector=selector,summary=table,raw=full)
         self.audit.save_evidence(evidence)
         result = {"status":"ok" if complete else "limited", "complete":complete, "evidence":evidence,
                   "matched":len(matched), "scanned":len(rows)}
         if not complete:
-            result["message"] = "조회 한도에 도달했습니다. 표시된 건수는 읽은 범위에 한하며 전체 건수는 확인하지 못했습니다."
+            result["message"] = "rrudrok 조회 시간이 초과돼 끝까지 읽지 못했습니다. 표시된 건수는 읽은 범위에 한하며 전체 건수는 확인하지 못했습니다."
         return result
 
     def list_pods(self,run_id):

@@ -88,10 +88,9 @@ def create_server(service: Service, *, capability: str | None = None):
                   section: str | None = None, option: list[str] | None = None, pid: int | None = None,
                   node: str | None = None, scope: str | None = None, distinct: bool | None = None,
                   target_only: bool | None = None, exclude_namespace: list[str] | str | None = None,
-                  comm: str | None = None, offset: int | None = None, sort: dict[str, Any] | None = None,
-                  group_by: str | None = None) -> dict:
-        """Search bounded pages with the same show filters as get_result. Check complete before using counts.
-        offset pages through matches, sort = {field, desc}, group_by counts matches by one field."""
+                  comm: str | None = None, offset: int | None = None, budget: int | None = None) -> dict:
+        """Search every page with the same show filters as get_result. Check complete before using counts.
+        offset skips matches; budget (bytes) is the size of rows handed back."""
         arguments = {key: value for key, value in locals().items() if key in TOOL_ARGUMENTS["find_rows"] and value is not None}
         return invoke("find_rows", arguments)
 
