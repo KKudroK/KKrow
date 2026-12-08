@@ -344,6 +344,19 @@ pub(crate) fn ingest_node_into_v13(
         .or_else(|| case.manifest.get("start_ns").and_then(Value::as_i64));
     let cap_end_ns =
         parse_timestamp_ns(cap_end).or_else(|| case.manifest.get("end_ns").and_then(Value::as_i64));
+    let wall_start = case
+        .manifest
+        .get("wall_start_unix_ns")
+        .and_then(Value::as_i64)
+        .filter(|&ns| ns > 0)
+        .map(|ns| {
+            chrono::DateTime::from_timestamp_nanos(ns)
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        });
+    let recorded_capture_start = cap_start
+        .filter(|start| chrono::DateTime::parse_from_rfc3339(start).is_ok())
+        .or(wall_start.as_deref())
+        .or(cap_start);
     let ps = &p.kernel_report.policy_summary;
     let iso_status = p.kernel_report.isolation.feature_status.clone();
 
@@ -376,7 +389,7 @@ pub(crate) fn ingest_node_into_v13(
             ps.policy_excluded_bytes,
             &kaslr_blob[..],
             &pgt_blob[..],
-            cap_start,
+            recorded_capture_start,
             cap_end,
             cap_start_ns,
             cap_end_ns,
@@ -2242,6 +2255,7 @@ pub(crate) fn ingest_node_into_v13(
         &p.kernel_report.network.socket_payloads,
     )?;
     crate::pod_inventory::backfill_snapshot_pod_ips_v13(db, node_id, snapshot_pod_ips)?;
+    crate::kernel_inventory::backfill_pod_interface_ips_v13(db, node_id, p.kernel_report)?;
     // Refresh socket_owners.pod_uid after process pod backfill
     db.execute(
         "UPDATE socket_owners

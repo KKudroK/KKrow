@@ -958,6 +958,14 @@ fn two_node_cluster_with_identical_pids_and_addrs_merges_without_collision() {
         "10.244.2.9",
     );
 
+    let c1 = Connection::open(n1_dir.join("analysis.db")).unwrap();
+    c1.execute(
+        "INSERT INTO sockets(node_id, sock_addr_be, netns_inum, family, protocol, state, src_ip, src_port, dst_ip, dst_port)
+         SELECT node_id, X'FFFF888003000001', netns_inum, family, 'udp', 'ESTABLISHED', src_ip, src_port, dst_ip, dst_port
+         FROM sockets WHERE protocol = 'tcp'",
+        [],
+    ).unwrap();
+
     // Make worker-2 socket the server side accepting worker-1's connection for cross-node correlation!
     {
         let c2 = Connection::open(n2_dir.join("analysis.db")).unwrap();
@@ -1002,11 +1010,13 @@ fn two_node_cluster_with_identical_pids_and_addrs_merges_without_collision() {
             .total,
         6
     );
-    assert!(
-        reader
-            .peer_relations(&f, None, None, None, true)
-            .unwrap()
-            .total
-            >= 1
-    );
+    let cross = reader.peer_relations(&f, None, None, None, true).unwrap();
+    assert!(cross
+        .items
+        .iter()
+        .any(|relation| relation.protocol == "tcp"));
+    assert!(cross
+        .items
+        .iter()
+        .any(|relation| relation.protocol == "udp"));
 }

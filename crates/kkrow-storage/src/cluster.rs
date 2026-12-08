@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -80,6 +80,8 @@ pub struct NodeNetworkEvidence {
     pub node_id: String,
     pub node_name: String,
     pub capture_started_utc: Option<String>,
+    pub capture_started_ns: Option<i64>,
+    pub host_netns: BTreeSet<i64>,
     pub pods: Vec<PodRow>,
     pub sockets: Vec<SocketRow>,
     pub timewaits: Vec<TimewaitRow>,
@@ -105,6 +107,7 @@ pub struct SocketRow {
     pub dst_port: i64,
     pub first_owner_pid: Option<i64>,
     pub first_owner_pkey: Option<String>,
+    pub first_owner_pod_uid: Option<String>,
     pub netns_inum: Option<i64>,
     pub snd_nxt: Option<i64>,
     pub rcv_nxt: Option<i64>,
@@ -127,6 +130,8 @@ pub struct TimewaitRow {
 #[derive(Debug, Clone, Default)]
 pub struct ConntrackRow {
     pub protocol: String,
+    pub netns_inum: Option<i64>,
+    pub zone_id: Option<i64>,
     pub orig_src_ip: String,
     pub orig_src_port: i64,
     pub orig_dst_ip: String,
@@ -158,6 +163,7 @@ pub struct CorrelatedRelation {
     pub dst_pid: Option<i64>,
     pub dst_endpoint: String,
     pub service_vip: Option<String>,
+    pub protocol: String,
     pub observed_clock_domain: Option<String>,
     pub observed_at: Option<String>,
     pub confidence: String,
@@ -990,7 +996,7 @@ fn correlate_and_finalize_cluster(
                 rel.dst_pid,
                 rel.dst_endpoint,
                 rel.service_vip,
-                "tcp",
+                rel.protocol,
                 Option::<String>::None,
                 rel.observed_at,
                 rel.observed_clock_domain,
@@ -1104,16 +1110,16 @@ fn extract_ram_tokens(text: &str, out: &mut Vec<String>, seen: &mut HashSet<Stri
 }
 
 fn load_cluster_network_evidence_v13(db: &Connection) -> Result<Vec<NodeNetworkEvidence>> {
-    let nodes: Vec<(String, String, Option<String>)> = {
+    let nodes: Vec<(String, String, Option<String>, Option<i64>)> = {
         let mut s = db.prepare(
-            "SELECT node_id, node_name, capture_started_at FROM capture_nodes ORDER BY node_id",
+            "SELECT node_id, node_name, capture_started_at, capture_started_ns FROM capture_nodes ORDER BY node_id",
         )?;
-        let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
 
     let mut out = Vec::with_capacity(nodes.len());
-    for (node_id, node_name, cap_start) in nodes {
+    for (node_id, node_name, cap_start, cap_start_ns) in nodes {
         let mut pkey_to_uid: HashMap<String, String> = HashMap::new();
         let mut tid_to_uid: HashMap<String, String> = HashMap::new();
         {
@@ -1170,16 +1176,23 @@ fn load_cluster_network_evidence_v13(db: &Connection) -> Result<Vec<NodeNetworkE
             }
         }
 
-        // Load first owner (process_key, host_pid) per socket
-        let mut first_owner: HashMap<Vec<u8>, (String, i64)> = HashMap::new();
+        // Duplicate FDs in the same live process agree. Multiple processes or incomplete
+        // attribution leave the owner unassigned for the cluster relation.
+        let mut first_owner: HashMap<Vec<u8>, (String, i64, Option<String>)> = HashMap::new();
         {
             let mut s = db.prepare(
-                "SELECT sock_addr_be, process_key, host_pid FROM socket_owners WHERE node_id = ?1",
+                "SELECT o.sock_addr_be, MIN(p.process_key), MIN(p.host_pid), MIN(p.pod_uid)
+                 FROM socket_owners o
+                 LEFT JOIN processes p ON p.node_id = o.node_id AND p.process_key = o.process_key
+                       AND p.lifecycle = 'live' AND p.host_pid = o.host_pid
+                 WHERE o.node_id = ?1 GROUP BY o.sock_addr_be
+                 HAVING COUNT(DISTINCT p.process_key) = 1 AND COUNT(p.process_key) = COUNT(*)
+                     AND SUM(o.pod_uid IS NOT NULL AND o.pod_uid IS NOT p.pod_uid) = 0",
             )?;
             let mut rows = s.query([&node_id])?;
             while let Some(r) = rows.next()? {
                 let sb: Vec<u8> = r.get(0)?;
-                first_owner.entry(sb).or_insert((r.get(1)?, r.get(2)?));
+                first_owner.insert(sb, (r.get(1)?, r.get(2)?, r.get(3)?));
             }
         }
         let mut sock_preview: HashMap<Vec<u8>, String> = HashMap::new();
@@ -1240,7 +1253,7 @@ fn load_cluster_network_evidence_v13(db: &Connection) -> Result<Vec<NodeNetworkE
                 } else {
                     let owner = first_owner.get(&sb);
                     let prev = sock_preview.get(&sb).cloned();
-                    if let (Some((pk, _)), Some(ref ptxt)) = (owner, &prev) {
+                    if let (Some((pk, _, _)), Some(ref ptxt)) = (owner, &prev) {
                         if let Some(uid) = pkey_to_uid.get(pk) {
                             add_pod_text(uid, ptxt);
                         }
@@ -1254,6 +1267,7 @@ fn load_cluster_network_evidence_v13(db: &Connection) -> Result<Vec<NodeNetworkE
                         dst_port: dp,
                         first_owner_pid: owner.map(|o| o.1),
                         first_owner_pkey: owner.map(|o| o.0.clone()),
+                        first_owner_pod_uid: owner.and_then(|o| o.2.clone()),
                         netns_inum: netns,
                         snd_nxt,
                         rcv_nxt,
@@ -1291,7 +1305,7 @@ fn load_cluster_network_evidence_v13(db: &Connection) -> Result<Vec<NodeNetworkE
         {
             let mut s = db.prepare(
                 "SELECT protocol, orig_src_ip, orig_src_port, orig_dst_ip, orig_dst_port,
-                        reply_src_ip, reply_src_port, reply_dst_ip, reply_dst_port, status_bits
+                        reply_src_ip, reply_src_port, reply_dst_ip, reply_dst_port, status_bits, netns_inum, zone_id
                  FROM conntrack WHERE node_id = ?1",
             )?;
             let mut rows = s.query([&node_id])?;
@@ -1310,6 +1324,8 @@ fn load_cluster_network_evidence_v13(db: &Connection) -> Result<Vec<NodeNetworkE
                 };
                 conntracks.push(ConntrackRow {
                     protocol: r.get(0)?,
+                    netns_inum: r.get(10)?,
+                    zone_id: r.get(11)?,
                     orig_src_ip: os,
                     orig_src_port: r.get(2)?,
                     orig_dst_ip: od,
@@ -1323,10 +1339,21 @@ fn load_cluster_network_evidence_v13(db: &Connection) -> Result<Vec<NodeNetworkE
             }
         }
 
+        let host_netns = {
+            let mut stmt = db.prepare(
+                "SELECT ns_inum FROM namespaces WHERE node_id = ?1 AND ns_kind = 'net' AND is_host_init = 1
+                 UNION SELECT netns_inum FROM processes
+                 WHERE node_id = ?1 AND host_pid = 1 AND lifecycle = 'live' AND netns_inum IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([&node_id], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
         out.push(NodeNetworkEvidence {
             node_id,
             node_name,
             capture_started_utc: cap_start,
+            capture_started_ns: cap_start_ns,
+            host_netns,
             pods,
             sockets,
             timewaits,
@@ -1425,6 +1452,78 @@ fn classify_flow_category(src_pid: Option<i64>, dst_pid: Option<i64>) -> String 
     }
 }
 
+type SocketKey = (String, String, String, i64, String, i64);
+
+fn unique_socket<'a, T>(
+    sockets: &HashMap<SocketKey, Option<&'a T>>,
+    direct: SocketKey,
+    alternate: SocketKey,
+) -> Option<&'a T> {
+    let first = sockets.get(&direct);
+    let second = if direct == alternate {
+        None
+    } else {
+        sockets.get(&alternate)
+    };
+    match (first, second) {
+        (Some(Some(socket)), None) | (None, Some(Some(socket))) => Some(*socket),
+        _ => None,
+    }
+}
+
+fn compatible_netns(socket: Option<i64>, pod: &PodRow) -> bool {
+    socket
+        .zip(pod.netns_inum)
+        .is_none_or(|(observed, expected)| observed == expected)
+}
+
+fn compatible_socket(socket: &SocketRow, pod: &PodRow) -> bool {
+    compatible_netns(socket.netns_inum, pod)
+        && socket
+            .first_owner_pod_uid
+            .as_deref()
+            .is_none_or(|uid| uid == pod.pod_uid)
+}
+
+fn socket_owner(socket: Option<&SocketRow>, pod: &PodRow) -> (Option<String>, Option<i64>) {
+    let Some(socket) = socket.filter(|s| s.first_owner_pod_uid.as_deref() == Some(&pod.pod_uid))
+    else {
+        return (None, None);
+    };
+    (socket.first_owner_pkey.clone(), socket.first_owner_pid)
+}
+
+fn capture_clock(node: &NodeNetworkEvidence) -> (Option<String>, Option<String>) {
+    let boot_ns = node
+        .capture_started_ns
+        .filter(|&ns| ns >= 0)
+        .map(|ns| ns.to_string());
+    let recorded = node
+        .capture_started_utc
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| {
+            chrono::DateTime::parse_from_rfc3339(value).is_ok() || value.parse::<u64>().is_ok()
+        });
+    let (domain, time) = format_capture_timestamp(recorded.or(boot_ns.as_deref()));
+    (
+        domain.map(str::to_string),
+        (!time.is_empty()).then_some(time),
+    )
+}
+
+fn conntrack_service_tuple(row: &ConntrackRow) -> Option<(String, String, i64, String, i64)> {
+    (row.orig_dst_ip != row.reply_src_ip || row.orig_dst_port != row.reply_src_port).then(|| {
+        (
+            row.protocol.to_ascii_uppercase(),
+            row.orig_src_ip.clone(),
+            row.orig_src_port,
+            row.orig_dst_ip.clone(),
+            row.orig_dst_port,
+        )
+    })
+}
+
 /// Core 4-tier horizontal correlation algorithm across cluster nodes.
 pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation> {
     let mut ip_counts: HashMap<String, usize> = HashMap::new();
@@ -1438,6 +1537,9 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
     };
     for n in nodes {
         let nk = node_key(n);
+        for &inum in &n.host_netns {
+            *netns_counts_by_node.entry((nk.clone(), inum)).or_insert(0) += 1;
+        }
         for p in &n.pods {
             if let Some(ref ip) = p.pod_ip {
                 if !is_loopback_or_unspecified(Some(ip)) {
@@ -1471,6 +1573,10 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
     for n in nodes {
         let nk = node_key(n);
         for p in &n.pods {
+            // Residual namespace observations count against uniqueness but cannot own endpoints.
+            if p.pod_uid.starts_with("orphan-netns-") || p.pod_uid.starts_with("orphan-uts-") {
+                continue;
+            }
             if let Some(ref ip) = p.pod_ip {
                 if !is_loopback_or_unspecified(Some(ip))
                     && ip_counts.get(ip).copied().unwrap_or(0) == 1
@@ -1480,17 +1586,22 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 }
             }
             if let Some(ni) = p.netns_inum {
-                netns_to_pod.insert((nk.clone(), ni), (n, p));
+                let key = (nk.clone(), ni);
+                if netns_counts_by_node.get(&key) == Some(&1) {
+                    netns_to_pod.insert(key, (n, p));
+                }
             }
         }
     }
 
+    // A declared address that failed the uniqueness check cannot be reintroduced by a socket.
+    let can_infer_ip =
+        |ip: &str| !is_loopback_or_unspecified(Some(ip)) && !ip_counts.contains_key(ip);
     let mut netns_ip_counts: HashMap<String, usize> = HashMap::new();
     for n in nodes {
         let nk = node_key(n);
         for tw in &n.timewaits {
-            if !is_loopback_or_unspecified(Some(&tw.src_ip)) && !ip_to_pod.contains_key(&tw.src_ip)
-            {
+            if can_infer_ip(&tw.src_ip) {
                 if let Some(ni) = tw.netns_inum {
                     if netns_to_pod.contains_key(&(nk.clone(), ni)) {
                         *netns_ip_counts.entry(tw.src_ip.clone()).or_insert(0) += 1;
@@ -1499,8 +1610,7 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             }
         }
         for sk in &n.sockets {
-            if !is_loopback_or_unspecified(Some(&sk.src_ip)) && !ip_to_pod.contains_key(&sk.src_ip)
-            {
+            if can_infer_ip(&sk.src_ip) {
                 if let Some(ni) = sk.netns_inum {
                     if netns_to_pod.contains_key(&(nk.clone(), ni)) {
                         *netns_ip_counts.entry(sk.src_ip.clone()).or_insert(0) += 1;
@@ -1512,9 +1622,7 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
     for n in nodes {
         let nk = node_key(n);
         for tw in &n.timewaits {
-            if !is_loopback_or_unspecified(Some(&tw.src_ip))
-                && !ip_to_pod.contains_key(&tw.src_ip)
-                && !node_host_ips.contains(&tw.src_ip)
+            if can_infer_ip(&tw.src_ip)
                 && netns_ip_counts.get(&tw.src_ip).copied().unwrap_or(0) == 1
             {
                 if let Some(ni) = tw.netns_inum {
@@ -1525,9 +1633,7 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             }
         }
         for sk in &n.sockets {
-            if !is_loopback_or_unspecified(Some(&sk.src_ip))
-                && !ip_to_pod.contains_key(&sk.src_ip)
-                && !node_host_ips.contains(&sk.src_ip)
+            if can_infer_ip(&sk.src_ip)
                 && netns_ip_counts.get(&sk.src_ip).copied().unwrap_or(0) == 1
             {
                 if let Some(ni) = sk.netns_inum {
@@ -1539,52 +1645,57 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
         }
     }
 
-    let mut sock_map: HashMap<(String, String, i64, String, i64), &SocketRow> = HashMap::new();
-    let mut tw_map: HashMap<(String, String, i64, String, i64), &TimewaitRow> = HashMap::new();
+    let mut sock_map: HashMap<SocketKey, Option<&SocketRow>> = HashMap::new();
+    let mut tw_map: HashMap<SocketKey, Option<&TimewaitRow>> = HashMap::new();
     for n in nodes {
         let nk = node_key(n);
         for sk in &n.sockets {
-            sock_map.insert(
-                (
+            sock_map
+                .entry((
                     nk.clone(),
+                    sk.protocol.to_ascii_uppercase(),
                     sk.src_ip.clone(),
                     sk.src_port,
                     sk.dst_ip.clone(),
                     sk.dst_port,
-                ),
-                sk,
-            );
+                ))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(sk));
         }
         for tw in &n.timewaits {
-            tw_map.insert(
-                (
+            tw_map
+                .entry((
                     nk.clone(),
+                    "TCP".to_string(),
                     tw.src_ip.clone(),
                     tw.src_port,
                     tw.dst_ip.clone(),
                     tw.dst_port,
-                ),
-                tw,
-            );
+                ))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(tw));
         }
     }
 
     let mut relations: Vec<CorrelatedRelation> = Vec::new();
-    let mut seen_edges: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut seen_edges = HashSet::new();
     let mut rel_seq = 0usize;
 
-    let clock_for = |n: &NodeNetworkEvidence| -> (Option<String>, Option<String>) {
-        let (dom, disp) = format_capture_timestamp(n.capture_started_utc.as_deref());
-        (dom.map(str::to_string), (!disp.is_empty()).then_some(disp))
-    };
-
-    // Tier 1 & Tier 3: Conntrack DNAT and Conntrack-only
+    // Index observations by the post-DNAT backend and transport tuple before choosing evidence.
+    let mut conntrack_flows: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut service_backends = BTreeMap::<_, BTreeSet<_>>::new();
     for ct_node in nodes {
         for ct in &ct_node.conntracks {
             if is_loopback_or_unspecified(Some(&ct.orig_src_ip))
                 || is_loopback_or_unspecified(Some(&ct.reply_src_ip))
             {
                 continue;
+            }
+            if let Some(service) = conntrack_service_tuple(ct) {
+                service_backends
+                    .entry(service)
+                    .or_default()
+                    .insert((ct.reply_src_ip.as_str(), ct.reply_src_port));
             }
             let Some((src_node, src_pod)) = ip_to_pod.get(&ct.orig_src_ip).copied() else {
                 continue;
@@ -1595,136 +1706,154 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             if src_pod.pod_uid == dst_pod.pod_uid {
                 continue;
             }
-            let snk = node_key(src_node);
-            let dnk = node_key(dst_node);
-            let is_dnat =
-                ct.orig_dst_ip != ct.reply_src_ip || ct.orig_dst_port != ct.reply_src_port;
-
-            let src_sock = sock_map
-                .get(&(
-                    snk.clone(),
-                    ct.orig_src_ip.clone(),
-                    ct.orig_src_port,
-                    ct.orig_dst_ip.clone(),
-                    ct.orig_dst_port,
+            conntrack_flows
+                .entry((
+                    ct.protocol.to_ascii_uppercase(),
+                    src_pod.pod_uid.clone(),
+                    dst_pod.pod_uid.clone(),
+                    format!("{}:{}", ct.orig_src_ip, ct.orig_src_port),
+                    format!("{}:{}", ct.reply_src_ip, ct.reply_src_port),
                 ))
-                .or_else(|| {
-                    sock_map.get(&(
-                        snk.clone(),
-                        ct.orig_src_ip.clone(),
-                        ct.orig_src_port,
-                        ct.reply_src_ip.clone(),
-                        ct.reply_src_port,
-                    ))
-                })
-                .copied();
-            let src_tw = if src_sock.is_none() {
-                tw_map
-                    .get(&(
-                        snk.clone(),
-                        ct.orig_src_ip.clone(),
-                        ct.orig_src_port,
-                        ct.orig_dst_ip.clone(),
-                        ct.orig_dst_port,
-                    ))
-                    .or_else(|| {
-                        tw_map.get(&(
-                            snk.clone(),
-                            ct.orig_src_ip.clone(),
-                            ct.orig_src_port,
-                            ct.reply_src_ip.clone(),
-                            ct.reply_src_port,
-                        ))
-                    })
-                    .copied()
-            } else {
-                None
-            };
-            let dst_sock = sock_map
-                .get(&(
-                    dnk.clone(),
-                    ct.reply_src_ip.clone(),
-                    ct.reply_src_port,
-                    ct.reply_dst_ip.clone(),
-                    ct.reply_dst_port,
-                ))
-                .or_else(|| {
-                    sock_map.get(&(
-                        dnk.clone(),
-                        ct.reply_src_ip.clone(),
-                        ct.reply_src_port,
-                        ct.orig_src_ip.clone(),
-                        ct.orig_src_port,
-                    ))
-                })
-                .copied();
-            let dst_tw = if dst_sock.is_none() {
-                tw_map
-                    .get(&(
-                        dnk.clone(),
-                        ct.reply_src_ip.clone(),
-                        ct.reply_src_port,
-                        ct.reply_dst_ip.clone(),
-                        ct.reply_dst_port,
-                    ))
-                    .or_else(|| {
-                        tw_map.get(&(
-                            dnk.clone(),
-                            ct.reply_src_ip.clone(),
-                            ct.reply_src_port,
-                            ct.orig_src_ip.clone(),
-                            ct.orig_src_port,
-                        ))
-                    })
-                    .copied()
-            } else {
-                None
-            };
+                .or_default()
+                .push((ct_node, ct, src_node, src_pod, dst_node, dst_pod));
+        }
+    }
 
-            let src_ep = format!("{}:{}", ct.orig_src_ip, ct.orig_src_port);
-            let dst_ep = format!("{}:{}", ct.reply_src_ip, ct.reply_src_port);
-            if !seen_edges.insert((
-                src_pod.pod_uid.clone(),
-                dst_pod.pod_uid.clone(),
-                src_ep.clone(),
-                dst_ep.clone(),
-            )) {
-                continue;
+    // Tier 1 & Tier 3: merge the native and translated views of the same flow.
+    for (key, mut observations) in conntrack_flows {
+        let (protocol, _, _, src_ep, dst_ep) = key.clone();
+        seen_edges.insert(key);
+        observations.sort_by_key(|(node, row, ..)| {
+            (node_key(node), row.netns_inum, row.zone_id, row.status_bits)
+        });
+        let mut translations = observations.iter().filter(|(_, ct, ..)| {
+            ct.orig_dst_ip != ct.reply_src_ip || ct.orig_dst_port != ct.reply_src_port
+        });
+        let translation = translations.next();
+        let (ct_node, ct, src_node, src_pod, dst_node, dst_pod) =
+            *translation.unwrap_or(&observations[0]);
+        let is_dnat = translation.is_some();
+        let mut scopes = BTreeMap::new();
+        if conntrack_service_tuple(ct).is_some_and(|key| service_backends[&key].len() != 1)
+            || translations.any(|(_, other, ..)| {
+                other.orig_dst_ip != ct.orig_dst_ip || other.orig_dst_port != ct.orig_dst_port
+            })
+            || observations.iter().any(|(node, row, ..)| {
+                let scope = (row.netns_inum, row.zone_id);
+                scopes
+                    .insert(node_key(node), scope)
+                    .is_some_and(|previous| previous != scope)
+                    || row.reply_dst_ip != ct.reply_dst_ip
+                    || row.reply_dst_port != ct.reply_dst_port
+            })
+        {
+            continue;
+        }
+        let snk = node_key(src_node);
+        let dnk = node_key(dst_node);
+        let src_key = |ip: &str, port: i64| {
+            (
+                snk.clone(),
+                protocol.clone(),
+                ct.orig_src_ip.clone(),
+                ct.orig_src_port,
+                ip.to_string(),
+                port,
+            )
+        };
+        let dst_key = |ip: &str, port: i64| {
+            (
+                dnk.clone(),
+                protocol.clone(),
+                ct.reply_src_ip.clone(),
+                ct.reply_src_port,
+                ip.to_string(),
+                port,
+            )
+        };
+        let src_sock = unique_socket(
+            &sock_map,
+            src_key(&ct.orig_dst_ip, ct.orig_dst_port),
+            src_key(&ct.reply_src_ip, ct.reply_src_port),
+        )
+        .filter(|socket| compatible_socket(socket, src_pod));
+        let dst_sock = unique_socket(
+            &sock_map,
+            dst_key(&ct.reply_dst_ip, ct.reply_dst_port),
+            dst_key(&ct.orig_src_ip, ct.orig_src_port),
+        )
+        .filter(|socket| compatible_socket(socket, dst_pod));
+        let src_tw = if src_sock.is_none() && protocol == "TCP" {
+            unique_socket(
+                &tw_map,
+                src_key(&ct.orig_dst_ip, ct.orig_dst_port),
+                src_key(&ct.reply_src_ip, ct.reply_src_port),
+            )
+            .filter(|socket| compatible_netns(socket.netns_inum, src_pod))
+        } else {
+            None
+        };
+        let dst_tw = if dst_sock.is_none() && protocol == "TCP" {
+            unique_socket(
+                &tw_map,
+                dst_key(&ct.reply_dst_ip, ct.reply_dst_port),
+                dst_key(&ct.orig_src_ip, ct.orig_src_port),
+            )
+            .filter(|socket| compatible_netns(socket.netns_inum, dst_pod))
+        } else {
+            None
+        };
+
+        let src_present = src_sock.is_some() || src_tw.is_some();
+        let dst_present = dst_sock.is_some() || dst_tw.is_some();
+        let tcp_seq = if protocol == "TCP" {
+            check_tcp_seq_pair(src_sock, src_tw, dst_sock, dst_tw)
+        } else {
+            check_tcp_seq_pair(None, None, None, None)
+        };
+        let peer_matches = collect_peer_ram_matches(src_pod, src_sock, dst_pod, dst_sock);
+        let seq_ok = tcp_seq
+            .get("matched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (rel_kind, tier, mut confidence) = if is_dnat && (src_present || dst_present) {
+            if src_tw.is_some() || dst_tw.is_some() {
+                ("conntrack_dnat_timewait", "tier1_conntrack_dnat", "HIGH")
+            } else {
+                ("conntrack_dnat", "tier1_conntrack_dnat", "HIGH")
             }
-
-            let src_present = src_sock.is_some() || src_tw.is_some();
-            let dst_present = dst_sock.is_some() || dst_tw.is_some();
-            let tcp_seq = check_tcp_seq_pair(src_sock, src_tw, dst_sock, dst_tw);
-            let peer_matches = collect_peer_ram_matches(src_pod, src_sock, dst_pod, dst_sock);
-            let seq_ok = tcp_seq
-                .get("matched")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let (rel_kind, tier, mut confidence) = if is_dnat && (src_present || dst_present) {
-                if src_tw.is_some() || dst_tw.is_some() || !src_present || !dst_present {
-                    ("conntrack_dnat_timewait", "tier1_conntrack_dnat", "HIGH")
-                } else {
-                    ("conntrack_dnat", "tier1_conntrack_dnat", "HIGH")
-                }
-            } else if !is_dnat && src_present && dst_present {
-                if src_tw.is_some() || dst_tw.is_some() {
-                    ("direct_tcp_timewait", "tier2_direct_tcp", "HIGH")
-                } else {
-                    ("direct_tcp_5tuple", "tier2_direct_tcp", "HIGH")
-                }
+        } else if !is_dnat && src_present && dst_present {
+            if protocol != "TCP" {
+                ("direct_socket_5tuple", "tier2_direct_socket", "HIGH")
+            } else if src_tw.is_some() || dst_tw.is_some() {
+                ("direct_tcp_timewait", "tier2_direct_tcp", "HIGH")
             } else {
-                ("conntrack_only", "tier3_conntrack", "MEDIUM")
-            };
-            if seq_ok || !peer_matches.is_empty() {
-                confidence = "HIGH";
+                ("direct_tcp_5tuple", "tier2_direct_tcp", "HIGH")
             }
-            let src_pid = src_sock.and_then(|s| s.first_owner_pid);
-            let dst_pid = dst_sock.and_then(|s| s.first_owner_pid);
-            let flow_category = classify_flow_category(src_pid, dst_pid);
+        } else {
+            ("conntrack_only", "tier3_conntrack", "MEDIUM")
+        };
+        if seq_ok || !peer_matches.is_empty() {
+            confidence = "HIGH";
+        }
+        let (src_process_key, src_pid) = socket_owner(src_sock, src_pod);
+        let (dst_process_key, dst_pid) = socket_owner(dst_sock, dst_pod);
+        let flow_category = classify_flow_category(src_pid, dst_pid);
 
-            rel_seq += 1;
-            let (dom, obs_at) = clock_for(src_node);
-            relations.push(CorrelatedRelation {
+        rel_seq += 1;
+        let (dom, obs_at) = capture_clock(src_node);
+        let conntrack_observations: Vec<_> = observations.iter().map(|(node, row, ..)| {
+                let (clock_domain, capture_start) = capture_clock(node);
+                json!({
+                    "node_id": node_key(node), "node": node.node_name,
+                    "netns_inum": row.netns_inum, "zone_id": row.zone_id, "status_bits": row.status_bits,
+                    "orig": format!("{}:{}->{}:{}", row.orig_src_ip, row.orig_src_port, row.orig_dst_ip, row.orig_dst_port),
+                    "reply": format!("{}:{}->{}:{}", row.reply_src_ip, row.reply_src_port, row.reply_dst_ip, row.reply_dst_port),
+                    "capture_started_at": capture_start, "capture_clock_domain": clock_domain,
+                    "capture_started_ns": node.capture_started_ns,
+                })
+            }).collect();
+        relations.push(CorrelatedRelation {
                 relation_id: format!("cluster:rel:{rel_seq}"),
                 relation_kind: rel_kind.to_string(),
                 tier: tier.to_string(),
@@ -1732,23 +1861,26 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 src_node: src_node.node_name.clone(),
                 src_pod_uid: src_pod.pod_uid.clone(),
                 src_pod_name: src_pod.pod_name.clone(),
-                src_process_key: src_sock.and_then(|s| s.first_owner_pkey.clone()),
+                src_process_key,
                 src_pid,
                 src_endpoint: src_ep,
                 dst_node_id: dnk,
                 dst_node: dst_node.node_name.clone(),
                 dst_pod_uid: dst_pod.pod_uid.clone(),
                 dst_pod_name: dst_pod.pod_name.clone(),
-                dst_process_key: dst_sock.and_then(|s| s.first_owner_pkey.clone()),
+                dst_process_key,
                 dst_pid,
                 dst_endpoint: dst_ep,
                 service_vip: is_dnat.then(|| format!("{}:{}", ct.orig_dst_ip, ct.orig_dst_port)),
+            protocol: protocol.to_ascii_lowercase(),
                 observed_clock_domain: dom,
                 observed_at: obs_at,
                 confidence: confidence.to_string(),
                 basis_json: json!({
                     "conntrack_node": ct_node.node_name,
-                    "protocol": ct.protocol,
+                    "conntrack_observations": conntrack_observations,
+                    "time_kind": "capture_start",
+                    "protocol": protocol,
                     "status_bits": ct.status_bits,
                     "orig": format!("{}:{}->{}:{}", ct.orig_src_ip, ct.orig_src_port, ct.orig_dst_ip, ct.orig_dst_port),
                     "reply": format!("{}:{}->{}:{}", ct.reply_src_ip, ct.reply_src_port, ct.reply_dst_ip, ct.reply_dst_port),
@@ -1762,47 +1894,68 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 .to_string(),
                 flow_category,
             });
-        }
     }
 
+    let mut ordered_nodes: Vec<_> = nodes.iter().collect();
+    ordered_nodes.sort_by_key(|node| node_key(node));
+
     // Tier 2: Direct TCP 5-tuple without NAT
-    for src_node in nodes {
+    for &src_node in &ordered_nodes {
         let snk = node_key(src_node);
         for sk_a in &src_node.sockets {
-            if is_loopback_or_unspecified(Some(&sk_a.src_ip))
+            let protocol = sk_a.protocol.to_ascii_uppercase();
+            let local_key = (
+                snk.clone(),
+                protocol.clone(),
+                sk_a.src_ip.clone(),
+                sk_a.src_port,
+                sk_a.dst_ip.clone(),
+                sk_a.dst_port,
+            );
+            if protocol != "TCP"
+                || sock_map.get(&local_key).and_then(|s| *s).is_none()
+                || is_loopback_or_unspecified(Some(&sk_a.src_ip))
                 || is_loopback_or_unspecified(Some(&sk_a.dst_ip))
             {
                 continue;
             }
-            let Some((_, src_pod)) = ip_to_pod.get(&sk_a.src_ip).copied() else {
+            let Some((pod_node, src_pod)) = ip_to_pod.get(&sk_a.src_ip).copied() else {
                 continue;
             };
             let Some((dst_node, dst_pod)) = ip_to_pod.get(&sk_a.dst_ip).copied() else {
                 continue;
             };
             let dnk = node_key(dst_node);
-            if src_pod.pod_uid == dst_pod.pod_uid || snk == dnk {
+            if src_pod.pod_uid == dst_pod.pod_uid
+                || snk == dnk
+                || node_key(pod_node) != snk
+                || !compatible_socket(sk_a, src_pod)
+            {
                 continue;
             }
             let rev_sock = sock_map
                 .get(&(
                     dnk.clone(),
+                    protocol.clone(),
                     sk_a.dst_ip.clone(),
                     sk_a.dst_port,
                     sk_a.src_ip.clone(),
                     sk_a.src_port,
                 ))
-                .copied();
+                .and_then(|s| *s)
+                .filter(|s| compatible_socket(s, dst_pod));
             let rev_tw = if rev_sock.is_none() {
                 tw_map
                     .get(&(
                         dnk.clone(),
+                        protocol.clone(),
                         sk_a.dst_ip.clone(),
                         sk_a.dst_port,
                         sk_a.src_ip.clone(),
                         sk_a.src_port,
                     ))
-                    .copied()
+                    .and_then(|s| *s)
+                    .filter(|s| compatible_netns(s.netns_inum, dst_pod))
             } else {
                 None
             };
@@ -1812,6 +1965,7 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             let src_ep = format!("{}:{}", sk_a.src_ip, sk_a.src_port);
             let dst_ep = format!("{}:{}", sk_a.dst_ip, sk_a.dst_port);
             let rev_key = (
+                protocol.clone(),
                 dst_pod.pod_uid.clone(),
                 src_pod.pod_uid.clone(),
                 dst_ep.clone(),
@@ -1819,6 +1973,7 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             );
             if seen_edges.contains(&rev_key)
                 || !seen_edges.insert((
+                    protocol,
                     src_pod.pod_uid.clone(),
                     dst_pod.pod_uid.clone(),
                     src_ep.clone(),
@@ -1829,10 +1984,10 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             }
             let tcp_seq = check_tcp_seq_pair(Some(sk_a), None, rev_sock, rev_tw);
             let peer_matches = collect_peer_ram_matches(src_pod, Some(sk_a), dst_pod, rev_sock);
-            let src_pid = sk_a.first_owner_pid;
-            let dst_pid = rev_sock.and_then(|s| s.first_owner_pid);
+            let (src_process_key, src_pid) = socket_owner(Some(sk_a), src_pod);
+            let (dst_process_key, dst_pid) = socket_owner(rev_sock, dst_pod);
             rel_seq += 1;
-            let (dom, obs_at) = clock_for(src_node);
+            let (dom, obs_at) = capture_clock(src_node);
             relations.push(CorrelatedRelation {
                 relation_id: format!("cluster:rel:{rel_seq}"),
                 relation_kind: if rev_tw.is_some() {
@@ -1846,21 +2001,23 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 src_node: src_node.node_name.clone(),
                 src_pod_uid: src_pod.pod_uid.clone(),
                 src_pod_name: src_pod.pod_name.clone(),
-                src_process_key: sk_a.first_owner_pkey.clone(),
+                src_process_key,
                 src_pid,
                 src_endpoint: src_ep,
                 dst_node_id: dnk,
                 dst_node: dst_node.node_name.clone(),
                 dst_pod_uid: dst_pod.pod_uid.clone(),
                 dst_pod_name: dst_pod.pod_name.clone(),
-                dst_process_key: rev_sock.and_then(|s| s.first_owner_pkey.clone()),
+                dst_process_key,
                 dst_pid,
                 dst_endpoint: dst_ep,
                 service_vip: None,
+                protocol: "tcp".to_string(),
                 observed_clock_domain: dom,
                 observed_at: obs_at,
                 confidence: "HIGH".to_string(),
                 basis_json: json!({
+                    "time_kind": "capture_start",
                     "protocol": sk_a.protocol,
                     "state": sk_a.state,
                     "peer_in_timewait": rev_tw.is_some(),
@@ -1873,40 +2030,58 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
         }
 
         for tw_a in &src_node.timewaits {
-            if is_loopback_or_unspecified(Some(&tw_a.src_ip))
+            let protocol = "TCP".to_string();
+            let local_key = (
+                snk.clone(),
+                protocol.clone(),
+                tw_a.src_ip.clone(),
+                tw_a.src_port,
+                tw_a.dst_ip.clone(),
+                tw_a.dst_port,
+            );
+            if tw_map.get(&local_key).and_then(|s| *s).is_none()
+                || is_loopback_or_unspecified(Some(&tw_a.src_ip))
                 || is_loopback_or_unspecified(Some(&tw_a.dst_ip))
             {
                 continue;
             }
-            let Some((_, src_pod)) = ip_to_pod.get(&tw_a.src_ip).copied() else {
+            let Some((pod_node, src_pod)) = ip_to_pod.get(&tw_a.src_ip).copied() else {
                 continue;
             };
             let Some((dst_node, dst_pod)) = ip_to_pod.get(&tw_a.dst_ip).copied() else {
                 continue;
             };
             let dnk = node_key(dst_node);
-            if src_pod.pod_uid == dst_pod.pod_uid || snk == dnk {
+            if src_pod.pod_uid == dst_pod.pod_uid
+                || snk == dnk
+                || node_key(pod_node) != snk
+                || !compatible_netns(tw_a.netns_inum, src_pod)
+            {
                 continue;
             }
             let rev_sock = sock_map
                 .get(&(
                     dnk.clone(),
+                    protocol.clone(),
                     tw_a.dst_ip.clone(),
                     tw_a.dst_port,
                     tw_a.src_ip.clone(),
                     tw_a.src_port,
                 ))
-                .copied();
+                .and_then(|s| *s)
+                .filter(|s| compatible_socket(s, dst_pod));
             let rev_tw = if rev_sock.is_none() {
                 tw_map
                     .get(&(
                         dnk.clone(),
+                        protocol.clone(),
                         tw_a.dst_ip.clone(),
                         tw_a.dst_port,
                         tw_a.src_ip.clone(),
                         tw_a.src_port,
                     ))
-                    .copied()
+                    .and_then(|s| *s)
+                    .filter(|s| compatible_netns(s.netns_inum, dst_pod))
             } else {
                 None
             };
@@ -1916,6 +2091,7 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             let src_ep = format!("{}:{}", tw_a.src_ip, tw_a.src_port);
             let dst_ep = format!("{}:{}", tw_a.dst_ip, tw_a.dst_port);
             let rev_key = (
+                protocol.clone(),
                 dst_pod.pod_uid.clone(),
                 src_pod.pod_uid.clone(),
                 dst_ep.clone(),
@@ -1923,6 +2099,7 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             );
             if seen_edges.contains(&rev_key)
                 || !seen_edges.insert((
+                    protocol,
                     src_pod.pod_uid.clone(),
                     dst_pod.pod_uid.clone(),
                     src_ep.clone(),
@@ -1933,9 +2110,9 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             }
             let tcp_seq = check_tcp_seq_pair(None, Some(tw_a), rev_sock, rev_tw);
             let peer_matches = collect_peer_ram_matches(src_pod, None, dst_pod, rev_sock);
-            let dst_pid = rev_sock.and_then(|s| s.first_owner_pid);
+            let (dst_process_key, dst_pid) = socket_owner(rev_sock, dst_pod);
             rel_seq += 1;
-            let (dom, obs_at) = clock_for(src_node);
+            let (dom, obs_at) = capture_clock(src_node);
             relations.push(CorrelatedRelation {
                 relation_id: format!("cluster:rel:{rel_seq}"),
                 relation_kind: "direct_tcp_timewait".to_string(),
@@ -1951,14 +2128,16 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 dst_node: dst_node.node_name.clone(),
                 dst_pod_uid: dst_pod.pod_uid.clone(),
                 dst_pod_name: dst_pod.pod_name.clone(),
-                dst_process_key: rev_sock.and_then(|s| s.first_owner_pkey.clone()),
+                dst_process_key,
                 dst_pid,
                 dst_endpoint: dst_ep,
                 service_vip: None,
+                protocol: "tcp".to_string(),
                 observed_clock_domain: dom,
                 observed_at: obs_at,
                 confidence: "HIGH".to_string(),
                 basis_json: json!({
+                    "time_kind": "capture_start",
                     "protocol": "TCP",
                     "state": "TIME_WAIT",
                     "src_in_timewait": true,
@@ -1973,29 +2152,44 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
     }
 
     // Tier 4: Unmatched active cross-node pod-to-pod socket
-    for src_node in nodes {
+    for src_node in ordered_nodes {
         let snk = node_key(src_node);
         for sk_a in &src_node.sockets {
             let st_norm = normalize_tcp_state(Some(&sk_a.state)).unwrap_or_default();
+            let protocol = sk_a.protocol.to_ascii_uppercase();
+            let local_key = (
+                snk.clone(),
+                protocol.clone(),
+                sk_a.src_ip.clone(),
+                sk_a.src_port,
+                sk_a.dst_ip.clone(),
+                sk_a.dst_port,
+            );
             if st_norm == "LISTEN"
+                || sock_map.get(&local_key).and_then(|s| *s).is_none()
                 || is_loopback_or_unspecified(Some(&sk_a.src_ip))
                 || is_loopback_or_unspecified(Some(&sk_a.dst_ip))
             {
                 continue;
             }
-            let Some((_, src_pod)) = ip_to_pod.get(&sk_a.src_ip).copied() else {
+            let Some((pod_node, src_pod)) = ip_to_pod.get(&sk_a.src_ip).copied() else {
                 continue;
             };
             let Some((dst_node, dst_pod)) = ip_to_pod.get(&sk_a.dst_ip).copied() else {
                 continue;
             };
             let dnk = node_key(dst_node);
-            if src_pod.pod_uid == dst_pod.pod_uid || snk == dnk {
+            if src_pod.pod_uid == dst_pod.pod_uid
+                || snk == dnk
+                || node_key(pod_node) != snk
+                || !compatible_socket(sk_a, src_pod)
+            {
                 continue;
             }
             let src_ep = format!("{}:{}", sk_a.src_ip, sk_a.src_port);
             let dst_ep = format!("{}:{}", sk_a.dst_ip, sk_a.dst_port);
             let rev_key = (
+                protocol.clone(),
                 dst_pod.pod_uid.clone(),
                 src_pod.pod_uid.clone(),
                 dst_ep.clone(),
@@ -2003,6 +2197,7 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             );
             if seen_edges.contains(&rev_key)
                 || !seen_edges.insert((
+                    protocol,
                     src_pod.pod_uid.clone(),
                     dst_pod.pod_uid.clone(),
                     src_ep.clone(),
@@ -2012,9 +2207,9 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 continue;
             }
             let peer_matches = collect_peer_ram_matches(src_pod, Some(sk_a), dst_pod, None);
-            let src_pid = sk_a.first_owner_pid;
+            let (src_process_key, src_pid) = socket_owner(Some(sk_a), src_pod);
             rel_seq += 1;
-            let (dom, obs_at) = clock_for(src_node);
+            let (dom, obs_at) = capture_clock(src_node);
             relations.push(CorrelatedRelation {
                 relation_id: format!("cluster:rel:{rel_seq}"),
                 relation_kind: if peer_matches.is_empty() {
@@ -2028,7 +2223,7 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 src_node: src_node.node_name.clone(),
                 src_pod_uid: src_pod.pod_uid.clone(),
                 src_pod_name: src_pod.pod_name.clone(),
-                src_process_key: sk_a.first_owner_pkey.clone(),
+                src_process_key,
                 src_pid,
                 src_endpoint: src_ep,
                 dst_node_id: dnk,
@@ -2039,6 +2234,7 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 dst_pid: None,
                 dst_endpoint: dst_ep,
                 service_vip: None,
+                protocol: sk_a.protocol.to_ascii_lowercase(),
                 observed_clock_domain: dom,
                 observed_at: obs_at,
                 confidence: if peer_matches.is_empty() {
@@ -2048,6 +2244,7 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 }
                 .to_string(),
                 basis_json: json!({
+                    "time_kind": "capture_start",
                     "protocol": sk_a.protocol,
                     "state": sk_a.state,
                     "peer_ram_payload_matches": peer_matches,
