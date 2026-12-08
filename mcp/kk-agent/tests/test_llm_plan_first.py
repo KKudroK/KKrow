@@ -1,5 +1,6 @@
 """12-03: the model plans by meaning; code checks the plan, it does not replace it."""
 import unittest
+from types import SimpleNamespace
 
 from agent.answer import first_line
 from agent.cells.query import _bind_request, ground, parse_plan
@@ -13,12 +14,16 @@ def plan(*screens, **extra):
 
 
 class KeepTheModelPlanTests(unittest.TestCase):
-    def test_literal_pid_does_not_remain_as_a_process_search_name(self):
+    def test_the_wording_binds_no_pid_the_target_does(self):
+        # 12-08: "pid 6189" and "PID 6189" took different paths when code read
+        # the PID from the sentence. The model's target carries it now.
         screens = [{"view": "processes", "query": "6189"}]
         bound, _ = _bind_request(screens, "PID 6189 어떤 프로세스야?", [])
-        self.assertEqual(bound, [{"view": "processes", "pid": 6189}])
-        named, _ = _bind_request([{"view": "processes", "query": "worker"}], "PID 6189 worker", [])
-        self.assertEqual(named, [{"view": "processes", "query": "worker", "pid": 6189}])
+        self.assertEqual(bound, screens)
+        from agent.subject import _apply
+        chosen = plan({"view": "processes", "query": "6189"}, target={"from": "question", "pid": 6189})
+        _apply(SimpleNamespace(targets={}), chosen, {"run_id": "r", "node": "n1", "pid": 6189, "process_key": "k"})
+        self.assertEqual(chosen["screens"], [{"view": "processes", "pid": 6189, "node": "n1"}])
 
     def test_widening_the_request_drops_unasked_show_filters(self):
         old = {"view": "indicators", "option": ["public", "distinct", "with_reputation"]}
@@ -27,8 +32,6 @@ class KeepTheModelPlanTests(unittest.TestCase):
         self.assertEqual(ground(plan(screen), "kube-system을 제외한 파일 목록")["screens"],
                          [{"view": "files", "exclude_namespace": ["kube-system"]}])
         self.assertEqual(ground(plan(screen), "kube-system의 파일 목록")["screens"], [{"view": "files"}])
-        self.assertEqual(ground(plan({"view": "bindings", "comm": "api"}), "api-server 바인딩")["screens"],
-                         [{"view": "bindings"}])
 
     def test_stored_reputation_option_is_grounded_only_for_the_indicator_question(self):
         screen = {"view": "indicators", "option": ["with_reputation"]}
@@ -64,16 +67,15 @@ class KeepTheModelPlanTests(unittest.TestCase):
     def test_an_invented_search_word_or_process_is_dropped(self):
         grounded = ground(plan({"view": "activities", "kind": "send", "query": "10.9.9.9"}), "누가 데이터를 보냈어?")
         self.assertEqual(grounded["screens"], [{"view": "activities", "kind": "send"}])
-        grounded = ground(plan({"view": "open-files", "process": "xmrig"}), "열린 파일 보여 줘")
-        self.assertEqual(grounded["screens"], [{"view": "open-files"}])
+        # A process name is checked against the run's rows, not the wording (12-08: "ioc").
         grounded = ground(plan({"view": "open-files", "process": "pkt-observer"}), "pkt-observer가 열어둔 fd 목록")
         self.assertEqual(grounded["screens"], [{"view": "open-files", "process_comm": "pkt-observer"}])
 
     def test_a_port_in_other_words_and_a_pid_are_told_apart(self):
         self.assertEqual(ground(plan({"view": "sockets", "query": "3306"}), "mysql 포트(3306) 연결 보여줘")["screens"],
                          [{"view": "sockets", "query": "3306"}])
-        self.assertEqual(ground(plan({"view": "sockets", "query": "4042"}), "PID 4042 소켓 보여 줘")["screens"],
-                         [{"view": "sockets"}])
+        self.assertEqual(ground(plan({"view": "sockets", "query": "4042"}, target={"from": "question", "pid": 4042}),
+                                "PID 4042 소켓 보여 줘")["screens"], [{"view": "sockets"}])
 
     def test_ask_and_compare_are_parsed(self):
         parsed = plan({"view": "sessions"}, ask="count", compare="S0")
@@ -187,23 +189,27 @@ class CompareRunTests(unittest.TestCase):
 class BackReferenceTests(unittest.TestCase):
     """12-04 EC2: "그 프로세스가 열고 있는 소켓" kept telemetry-heart from the previous screen."""
 
-    def agent(self, labels):
-        from types import SimpleNamespace
-        return SimpleNamespace(targets={}, state={"memo": {"items": [{"label": label} for label in labels]}})
+    def agent(self, labels, subject=None):
+        memo = {"items": [{"label": label} for label in labels]}
+        if subject:
+            memo["subject"] = subject
+        return SimpleNamespace(targets={}, state={"run_id": "r", "memo": memo})
 
-    def test_a_back_reference_reads_the_previous_rows(self):
-        from agent.cells.query import _referenced_text
+    def test_what_the_model_was_shown_is_a_basis_whatever_the_wording(self):
+        # 12-08: only 그·이·해당 counted, so "얘"/"이거" lost the values they pointed at.
+        from agent.cells.query import _shown_text
         agent = self.agent(["pid 4434 telemetry-heart · /tmp/telemetry-heartbeat · 실행 중"])
-        basis = _referenced_text(agent, "그 프로세스가 열고 있는 소켓 보여 줘")
-        grounded = ground(plan({"view": "sockets", "process": "telemetry-heart"}),
-                          "그 프로세스가 열고 있는 소켓 보여 줘", basis=basis)
-        self.assertEqual(grounded["screens"], [{"view": "sockets", "process_comm": "telemetry-heart"}])
+        for question in ("그 프로세스가 열고 있는 소켓 보여 줘", "얘가 열고 있는 소켓 보여 줘"):
+            with self.subTest(question=question):
+                grounded = ground(plan({"view": "sockets", "query": "/tmp/telemetry-heartbeat"}), question,
+                                  basis=_shown_text(agent))
+                self.assertEqual(grounded["screens"], [{"view": "sockets", "query": "/tmp/telemetry-heartbeat"}])
 
-    def test_without_a_back_reference_the_previous_rows_are_no_basis(self):
-        from agent.cells.query import _referenced_text
-        agent = self.agent(["pid 4434 telemetry-heart · 실행 중"])
-        self.assertEqual(_referenced_text(agent, "소켓 목록 보여 줘"), "")
-        self.assertEqual(_referenced_text(agent, "이게 뭐야"), "")
+    def test_the_current_subject_is_part_of_what_was_shown(self):
+        from agent.cells.query import _shown_text
+        subject = {"run_id": "r", "node": "n1", "pid": 6189, "name": "telemetry-heart"}
+        self.assertIn("telemetry-heart", _shown_text(self.agent([], subject)))
+        self.assertNotIn("telemetry-heart", _shown_text(self.agent([], {**subject, "run_id": "other"})))
 
 
 class ComparedStageTests(unittest.TestCase):

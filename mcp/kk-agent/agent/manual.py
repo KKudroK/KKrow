@@ -1,7 +1,9 @@
 """Analyzer manual: what each route and each rrudrok screen does.
 
-The first planning call uses the route manual and a compact screen guide.
-Deferred screen selection and CodeAct use the detailed screen manual.
+The router conversation (routing, the plan, a deferred plan) describes each
+screen once, in PLAN_SCREENS. CodeAct writes code against the rows and reads
+the field-level VIEW_MANUAL instead. A concept is defined in one place only
+(12-08: need was defined two ways and the model read both).
 
 Views follow rrudrok's own `show` commands (Schema v13, rrudrok 27204e2,
 `rrudrok show capabilities --json`). Only selectors that rr-agent passes to
@@ -241,8 +243,8 @@ PLAN_SCREENS = """[화면] 화면 이름 뒤 괄호가 그 화면에만 쓰는 k
 현황: summary 전체 건수·분석 상태·수집 노드 / nodes 노드 / pods 파드 목록(query=네임스페이스) / pod 파드 하나 상세(section) / diff 같은 워크로드 레플리카끼리 차이 / diagnostics 분석 경고·오류·빠진 이유(kind warning, error; query=진단 코드).
 프로세스·코드: processes 프로세스(query=이름 앞부분; kind live=실행 중, exited_slab=종료 뒤 커널에 남은 프로세스, core_only=코어 덤프에만, census_only=목록에만; option unlinked=실행 파일이 삭제됨, cred=권한·자격이 바뀜). code 메모리에서 복원한 함수(query=함수 이름 예 main.main; kind go, c, rust). vmas 메모리 매핑(query=경로). goroutines Go 고루틴·스택(query=함수). objects 런타임 객체(query=검색어). bindings 프로세스·런타임 객체와 커널 자원 연결(kind는 go, native, rust 중 하나. query=객체 ID, comm=프로세스 이름. option socket=소켓 연결만, object_backed=같은 노드와 수집 대상에서 실제 객체가 확인된 연결만).
 통신·데이터: sockets 소켓과 소유 프로세스·파드(query=IP나 포트; option filters=소켓에 붙은 cBPF·BPF 패킷 필터, timewait=TIME_WAIT로 남은 연결). conntrack 커널 연결 추적, 끝난 연결 흔적(query=IP나 포트). between 파드·노드 사이 통신 관계(query=상대 파드·IP; option cross_node=서로 다른 노드 사이만). sessions 복원한 요청·세션(kind http, grpc, tls, k8s_api; query=URI·호스트·IP). buffers 소켓·런타임 버퍼(query=텍스트). carved 복원한 프로토콜·본문 조각(query=텍스트).
-흔적·자격증명: secrets 자격증명(kind k8s_sa_jwt=SA 토큰, env_secret=환경변수 비밀, runtime_credential=런타임 자격, symmetric_key=대칭키, bearer_token, db_credential=DB 계정·비밀번호, cloud_credential=클라우드·IMDS 자격, tls_private_key=TLS 개인키; option cross_pod=같은 값이 여러 파드에, cross_node=여러 노드에, sightings=값이 발견된 위치). drift 컨테이너 시작 뒤 변조 흔적(query=경로; kind memfd_fileless=파일 없이 메모리에서 실행, identity_mismatch=이름·경로 위장, modified_exec_vma=실행 메모리 변조, unlinked_artifact=삭제됐지만 남은 파일, host_socket_mount=호스트 소켓 마운트, writable_container_artifact=새로 쓴 파일, temporary_archive=임시 압축, host_persistence_config=호스트 자동 실행 설정, host_build_artifact, oci_image_document; option unlinked=링크가 끊긴 것만). files 파일·페이지 캐시(query=경로; option unlinked=삭제된 파일, cached=캐시에 남은 파일). open-files 지금 열려 있는 파일 디스크립터(query=경로). host-accesses 호스트 자원 접근(kind held_file=호스트 파일을 열고 있음, mapped_mount=호스트 경로 마운트, device_node=장치 파일). namespaces 네임스페이스(kind net=네트워크; option host=호스트 네임스페이스를 같이 씀, hostNetwork). indicators 관측된 지표(kind ip, domain, url, sha256; query=값; option public=공인 IP만, distinct=중복 값 묶기, with_reputation=저장된 VirusTotal 평판이 있는 지표만). find 모든 색인에서 검색어 하나(query 필수).
-행위·시간: activities 누가 무엇을 했는지(query=대상; kind는 동사 9가지: start=컨테이너 안에서 프로세스 시작, close=프로세스 종료, clone=자식 프로세스 생성, open=파일 열기, exec=파일 실행, read=읽기, write=쓰기, send=보냄·내보냄, receive=받음. 어떤 주소에 접속·연결한 프로세스는 sockets와 함께 kind 없이 query=그 주소로 본다. 삭제·권한 변경·네임스페이스 진입을 나타내는 동사는 없다). timeline 시간순 행위(kind in_progress=수집 순간 진행 중, retained=남아 있음, residual=잔존 흔적). log 커널 로그(query=검색어).
+흔적·자격증명: secrets 자격증명(kind k8s_sa_jwt=SA 토큰, env_secret=환경변수 비밀, runtime_credential=런타임 자격, symmetric_key=대칭키, bearer_token, db_credential=DB 계정·비밀번호, cloud_credential=클라우드·IMDS 자격, tls_private_key=TLS 개인키; option cross_pod=같은 값이 여러 파드에, cross_node=여러 노드에, sightings=값이 발견된 위치). drift 컨테이너 시작 뒤 변조 흔적(query=경로; kind memfd_fileless=파일 없이 메모리에서 실행, identity_mismatch=이름·경로 위장, modified_exec_vma=실행 메모리 변조, unlinked_artifact=삭제됐지만 남은 파일, host_socket_mount=호스트 소켓 마운트, writable_container_artifact=새로 쓴 파일, temporary_archive=임시 압축, host_persistence_config=호스트 자동 실행 설정, host_build_artifact, oci_image_document; option unlinked=링크가 끊긴 것만). files 파일·페이지 캐시(query=경로; option unlinked=삭제된 파일, cached=캐시에 남은 파일). open-files 지금 열려 있는 파일 디스크립터(query=경로). host-accesses 호스트 자원 접근(kind held_file=호스트 파일을 열고 있음, mapped_mount=호스트 경로 마운트, device_node=장치 파일). namespaces 네임스페이스(kind net=네트워크; option host=호스트 네임스페이스를 같이 씀, hostNetwork). indicators IoC(관측된 지표)와 나온 곳(kind ip, domain, url, sha256; query=값; option public=공인 IP만, distinct=중복 값 묶기, with_reputation=저장된 VirusTotal 평판이 있는 지표만). find 모든 색인에서 검색어 하나(query 필수).
+행위·시간: activities 누가 무엇을 했는지(query=대상; kind는 동사 9가지: start=컨테이너 안에서 프로세스 시작, close=프로세스 종료, clone=자식 프로세스 생성, open=파일 열기, exec=파일 실행, read=읽기, write=쓰기, send=보냄·내보냄, receive=받음. 접속·연결·삭제·권한 변경·네임스페이스 진입을 나타내는 동사는 없다: 연결은 sockets·conntrack, 삭제된 파일은 files에 남는다). timeline 시간순 행위(kind in_progress=수집 순간 진행 중, retained=남아 있음, residual=잔존 흔적). log 커널 로그(query=검색어).
 processes·files·activities·timeline 공통 조건은 option target_only=수집 대상 파드만, exclude_namespace=제외할 네임스페이스 이름 목록."""
 
 ROUTE_MANUAL = """[칸 설명서]
@@ -290,7 +292,7 @@ VIEW_MANUAL = """[화면 설명서] rrudrok 분석 결과 화면. 화면 하나�
 - namespaces: 네임스페이스 및 소속. kind net은 네트워크 네임스페이스, option host는 호스트 네임스페이스에 한정한다.
 - indicators: IoC·지표. 결과에서 뽑은 IP, 도메인, URL, SHA-256과 나온 곳. kind: ip, domain, url, sha256. query는 값 검색어. option public은 공인 IP만, distinct는 같은 값을 묶고, with_reputation은 저장된 VirusTotal 평판이 있는 항목만 고른다. 악성 판정 수는 malicious에서 확인한다.
 5단계 행위·시간
-- activities: 누가(프로세스) 무엇을 했는지(KAIROS 9가지 동사: start, close, clone, open, exec, read, write, send, receive)와 대상. kind는 동사, query는 대상 이름. 접속·연결은 sockets와 함께 kind 없이 query=상대 주소. option target_only는 수집 대상 파드만 고른다. 삭제한 파일은 files option unlinked.
+- activities: 누가(프로세스) 무엇을 했는지(KAIROS 9가지 동사: start, close, clone, open, exec, read, write, send, receive)와 대상. kind는 동사, query는 대상 이름. 접속·연결·삭제를 나타내는 동사는 없다: 연결은 sockets·conntrack, 삭제된 파일은 files(option unlinked)에 남는다. option target_only는 수집 대상 파드만 고른다.
 - timeline: 행위와 수집 시각을 시간순으로. kind: in_progress(수집 순간 진행 중), retained(남아 있음), residual(잔존). option target_only는 수집 대상 파드만 고른다.
 - log: 커널 로그(dmesg). query는 메시지 검색어.
 - find: 프로세스·파일·소켓·세션·변조·코드·지표 등 색인된 필드에서 검색어 하나를 찾는다. 어느 화면인지 모를 때. query 필수.
@@ -299,23 +301,19 @@ VIEW_MANUAL = """[화면 설명서] rrudrok 분석 결과 화면. 화면 하나�
 
 
 CODE_REQUEST_GUIDE = (
-    "직전 의사코드의 후속 질문은 code 한 화면과 code_request를 쓴다. "
-    "kind는 동작 설명 operations, 함수 역할 purpose, 전체 흐름 flow, 참·거짓 경로 branch, 한 줄 원문 excerpt. "
-    "특정 줄을 묻는다면 line에 줄 번호를 정수로 넣는다(예: '이 함수의 열세 번째 줄', 'L013' → 13). "
-    "줄이 지정되지 않으면 line을 생략한다. 판단이 모호하면 되묻는다. "
-    "읽기·대입·함수 호출을 골라 묻는다면 facets에 read·assignment·call 중 해당하는 값을 넣는다. "
-    "사용자가 함수 이름이나 PID를 명시했다면 screens[0].query와 code_request.pid에 현재 질문의 값을 넣는다. "
-    "원문은 need=show, 설명은 need=explain이다."
+    "[직전 의사코드]의 함수를 이어서 묻는 질문(action=explain_code)에만 쓴다. screens는 code 한 화면이다. "
+    "kind: operations=줄별 동작, purpose=이 함수가 무슨 함수인지, flow=전체 흐름, branch=참·거짓 경로, excerpt=한 줄 원문. "
+    "특정 줄을 물으면 line에 줄 번호를 정수로 쓴다(예: 'L013', '열세 번째 줄' → 13). 줄을 말하지 않았으면 line을 쓰지 않는다. "
+    "읽기·대입·호출을 골라 물으면 facets에 read·assignment·call 중 해당하는 값을 쓴다. 원문은 need=show, 설명은 need=explain."
 )
 
-PICK_RULES = """[도구 고르기 규칙] [도구 고르기] 요청이 오면 바로 위 query 질문에 쓸 화면을 먼저 고르고, 그다음 처리 방식을 고른다.
-- screens: 답에 필요한 화면을 화면 설명서에서 1~3개 고른다. 한 행에서 함께 볼 수 있는 항목은 같은 화면으로 조회한다. 소켓의 소유 프로세스와 파드는 sockets에 함께 나온다. 별도의 프로세스 목록이나 파드 상세를 요청한 경우에 그 화면을 추가한다.
-- 질문이 직전 화면의 #번호를 가리키면 그 항목이 나온 화면을 넣는다. 파드를 가리키면 pod 화면이다.
-- kind·option은 질문의 뜻이 그 조건일 때 적는다. 말이 달라도 뜻이 같으면 적는다(예: memfd 흔적 있어? → drift kind=memfd_fileless, 권한을 몰래 바꾼 프로세스 → processes option=["cred"]). 이전 질문의 조건을 가져오지 않는다.
-- query에는 질문이나 직전 화면에 나온 값(IP·이름·경로·포트·함수)만 적는다. 값을 지어내지 않는다. 포트를 지정한 질문에서 sockets·conntrack query는 포트 번호로 적는다.
-- 함수나 코드를 물으면 code 화면이고, 질문에 나온 함수 이름을 query에 그대로 적는다(예: main.main 코드 보여 줘 → code query=main.main).
-- 검색어 하나를 결과의 색인에서 전체 검색하라는 요청은 find 한 화면과 show를 쓴다.
-- pod 화면은 질문이 묻는 부분의 section을 적는다(통신=net, 프로세스=tree, 변조=drift, 세션=sessions, 비밀정보=secrets, 한 일=activities). 파드 전체 개요만 물으면 section 없이.
-- need는 show 또는 investigate.
-  show: 고른 화면의 내용을 그대로 보여 주면 답이 되는 질문. 있는지·몇 개인지·목록·상세도 show. 화면이 여러 개여도, diff·between처럼 비교를 보여 주는 화면이어도 show.
-  investigate: 화면 2개 이상이 필요하고, 한 화면에서 찾은 대상을 다른 화면에서 다시 찾아 이어 보거나 여러 화면의 값을 맞춰 이유나 순위를 판단해야 답이 되는 질문. 화면이 1개면 show다."""
+# What each intent answers. One definition each (12-08): the app reads the
+# screens a check needs, so these name the question, never a list of screens.
+INTENT_GUIDE = """  · provenance: 직전 답변이 어떤 메모리 근거로 나왔는지 묻는다. screens=[].
+  · process_purpose: 프로세스 하나(또는 같은 이름의 프로세스들)가 무엇을 하는 프로세스인지, 하는 일·역할을 묻는다. 함수 하나가 무슨 함수인지는 여기가 아니라 code 화면이다.
+  · process_memory: 프로세스의 메모리에서 복원한 통신 조각(주고받은 요청·본문)을 묻는다. 내용을 보려면 memory_output=preview, 개수나 있는지만 물으면 count. 함수·코드는 여기가 아니라 code 화면이다.
+  · network_delivery: 어떤 목적지로 데이터를 실제로 보냈는지(유출됐는지) 묻는다.
+  · deleted_files: 삭제된 파일을 묻는다.
+  · incident_assessment: 공격·침해가 있었는지, 어떤 공격인지 판단을 묻는다. screens에는 근거로 볼 관측 화면을 최대 3개 쓴다.
+  · indicator_inventory: 지표(IoC)가 어디에서 관측됐는지 출처를 묻는다.
+  · none: 위 어느 것도 아니다. 화면을 읽어 보여 주거나 설명한다."""

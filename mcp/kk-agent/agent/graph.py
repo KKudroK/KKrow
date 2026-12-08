@@ -487,6 +487,8 @@ class InvestigationAgent:
         # The router's next view of this turn: identity fields only, never
         # tool payloads or model prose (see memo.py).
         memo.note_result(self.state, result)
+        from . import subject
+        subject.remember(self.state, subject.from_turn(self, result))
         memo.update(self.state, question, self._decision, result, message, result.get("answer_node"),
                     same_turn=same_turn, screens=(self.query_plan or {}).get("screens"))
         self._record_turn(question, result)

@@ -88,8 +88,22 @@ class RouterRegressionTests(unittest.TestCase):
         schema = RouteDecision.schema()
         validator = Draft202012Validator(schema)
         good = {"understood": "결과 조회", "scope": "project", "route": "query", "action": None,
-                "refs": [], "mentions": {}, "ask_back": None, "plan": {"screens": [{"view": "pods"}], "need": "show"}}
+                "refs": [], "mentions": {}, "ask_back": None,
+                "plan": {"target": {"from": "none"}, "screens": [{"view": "pods"}], "need": "show"}}
         self.assertTrue(validator.is_valid(good))
+        # The plan says which process the question is about (12-08), always, with "none" as a choice.
+        self.assertFalse(validator.is_valid({**good, "plan": {"screens": [{"view": "pods"}], "need": "show"}}))
+        for target in ({"from": "question", "pid": 6189}, {"from": "question", "name": "telemetry-heart"},
+                       {"from": "current"}, {"from": "refs"}):
+            with self.subTest(target=target):
+                self.assertTrue(validator.is_valid({**good, "plan": {**good["plan"], "target": target}}))
+        for target in ({"from": "question", "pid": "6189"}, {"from": "memo"}, {"pid": 1}):
+            with self.subTest(target=target):
+                self.assertFalse(validator.is_valid({**good, "plan": {**good["plan"], "target": target}}))
+        for field in ("process_pid", "process_name", "basis"):
+            with self.subTest(field=field):
+                self.assertFalse(validator.is_valid({**good, "plan": {**good["plan"], field: 1}}))
+        self.assertTrue(validator.is_valid({**good, "plan": {**good["plan"], "intent": "none"}}))
         # Runtime execution controls remain outside the model schema.
         for changes in ({"mentions": {"pod": ""}}, {"route": "server", "action": "get_status"},
                         {"action": "lookup_iocs"}, {"approval": True}, {"refs": ["#11"]},
@@ -105,7 +119,8 @@ class RouterRegressionTests(unittest.TestCase):
         self.assertTrue(validator.is_valid({**base, "route": "server", "action": "server_status"}))
         self.assertTrue(validator.is_valid({**base, "scope": "off", "route": "none"}))
         self.assertFalse(validator.is_valid({**good, "route": "server", "action": "server_status"}))
-        explain = {**good, "action": "explain_code", "plan": {"screens": [{"view": "code"}], "need": "explain"}}
+        explain = {**good, "action": "explain_code",
+                   "plan": {"target": {"from": "none"}, "screens": [{"view": "code"}], "need": "explain"}}
         self.assertTrue(validator.is_valid(explain))
         self.assertFalse(validator.is_valid({**explain, "route": "server"}))
         self.assertFalse(Draft202012Validator(RouteDecision.schema(has_code=False)).is_valid(explain))
@@ -148,7 +163,8 @@ class RouterRegressionTests(unittest.TestCase):
         self.assertNotIn("ioc", ROUTES)
         for tool in ("extract_iocs", "lookup_iocs"):
             self.assertNotIn(tool, _SYSTEM)
-        self.assertIn("indicators 화면", _SYSTEM)
+        # IoC questions reach indicators by the screen's own description, not a separate rule (12-08).
+        self.assertIn("indicators IoC", _SYSTEM)
 
     def test_prompt_contains_varied_valid_examples_without_changing_raw_answer(self):
         class Model:

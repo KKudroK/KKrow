@@ -4,6 +4,7 @@ Built by code only, never by a model. The router reads one short block of
 text (at most MEMO_BUDGET bytes) instead of raw history:
 
 [현재 선택]  case · run(status) · pod
+[현재 조사 대상]  the one process the analyst is following (agent/subject.py)
 [되물은 말]  the question we asked back last turn, and what we were about to do
 [직전 질문] / [직전 처리]  previous question, where it went, how it ended
 [직전 화면]  up to 10 items the analyst just saw, numbered #1..#10 in screen order
@@ -250,6 +251,7 @@ def reset_screen(state: dict) -> None:
     memo.pop("last_code", None)
     memo.pop("last_process_memory", None)
     memo.pop("last_receipt", None)
+    memo.pop("subject", None)
 
 
 def last_code(state: dict) -> dict | None:
@@ -337,6 +339,11 @@ def build(state: dict) -> str:
         clean(run_id, NAME_LIMIT) if run_id else "없음",
         f"({_STATUS.get(run_status, clean(run_status, 12))})" if run_status else "",
         clean(pod, NAME_LIMIT) if pod else "없음"))
+    from .subject import current, describe
+    if subject := current(state):
+        # Kept until another single process is confirmed: a list shown in
+        # between does not change what "얘" points at (12-08).
+        add(1, "[현재 조사 대상] " + clean(describe(subject), 160))
     if code := last_code(state):
         identity = [clean(code["name"], 100)]
         if code["pid"] is not None:
