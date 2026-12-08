@@ -41,9 +41,10 @@ class ManualTests(unittest.TestCase):
         from agent.router import _PLAN_GUIDE, _SYSTEM
         self.assertIn(manual.ROUTE_MANUAL, _SYSTEM)
         self.assertIn(_PLAN_GUIDE, _SYSTEM)
-        # The fixed prefix stays under the size that ran on EC2 before 85c0378 (16,194 bytes).
+        # The fixed prefix stays well inside num_ctx with room for thinking (GPU profile, 12-08:
+        # 16,384 tokens; the CPU budget was 16,194 bytes before the target examples).
         from agent.router import Router
-        self.assertLess(sum(len(m["content"].encode()) for m in Router.prefix()), 16194)
+        self.assertLess(sum(len(m["content"].encode()) for m in Router.prefix()), 18000)
         for view in manual.VIEWS:
             self.assertIn(view, _PLAN_GUIDE)
         # Every kind and option reaches the router with its meaning, not as a bare name.
@@ -65,8 +66,10 @@ class ManualTests(unittest.TestCase):
         self.assertNotIn("분석", request({"run_id": "r1", "focus": {}}))
 
     def test_commands_are_chosen_before_the_need(self):
-        self.assertEqual(list(schema()["properties"])[:2], ["screens", "need"])
-        self.assertEqual(schema()["required"], ["screens", "need"])
+        # Who the question is about, then the screens, then the need (12-08).
+        self.assertEqual(list(schema()["properties"])[:3], ["target", "screens", "need"])
+        self.assertEqual(schema()["required"], ["target", "screens", "need"])
+        self.assertEqual(schema(combined=False)["required"], ["screens", "need"])
         self.assertEqual(schema()["properties"]["screens"]["maxItems"], manual.MAX_SCREENS)
 
     def test_one_command_is_shown_not_investigated(self):
@@ -112,9 +115,12 @@ class ManualTests(unittest.TestCase):
             ({"view": "processes", "query": "mysql"}, "종료된 mysql 프로세스 있어?",
              {"view": "processes", "kind": "exited_slab", "query": "mysql"}),
         )
+        # The PID is the model's target (12-08), not a number read from the sentence.
+        targets = {"PID 4042의 소켓 목록 보여 줘": {"from": "question", "pid": 4042}}
         for item, question, expected in cases:
             with self.subTest(question=question):
-                parsed = parse_plan(json.dumps({"need": "show", "screens": [item]}))
+                extra = {"target": targets[question]} if question in targets else {}
+                parsed = parse_plan(json.dumps({"need": "show", "screens": [item], **extra}), combined=True)
                 self.assertEqual(ground(parsed, question)["screens"], [expected])
         # A screen the question names through its condition is added next to the model's own.
         parsed = parse_plan(json.dumps({"need": "show", "screens": [{"view": "between"}]}))

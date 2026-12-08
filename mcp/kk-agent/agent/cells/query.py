@@ -7,10 +7,10 @@ import re
 
 from mcp_server.rrudrok_cli import COMMANDS, GLOBAL_FILTERS, OPTIONS, OPTION_LIMIT
 
-from ..manual import (CODE_REQUEST_GUIDE, KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OLD_VERBS, OPTION_STEMS, OPTION_WORDS, PICK_RULES,
-                      POD_SECTIONS, QUERY_VIEWS, RELATED_QUERIES, REMOVED_SCREENS, SELECTORS, VIEW_MANUAL, VIEW_WORDS,
+from ..manual import (KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OLD_VERBS, OPTION_STEMS, OPTION_WORDS,
+                      POD_SECTIONS, QUERY_VIEWS, RELATED_QUERIES, REMOVED_SCREENS, SELECTORS, VIEW_WORDS,
                       VIEWS)
-from ..router import GROUNDING_GUIDE, NO_VIEW, RouteDecision
+from ..router import NO_VIEW, RouteDecision
 from .lookup import comm_prefix, process_selectors
 
 SHOW, INVESTIGATE = NEEDS
@@ -19,6 +19,12 @@ _UNIFIED_NEEDS = (SHOW, EXPLAIN, INVESTIGATE)
 _CHECKED_INTENTS = ("provenance", "process_purpose", "incident_assessment", "indicator_inventory")
 _SUBJECT_INTENTS = ("provenance", "process_purpose", "process_memory")
 _READ_INTENTS = ("network_delivery", "deleted_files", "process_memory", *_CHECKED_INTENTS)
+# Intents whose reads the app chooses itself: the plan may name no screen.
+_APP_READ_INTENTS = (*_SUBJECT_INTENTS, "incident_assessment", "network_delivery", "deleted_files")
+NO_INTENT = "none"
+# Where the process a question is about comes from (plan.target, 12-08): named in
+# the question (pid and/or name), the memo's current subject, the #refs, or none.
+TARGET_FROM = ("question", "current", "refs", "none")
 # What the question asks of the rows: whether any exist, how many, or the rows
 # themselves. The model says it; the answer's first line is written from it.
 ASKS = ("exists", "count", "list")
@@ -31,6 +37,8 @@ _ALL_OPTIONS = sorted({option for options in OPTIONS.values() for option in opti
 
 
 def schema(*, combined=True, has_code=True) -> dict:
+    """The plan the model writes. With combined (the router's plan) the target
+    comes first: which process, then which screens, then the need."""
     screen = {"type": "object", "additionalProperties": False, "required": ["view"],
               "properties": {"view": {"type": "string", "enum": list(VIEWS)},
                              "kind": {"type": "string", "enum": _ALL_KINDS},
@@ -38,19 +46,21 @@ def schema(*, combined=True, has_code=True) -> dict:
                              "section": {"type": "string", "enum": list(POD_SECTIONS)},
                              "option": {"type": "array", "maxItems": OPTION_LIMIT,
                                         "items": {"type": "string", "enum": _ALL_OPTIONS}},
-                             "process": {"type": "string", "minLength": 1, "maxLength": 64},
                              "comm": {"type": "string", "minLength": 1, "maxLength": 64},
                              "exclude_namespace": {"type": "array", "items": {"type": "string", "minLength": 1,
                                                                               "maxLength": 63}}}}
-    properties = {"screens": {"type": "array", "minItems": 0 if combined else 1, "maxItems": MAX_SCREENS, "items": screen},
-                  "need": {"type": "string", "enum": list(_UNIFIED_NEEDS if combined else NEEDS)}}
+    properties = {}
     if combined:
-        properties["intent"] = {"type": "string", "enum": list(_READ_INTENTS)}
+        properties["target"] = {"type": "object", "additionalProperties": False, "required": ["from"],
+                                "properties": {"from": {"type": "string", "enum": list(TARGET_FROM)},
+                                               "pid": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+                                               "name": {"type": "string", "minLength": 1, "maxLength": 64}}}
+    properties["screens"] = {"type": "array", "minItems": 0 if combined else 1, "maxItems": MAX_SCREENS, "items": screen}
+    properties["need"] = {"type": "string", "enum": list(_UNIFIED_NEEDS if combined else NEEDS)}
+    if combined:
+        properties["intent"] = {"type": "string", "enum": [*_READ_INTENTS, NO_INTENT]}
         properties["ask"] = {"type": "string", "enum": list(ASKS)}
         properties["compare"] = {"type": "string", "minLength": 1, "maxLength": 96}
-        properties["basis"] = {"type": "string", "enum": ["previous", "current"]}
-        properties["process_pid"] = {"type": "integer", "minimum": 1, "maximum": 2147483647}
-        properties["process_name"] = {"type": "string", "minLength": 1, "maxLength": 64}
         properties["memory_output"] = {"type": "string", "enum": ["count", "preview"]}
         if has_code:
             from ..code_followup import CODE_FACETS, CODE_REQUEST_KINDS
@@ -58,11 +68,10 @@ def schema(*, combined=True, has_code=True) -> dict:
                                           "properties": {
                                               "kind": {"type": "string", "enum": list(CODE_REQUEST_KINDS)},
                                               "line": {"type": "integer", "minimum": 1, "maximum": 99999},
-                                              "pid": {"type": "integer", "minimum": 1, "maximum": 2147483647},
                                               "facets": {"type": "array", "maxItems": len(CODE_FACETS),
                                                          "items": {"type": "string", "enum": list(CODE_FACETS)}}}}
-    return {"type": "object", "additionalProperties": False, "required": ["screens", "need"],
-            "properties": properties}
+    required = ["target", "screens", "need"] if combined else ["screens", "need"]
+    return {"type": "object", "additionalProperties": False, "required": required, "properties": properties}
 
 
 def _screen(item) -> dict:
@@ -104,18 +113,35 @@ def _screen(item) -> dict:
     return screen
 
 
+def _parse_target(value) -> dict | None:
+    """plan.target: the process the model says the question is about, or None."""
+    if not isinstance(value, dict) or value.keys() - {"from", "pid", "name"} or value.get("from") not in TARGET_FROM:
+        raise ValueError("Invalid target")
+    if "pid" in value and (type(value["pid"]) is not int or not 1 <= value["pid"] <= 2147483647):
+        raise ValueError("Invalid target PID")
+    if "name" in value and (not isinstance(value["name"], str) or not _PROCESS_NAME.fullmatch(value["name"])):
+        raise ValueError("Invalid target name")
+    source = value["from"]
+    if source == "question":
+        named = {key: value[key] for key in ("pid", "name") if key in value}
+        return {"from": source, **named} if named else None
+    return {"from": source} if source != "none" else None
+
+
 def _parse_plan(value, *, combined) -> dict:
     required = {"need", "screens"}
-    allowed = required | ({"intent", "ask", "compare", "code_request", "basis", "process_pid", "process_name",
+    # basis, process_pid and process_name are the fields target replaced (12-08);
+    # stored plans and tests still use them, so they are read as the same target.
+    allowed = required | ({"target", "intent", "ask", "compare", "code_request", "basis", "process_pid", "process_name",
                            "memory_output"} if combined else set())
     if not isinstance(value, dict) or not required <= value.keys() <= allowed:
         raise ValueError("Unexpected plan fields")
     if value["need"] not in (_UNIFIED_NEEDS if combined else NEEDS):
         raise ValueError("Invalid need")
-    if "intent" in value and value["intent"] not in _READ_INTENTS:
+    if "intent" in value and value["intent"] not in (*_READ_INTENTS, NO_INTENT):
         raise ValueError("Invalid read intent")
-    intent = value.get("intent")
-    minimum = 0 if intent in _SUBJECT_INTENTS or intent == "incident_assessment" else 1
+    intent = value.get("intent") if value.get("intent") != NO_INTENT else None
+    minimum = 0 if intent in _APP_READ_INTENTS else 1
     if not isinstance(value["screens"], list) or not minimum <= len(value["screens"]) <= MAX_SCREENS:
         raise ValueError("Invalid screens")
     screens = []
@@ -126,19 +152,31 @@ def _parse_plan(value, *, combined) -> dict:
     need = value["need"]
     mode = "fixed" if need == SHOW else "evidence" if combined else "codeact"
     plan = {"need": need, "mode": mode, "screens": screens}
-    if "intent" in value:
+    if intent:
         plan["intent"] = intent
-    if set(value) & {"basis", "process_pid", "process_name"}:
-        if intent not in _SUBJECT_INTENTS:
-            raise ValueError("Subject selection is outside this intent")
-        if "basis" in value and value["basis"] not in ("previous", "current"):
-            raise ValueError("Invalid subject basis")
-        if "process_pid" in value and (type(value["process_pid"]) is not int or not 1 <= value["process_pid"] <= 2147483647):
-            raise ValueError("Invalid process PID")
-        if "process_name" in value and (not isinstance(value["process_name"], str)
-                                        or not _PROCESS_NAME.fullmatch(value["process_name"])):
-            raise ValueError("Invalid process name")
-        plan.update({key: value[key] for key in ("basis", "process_pid", "process_name") if key in value})
+    target = _parse_target(value["target"]) if "target" in value else None
+    if "basis" in value and value["basis"] not in ("previous", "current"):
+        raise ValueError("Invalid subject basis")
+    if "process_pid" in value and (type(value["process_pid"]) is not int or not 1 <= value["process_pid"] <= 2147483647):
+        raise ValueError("Invalid process PID")
+    if "process_name" in value and (not isinstance(value["process_name"], str)
+                                    or not _PROCESS_NAME.fullmatch(value["process_name"])):
+        raise ValueError("Invalid process name")
+    if target is None and ("process_pid" in value or "process_name" in value):
+        target = {"from": "question", **{key: value[f"process_{key}"] for key in ("pid", "name")
+                                         if f"process_{key}" in value}}
+    elif target is None and value.get("basis") == "previous" and intent in ("process_purpose", "process_memory"):
+        target = {"from": "current"}
+    if target:
+        plan["target"] = target
+    if intent in _SUBJECT_INTENTS:
+        # The checked reads (grounded.py, lookup.py) take the subject as these fields.
+        if target and target["from"] == "question":
+            plan.update({f"process_{key}": target[key] for key in ("pid", "name") if key in target})
+        if intent == "provenance" or (target and target["from"] in ("current", "refs")):
+            plan["basis"] = value.get("basis", "previous") if intent == "provenance" else "previous"
+        elif value.get("basis") == "current":
+            plan["basis"] = "current"
     if "memory_output" in value:
         if intent != "process_memory" or value["memory_output"] not in ("count", "preview"):
             raise ValueError("Invalid memory output")
@@ -157,6 +195,8 @@ def _parse_plan(value, *, combined) -> dict:
         if intent or [s["view"] for s in screens] != ["code"] or need not in (SHOW, EXPLAIN) or "compare" in value:
             raise ValueError("Code follow-up must select one code screen")
         plan["code_request"] = _parse_code_request(value["code_request"])
+        if target and "pid" in target:
+            plan["code_request"].setdefault("pid", target["pid"])
     if not combined and need == INVESTIGATE and len(screens) < 2:
         # One command has nothing to follow or combine: show it as it is.
         plan.update(need=SHOW, mode="fixed", asked=INVESTIGATE)
@@ -244,33 +284,20 @@ _AMBIGUOUS = re.compile(r"말고|빼고|제외|아닌|없는\s+쪽|비교|또는
 
 
 def _bind_request(screens, question, changes):
-    """Apply literal values the question states (a single PID) to the chosen screens.
+    """Apply the grouping the question asks for ("노드별") to a pod list.
 
-    Sentence-shaped rules that rebuilt the plan for one wording ("… 파일 흔적",
-    "… Go 객체가 잡고 있는 소켓") were removed on 12-03: the model plans by
-    meaning, and a rule that only fires for one sentence fails every other
-    way of asking."""
-    from .query_fixed import explicit_pids
-    if _AMBIGUOUS.search(question):
-        return screens, False
-    pids = explicit_pids(question)
-    pid = next(iter(pids)) if len(pids) == 1 else None
-    pid_views = [s["view"] for s in screens if "pid" in GLOBAL_FILTERS.get(s["view"], ())]
-    if "code" in pid_views and function_name(question):
-        pid_views = ["code"]  # owner of the requested function, not of auxiliary screens
+    The process a question is about comes from the model (plan.target) and is
+    checked against the run's rows (agent/subject.py), not read from the
+    question's wording (12-08: "pid 6189" and "PID 6189" took different paths)."""
     bound = []
     for original in screens:
         screen = dict(original)
-        if pid and pid_views == [screen["view"]]:
-            screen["pid"] = pid
-            if screen["view"] == "processes" and screen.get("query") == str(pid):
-                screen.pop("query")  # A copied PID is not also a process-name predicate.
         if screen["view"] == "pods" and _GROUP_BY_NODE.search(question):
             screen["group_by"] = "node"
         if screen not in bound:
             bound.append(screen)
     if bound != screens:
-        changes.append("질문에 명시한 대상과 범위를 조회에 적용")
+        changes.append("질문에 명시한 범위를 조회에 적용")
     return bound, False
 
 
@@ -340,10 +367,8 @@ def _specific_view(text: str) -> str | None:
     return next(iter(named)) if len(named) == 1 else None
 
 
-def _ground_selectors(screen: dict, question: str, text: str, changes: list[str]) -> dict:
+def _ground_selectors(screen: dict, question: str, text: str, changes: list[str], pid=None) -> dict:
     """Fill what the model left out; never replace what it chose."""
-    from .query_fixed import explicit_pids
-
     view = screen["view"]
     if view == "processes":
         # A plain process request ("종료된 curl 프로세스 있어?") parses exactly with
@@ -376,8 +401,7 @@ def _ground_selectors(screen: dict, question: str, text: str, changes: list[str]
     if view in _PORT_VIEWS:
         ports = _ports(text)
         query = screen.get("query", "")
-        pids = {str(pid) for pid in explicit_pids(question)}
-        if query.isascii() and query.isdigit() and (query in pids or query not in text):
+        if query.isascii() and query.isdigit() and (query == str(pid) or query not in text):
             screen.pop("query")
             changes.append("포트로 지정되지 않은 숫자 조건은 빼고 조회")
         if len(ports) == 1 and not screen.get("query"):
@@ -458,7 +482,6 @@ def _carried(previous) -> set:
 _POD_SCOPED_QUERY_VIEWS = ("pods", "pod", "between", "find")
 
 
-# "그 프로세스가 열고 있는 소켓": a word pointing back at the previous screen.
 _STAGE_NAMED = re.compile(r"(?<![A-Za-z0-9])(S\d{1,2}|T\s*\+\s*\d{1,4})(?![A-Za-z0-9])", re.I)
 _COMPARE_WORDS = re.compile(r"비교|달라|다른\s*점|차이|바뀌|바뀐|변화|대비|compare|diff", re.I)
 
@@ -475,18 +498,28 @@ def compared_stage(question: str, run_id: str | None) -> str | None:
     return None
 
 
-_BACK_REFERENCE = re.compile(r"(?<![가-힣A-Za-z0-9])(?:그|이|저|해당|방금|위의|앞의)(?=\s)")
+def _shown_text(agent) -> str:
+    """Everything the model read in the memo: the current subject, the previous
+    screen's rows, the displayed function and the previous receipt.
 
+    A search word or process the model took from there has a basis. This used
+    to count only when the question had a pointing word (그·이·해당), so "얘",
+    "이거" and every other way of pointing lost the value (12-08)."""
+    from .. import subject
+    from ..grounded import previous_receipt
+    from ..memo import last_code
 
-def _referenced_text(agent, question: str) -> str:
-    """Rows the question points at: #refs, and the previous screen when it says 그·이·해당.
-
-    A process or search word the model took from those rows has a basis
-    (12-04 EC2: "그 프로세스가 열고 있는 소켓" after telemetry-heart lost the process)."""
-    items = list((getattr(agent, "targets", None) or {}).get("items", ()))
-    if _BACK_REFERENCE.search(question or ""):
-        items += list(((agent.state.get("memo") or {}).get("items") or ())[:10])
-    return " ".join(str(item.get("label") or "") for item in items if isinstance(item, dict))
+    state = agent.state
+    parts = [str(item.get("label") or "") for item in (getattr(agent, "targets", None) or {}).get("items", ())
+             if isinstance(item, dict)]
+    parts += [str(item.get("label") or "") for item in ((state.get("memo") or {}).get("items") or ())
+              if isinstance(item, dict)]
+    if current := subject.current(state):
+        parts.append(subject.describe(current))
+    if code := last_code(state):
+        parts.append(str(code.get("name") or ""))
+    parts += [str(claim.get("label") or "") for claim in previous_receipt(state)]
+    return " ".join(part for part in parts if part)
 
 
 def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str | None = None) -> dict:
@@ -509,8 +542,14 @@ def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str 
     option, a port, an IP, a function name), and it adds a screen whose title
     the question names. Word lists replace the model's screen only when the
     model chose an overview (summary, nodes, pods, ...) for a question that
-    names a specific one."""
+    names a specific one.
+
+    Process names are not checked here against the question's wording: the
+    run's process rows decide whether a name exists (agent/subject.py,
+    query_fixed._process_scope). 12-08: "ioc" passed as a process name only
+    because the word was in the question."""
     question = question or ""
+    target_pid = (plan.get("target") or {}).get("pid")
     text = question.lower()
     basis_text = text + " " + (basis or "").lower()
     carried = _carried(previous)
@@ -556,25 +595,19 @@ def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str 
             screen.pop("query")
             changes.append(f"파드 이름({query})은 검색어가 아니라 파드 범위로 조회")
         query = screen.get("query")
-        comm = screen.get("comm")
-        if comm and not _literal_name(comm, basis_text):
-            screen.pop("comm")
-            changes.append(f"근거에 없는 프로세스 이름({comm})은 빼고 조회")
         # With an explicit bindings name filter, query is the separate object ID.
         moved = not screen.get("comm") and _process_in_query(view, query)
         if moved:
             # 12-03 EC2: the router put a process name into an IP or path search
             # ("sockets --ip pkt-observer"). The name names the process instead.
             screen.pop("query")
-            if "pid" in GLOBAL_FILTERS.get(view, ()) and not screen.get("process_comm"):
+            if plan.get("target"):
+                changes.append(f"검색어 {query}는 프로세스로 보고 대상 프로세스 조건으로 조회")
+            elif "pid" in GLOBAL_FILTERS.get(view, ()) and not screen.get("process_comm"):
                 screen["process_comm"] = query
                 changes.append(f"검색어 {query}는 프로세스 이름으로 보고 그 프로세스로 조회")
             else:
                 changes.append(f"이 화면의 검색어로 쓸 수 없는 값({query})은 빼고 조회")
-        process = screen.get("process_comm")
-        if process and not _query_named(process, basis_text):
-            screen.pop("process_comm")
-            changes.append(f"질문에 없는 프로세스({process})는 빼고 조회")
         namespaces = screen.get("exclude_namespace")
         if namespaces:
             excluded = [ns for ns in namespaces if _literal_name(ns, text)] if _EXCLUSION.search(text) else []
@@ -666,7 +699,7 @@ def ground(plan: dict, question: str, *, previous=(), basis: str = "", pod: str 
             changes.append(f"관련 검색어로 한 번 더 조회({view}, query={query}: {why})")
     grounded = dict(plan, screens=[])
     for screen in screens:
-        fixed = _ground_selectors(screen, question, text, changes)
+        fixed = _ground_selectors(screen, question, text, changes, pid=target_pid)
         if fixed not in grounded["screens"]:
             grounded["screens"].append(fixed)
     if grounded.get("mode") == "codeact" and len(grounded["screens"]) < 2:
@@ -683,30 +716,26 @@ def describe(screen: dict) -> str:
 
 
 def request(state: dict, matched=None, *, scope=None, explain_code=False, combined=False) -> str:
-    """The short follow-up turn: only what changed after the router answered."""
+    """The short follow-up turn: only what changed after the router answered.
+
+    The plan's fields, the screens and the intents are already in this
+    conversation ([조회 계획]); they are not repeated here (12-08: the same
+    words in two places, defined two ways)."""
     from ..memo import clean
     if scope is None:
         scope = state.get("focus") or {}
     focus = scope.get("pod_label") or scope.get("pod")
-    instructions = ("질문에 답할 조회 계획을 반환한다. 목록·원문은 show, 설명은 explain, 추가 근거를 이어 찾는 조사는 investigate. "
-                    "목적지의 전송 근거는 network_delivery, 삭제 상태의 파일 조회는 deleted_files를 intent로 표시한다."
-                    if combined else "바로 위 질문에 쓸 화면을 도구 고르기 규칙에 따라 고른다. screens와 need만 쓴다.")
-    lines = ["[도구 고르기] " + instructions,
+    lines = ["[도구 고르기] 바로 위 질문의 plan을 [조회 계획]대로 쓴다.",
              "[현재 선택] run={} pod={}".format(clean(state.get("run_id"), 40) if state.get("run_id") else "없음",
                                             clean(focus, 60) if focus else "없음")]
     if matched:
         lines.append("[이름 확인] " + ", ".join(clean(m, 80) for m in list(matched)[:3]))
-    if explain_code:
-        lines.append("[처리 의도] " + CODE_REQUEST_GUIDE)
-    elif combined:
-        lines.append("[근거 설명·조사 의도] " + GROUNDING_GUIDE)
     return "\n".join(lines)
 
 
 def pick(model, base_messages: list[dict], request_text: str, *, combined=False, explain_code=False) -> dict:
-    """Resolve a deferred plan with the full manual and confirmed scope."""
-    manual = VIEW_MANUAL if combined else VIEW_MANUAL + "\n" + PICK_RULES
-    messages = [*base_messages, {"role": "user", "content": request_text + "\n" + manual}]
+    """Resolve a deferred plan in the router's own conversation (its manual and rules included)."""
+    messages = [*base_messages, {"role": "user", "content": request_text}]
     return parse_plan(model.chat(messages, schema(combined=combined, has_code=explain_code)), combined=combined)
 
 
@@ -829,7 +858,12 @@ def _run_checked(agent, decision, plan, question):
     if intent == "process_memory":
         target = lookup.process_memory_target(agent, plan, question)
         if target:
-            return lookup.process_memory(agent, target)
+            if getattr(agent, "scoped_process_evidence", False) and target.get("needs_peer_scope"):
+                return grounded.checked({"status": "limited", "message": "현재 조회로는 특정 연결에서 오간 본문을 확인할 수 없습니다."}, None)
+            result = lookup.process_memory(agent, target)
+            if getattr(agent, "scoped_process_evidence", False) and result.get("status") != "ok":
+                return grounded.checked(result, None)
+            return result
         return grounded.checked({"status": "clarification", "message": "통신을 확인할 프로세스의 이름, 파드 또는 PID를 지정해 주세요."}, None)
 
     allowed = grounded.INCIDENT_VIEWS if intent == "incident_assessment" else {"indicators"}
@@ -881,15 +915,17 @@ def run(agent, decision):
         elif decision.action != "explain_code":
             if "code_request" in plan:
                 raise ValueError("Code follow-up action required")
-            if plan.get("intent") == "deleted_files" and not any(s["view"] == "files" for s in plan["screens"]):
-                plan.pop("intent")  # 12-03 EC2: intent=deleted_files next to an activities-only plan
-            memo_last = (agent.state.get("memo") or {}).get("last") or {}
-            referenced = _referenced_text(agent, question)
-            named_pod = ((getattr(agent, "targets", None) or {}).get("pod") or {}).get("label")
-            plan = ground(plan, question, previous=memo_last.get("screens") or (), basis=referenced,
-                          pod=named_pod or agent.state.get("focus", {}).get("pod_label"))
+            if intent == "deleted_files" and not any(s["view"] == "files" for s in plan["screens"]):
+                # Deleted files are rows of the files screen (activities has no
+                # delete verb); the app reads it for this intent (12-08).
+                plan["screens"] = [*plan["screens"], {"view": "files"}][-MAX_SCREENS:]
+            if plan["screens"]:
+                memo_last = (agent.state.get("memo") or {}).get("last") or {}
+                named_pod = ((getattr(agent, "targets", None) or {}).get("pod") or {}).get("label")
+                plan = ground(plan, question, previous=memo_last.get("screens") or (), basis=_shown_text(agent),
+                              pod=named_pod or agent.state.get("focus", {}).get("pod_label"))
             changes = plan.get("adjusted", [])
-            plan["screens"], grounded_read = _bind_request(plan["screens"], question, changes)
+            plan["screens"], _ = _bind_request(plan["screens"], question, changes)
             if plan.get("intent") == "deleted_files":
                 for screen in plan["screens"]:
                     if screen["view"] == "files" and "unlinked" not in screen.get("option", ()):
@@ -897,12 +933,6 @@ def run(agent, decision):
                         changes.append("삭제 상태를 확인하도록 파일 조회에 링크 해제 조건을 적용")
             if changes:
                 plan["adjusted"] = changes
-            if grounded_read:
-                plan["grounded_read"] = True
-                if plan["need"] == INVESTIGATE:
-                    # Literal requests with every necessary predicate bound are
-                    # answered by those reads. An explicit explanation still uses the model.
-                    plan.update(need=SHOW, mode="fixed")
     except (ValueError, TypeError, KeyError):
         agent.query_plan = {"screens": [], "invalid": True}
         if decision.action == "explain_code":
@@ -910,6 +940,13 @@ def run(agent, decision):
                     "message": "의사코드에서 확인할 줄이나 동작을 다시 지정해 주세요."}
         return {"status": "clarification", "message": "조회할 화면을 정하지 못했습니다. 확인할 대상이나 결과를 지정해 주세요."}
     agent.query_plan = plan
+    if agent.state.get("run_id") and decision.action != "explain_code":
+        # The process the model says the question is about, checked against
+        # this run's rows and applied to every screen that can take it.
+        from .. import subject
+        early = subject.resolve(agent, plan)
+        if early is not None:
+            return early
     if intent in _CHECKED_INTENTS or intent == "process_memory":
         return _run_checked(agent, decision, plan, question)
     if not agent.state["run_id"]:
@@ -927,12 +964,17 @@ def run(agent, decision):
             return query_answer.respond(agent, plan, result)
         return result
     screens = plan["screens"]
+    if plan.get("intent") == "network_delivery":
+        # The app writes the delivery conclusion from the four checks; the
+        # model explains it only when the question asks for an explanation.
+        if plan["need"] != SHOW:
+            plan.update(need=EXPLAIN, mode="evidence")
+        _record(agent, decision, "evidence", screens[0]["view"] if screens else NO_VIEW, {})
+        result = lookup.network_delivery(agent, question, screens=screens,
+                                         pid=(plan.get("target") or {}).get("pid"))
+        return _answer_evidence(agent, decision, plan, result)
     if screens:
         chosen = {screen["view"] for screen in screens}
-        pids = query_fixed.explicit_pids(question)
-        pid_bound = any("pid" in GLOBAL_FILTERS.get(view, ()) for view in chosen)
-        if pids and pid_bound and (len(pids) > 1 or re.search(r"말고|빼고|제외", question)):
-            return {"status": "clarification", "message": "어떤 PID를 조회할지 하나 지정해 주세요."}
         if chosen <= {"summary", "nodes", "pods", "coverage", "diagnostics", "inputs"} and re.search(
                 r"수집\s*범위|커버리지|coverage|빠진\s*(?:노드|파드)|메모리를\s*어디까지", question, re.I):
             _record(agent, decision, "fixed", "summary", {})
@@ -943,14 +985,6 @@ def run(agent, decision):
         if plan.get("compare"):
             _record(agent, decision, "fixed", screens[0]["view"], {})
             return lookup.compare_runs(agent, plan["compare"], screens[0])
-        if plan.get("intent") == "network_delivery":
-            # The app writes the delivery conclusion from the four checks; the
-            # model explains it only when the question asks for an explanation.
-            if plan["need"] != SHOW:
-                plan.update(need=EXPLAIN, mode="evidence")
-            _record(agent, decision, "evidence", screens[0]["view"], {})
-            result = lookup.network_delivery(agent, question, screens=screens)
-            return _answer_evidence(agent, decision, plan, result)
     first = screens[0]
     _record(agent, decision, plan["mode"], first["view"],
             {key: first[key] for key in query_fixed.FIXED_SELECTORS if first.get(key)})

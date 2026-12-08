@@ -168,6 +168,11 @@ class RoutedConditionTests(unittest.TestCase):
                     {"uid": "uid-1", "label": "app/edge-worker-555", "state": "target", "dumps": 2}]}
             view = args["view"]
             data = []
+            if view == "processes" and "pid" in args:
+                # One process per PID in this capture (agent/subject.py checks the model's PID).
+                data = [{"host_pid": args["pid"], "node_id": "node-a", "process_key": f"{args['pid']}:1",
+                         "comm": "edge-worker", "pod_uid": "uid-1", "pod_name": "edge-worker-555",
+                         "pod_namespace": "app"}]
             if view == "code":
                 data = {"unit": {"unit_id": "u1", "name": "main.run", "host_pid": 72, "node_id": "node-a"},
                         "pseudocode": [{"line": 1, "text": "x = 1"}]}
@@ -177,10 +182,10 @@ class RoutedConditionTests(unittest.TestCase):
                 "id": f"E-{evidence_key}", "view": view, "run_id": args["run_id"], "selector": selector,
                 "data": data, "digest": {"total": int(bool(data))}}}
 
-    def ask(self, question, *screens, mentions=None, need="show"):
+    def ask(self, question, *screens, mentions=None, need="show", target=None):
         service = self.Service()
-        model = FakeModel([route(view="none", mentions=mentions or {}),
-                           json.dumps({"screens": screens, "need": need})])
+        plan = {"screens": screens, "need": need, **({"target": target} if target else {})}
+        model = FakeModel([route(view="none", mentions=mentions or {}), json.dumps(plan)])
         agent = InvestigationAgent(service, model_client=model)
         agent.handle("/use drive-1")
         result = agent.handle(question)
@@ -197,21 +202,26 @@ class RoutedConditionTests(unittest.TestCase):
         self.assertEqual((calls[0][1]["view"], calls[0][1].get("section")), ("pod", "tree"))  # the model's screen
 
     def test_wrong_function_pid_does_not_become_follow_up_context(self):
-        agent, result, calls = self.ask("edge-worker 파드의 PID 73에서 복원한 main.run 의사코드를 보여 줘.", {"view": "code"})
-        self.assertEqual(calls[0][1]["pid"], 73)
-        self.assertEqual(len(calls), 1)
+        agent, result, calls = self.ask("edge-worker 파드의 PID 73에서 복원한 main.run 의사코드를 보여 줘.", {"view": "code"},
+                                        target={"from": "question", "pid": 73})
+        lookup, code = calls
+        self.assertEqual((lookup[1]["view"], lookup[1]["pid"]), ("processes", 73))
+        self.assertEqual((code[1]["view"], code[1]["pid"], code[1]["node"]), ("code", 73, "node-a"))
         self.assertEqual(result.get("answer_state"), "mismatch")
         self.assertNotIn("함수 main.run", result["message"])
         self.assertIsNone(getattr(agent, "_code_followup", None))
 
-    def test_excluded_pid_is_not_rebound_after_screen_selection(self):
-        _, result, calls = self.ask("PID 73 말고 다른 프로세스의 main.run 의사코드를 보여 줘.", {"view": "code"})
-        self.assertEqual(result["status"], "clarification")
-        self.assertEqual(calls, [])
+    def test_a_pid_in_the_wording_is_not_bound_without_the_model(self):
+        # 12-08: the model decides what the question is about. "PID 73 말고" with a
+        # plan that names no process reads no PID out of the sentence.
+        _, _, calls = self.ask("PID 73 말고 다른 프로세스의 main.run 의사코드를 보여 줘.", {"view": "code"})
+        self.assertTrue(calls)
+        self.assertTrue(all("pid" not in args for _, args in calls))
 
     def test_possessive_pod_reference_keeps_the_previously_confirmed_scope(self):
         service = self.Service()
-        model = FakeModel([route(view="none"), json.dumps({"screens": [{"view": "code"}], "need": "show"})])
+        model = FakeModel([route(view="none"), json.dumps({"target": {"from": "question", "pid": 72},
+                                                           "screens": [{"view": "code"}], "need": "show"})])
         agent = InvestigationAgent(service, model_client=model)
         agent.handle("/use drive-1")
         from agent.memo import remember_pod
@@ -220,6 +230,10 @@ class RoutedConditionTests(unittest.TestCase):
         code_args = next(args for name, args in service.calls if name == "get_result")
         self.assertEqual(result["status"], "ok")
         self.assertEqual((code_args["pid"], code_args["pod"]), (72, "uid-1"))
+        # The function's owner is now the current subject for "얘"/"이거" next time.
+        self.assertEqual(agent.state["memo"]["subject"]["pid"], 72)
+        self.assertIn("[현재 조사 대상] 프로세스 edge-worker · PID 72 · 노드 node-a",
+                      __import__("agent.memo", fromlist=["build"]).build(agent.state))
         self.assertEqual(len(model.messages), 2)
 
     def test_network_conclusion_precedes_artifacts_without_an_extra_model_call(self):

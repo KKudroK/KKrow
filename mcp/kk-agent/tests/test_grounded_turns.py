@@ -5,7 +5,8 @@ from unittest.mock import Mock, patch
 
 from agent import InvestigationAgent
 from agent.cells.query import parse_plan
-from agent.grounded import observations, purpose_sources
+from agent.grounded import explain_previous, observations, purpose_sources
+from agent.query_answer import respond_checked
 
 
 RUN = "sample-s3"
@@ -72,6 +73,45 @@ class GroundedTurnsTests(unittest.TestCase):
         self.assertEqual(claims[-1]["path"], "/0")
         self.assertNotIn("outside", str(sources))
         self.assertEqual(self.service.call.call_count, 2)
+
+    def test_role_group_uses_only_exact_owners_and_reuses_its_evidence_on_followup(self):
+        self.agent.scoped_process_evidence = True
+        self.agent.state["question"] = "worker-very-long은 무슨 작업을 해?"
+        members = [PROCESS, {**PROCESS, "node_id": "b"},
+                   {**PROCESS, "node_id": "c", "exe_path": "/tmp/unrelated"}]
+        owners = [{"node_id": node, "process_key": "42:100"} for node in ("a", "b")]
+        data = {"owners": 2, "code_calls": [{"caller": "main.main", "callee": "job.run", "owners": 2}],
+                "sockets": [{"protocol": "tcp", "state": "ESTABLISHED", "count": 2,
+                             "sent_owners": 2, "received_owners": 1}]}
+        behavior = result("process_behavior", data, ACTIVITY_EID)
+        behavior["evidence"]["selector"] = {"owners": owners}
+        self.service.call.side_effect = [{**result("processes", members), "complete": True}, behavior]
+        chosen = plan("process_purpose", ["activities", "code"], process_name="worker-very-long", basis="current")
+        source, claims = purpose_sources(self.agent, chosen)
+
+        self.service.call.assert_called_with("process_behavior", {"run_id": RUN, "owners": owners})
+        self.assertEqual([claim["view"] for claim in claims[:2]], ["code", "sockets"])
+        self.assertEqual(claims[0]["process_key"], "")
+        self.model.chat.return_value = json.dumps({"claims": ["C3"], "explanation": ""})
+        reply = respond_checked(self.agent, chosen, source, claims)
+        self.assertIn("main.main → job.run", reply["checked_lead"])
+        self.assertIn("ESTABLISHED", reply["checked_lead"])
+        self.agent._finish(self.agent.state["question"], reply)
+        self.service.call.reset_mock()
+
+        followup = explain_previous(self.agent, plan("provenance", basis="previous", process_name="worker-very-long"))
+        self.assertIn(ACTIVITY_EID, followup["evidence_ids"])
+        self.assertIn("main.main → job.run", followup["message"])
+        self.service.call.assert_not_called()
+
+    def test_role_group_does_not_read_a_partial_owner_list(self):
+        self.agent.scoped_process_evidence = True
+        self.agent.state["question"] = "worker-very-long은 무슨 작업을 해?"
+        self.service.call.return_value = {**result("processes", [PROCESS], total=20), "complete": False}
+        reply, claims = purpose_sources(self.agent, plan("process_purpose", ["code"], process_name="worker-very-long"))
+        self.assertEqual(reply["status"], "clarification")
+        self.assertFalse(claims)
+        self.service.call.assert_called_once()
 
     def test_numbered_provenance_binds_the_row_not_just_the_evidence_envelope(self):
         rows = [{"remote_endpoint": "10.1.2.3:8080", "protocol": "http"},

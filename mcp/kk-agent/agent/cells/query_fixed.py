@@ -9,7 +9,7 @@ from ..manual import SELECTORS
 from ..resolve import pod_scope
 from ..router import VIEWS, RouteDecision, safe_text
 
-FIXED_SELECTORS = (*SELECTORS, "process_comm", "pid", "where", "group_by")
+FIXED_SELECTORS = (*SELECTORS, "process_comm", "pid", "node", "where", "group_by")
 _COUNTABLE_VIEWS = frozenset({"activities", "between", "conntrack", "drift", "files", "open-files",
                              "processes", "sessions", "sockets", "timeline"})
 _PID_END = r"(?=$|[\s`?!,)]|\.(?![0-9])|(?:에서|으로|에게|부터|까지|번|의|와|과|을|를|이|가|은|는|도|만)(?=$|[\s?!.,)]))"
@@ -128,7 +128,11 @@ def _code_row_matches(row, args):
 
 
 def _process_scope(agent, args, process_comm=None, *, infer_pid=True):
-    """Use an explicit PID, or resolve a named owner to one observed process."""
+    """Use an explicit PID, or resolve a named owner to one observed process.
+
+    infer_pid reads a labelled PID from the question's text. Only the offline
+    path (no model) does that; with a model the plan's target carries the PID
+    (agent/subject.py) and every caller passes infer_pid=False."""
     view = args["view"]
     if "pid" not in GLOBAL_FILTERS.get(view, ()):
         return None
@@ -162,6 +166,9 @@ def _process_scope(agent, args, process_comm=None, *, infer_pid=True):
         if type(pid) is int and pid > 0 and (node is None or isinstance(node, str)):
             identities.add((node, pid))
     matched = match.get("matched")
+    if not identities and type(matched) is int and matched <= len(rows) and match.get("complete") is not False:
+        return {"status": "clarification",
+                "message": f"이 run에서 '{safe_text(process_name)}' 프로세스를 찾지 못했습니다. 이름을 확인하거나 PID를 알려 주세요."}
     if len(identities) != 1 or type(matched) is not int or matched > len(rows) or match.get("complete") is False:
         candidates = ", ".join(f"{safe_text(node or '노드 미확인')} PID {pid}"
                                for node, pid in sorted(identities, key=lambda pair: (pair[0] or "", pair[1]))[:6])
@@ -198,6 +205,8 @@ def run(agent, decision, *, run_id=None, whole_run=False, infer_pid=True, answer
             args[key] = value
     if "pid" in decision.filters and "pid" in GLOBAL_FILTERS.get(decision.view, ()):
         args["pid"] = decision.filters["pid"]
+    if isinstance(decision.filters.get("node"), str) and "node" in GLOBAL_FILTERS.get(decision.view, ()):
+        args["node"] = decision.filters["node"]  # the one process's node (agent/subject.py)
     pod, scope = pod_scope(agent, decision.view, run_id=run_id, options=args.get("option", ()), whole_run=whole_run)
     if pod:
         args["pod"] = pod

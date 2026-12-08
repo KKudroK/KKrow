@@ -58,9 +58,13 @@ class Config:
             for b in roots[i + 1:]:
                 if a.is_relative_to(b) or b.is_relative_to(a):
                     raise ValueError("Dump, run, report and state directories must not overlap")
-        model = dict(name="gpt-oss:20b",host="http://127.0.0.1:11434",temperature=0,num_ctx=8192,confidence_threshold=0.6,
-                     model_answer=True)
+        # GPU profile (g6e: L40S 48 GB): the model thinks before it answers
+        # (reasoning), and the thinking needs room next to the router prompt.
+        model = dict(name="gpt-oss:20b",host="http://127.0.0.1:11434",temperature=0,num_ctx=16384,confidence_threshold=0.6,
+                     model_answer=True,reasoning="medium")
         model.update(raw.get("model", {}))
+        if model["reasoning"] not in ("off", "low", "medium", "high"):
+            raise ValueError("model.reasoning must be off, low, medium or high")
         if model.get("placement", "local") not in ("local", "remote"):
             raise ValueError("model.placement must be local or remote")
         host = urlsplit(model["host"])

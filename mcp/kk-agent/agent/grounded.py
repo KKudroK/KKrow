@@ -12,6 +12,8 @@ PURPOSE_VIEWS = ("processes", "sessions", "activities", "indicators")
 _EVIDENCE_ID = re.compile(r"E-[a-f0-9]{16}")
 _MAX_RECEIPT = 6
 _MAX_CLAIMS = 24
+_PROCESS_IDENTITY_FIELDS = ["host_pid", "node_id", "process_key", "comm", "exe_path", "parent_comm", "ppid",
+                            "pod_uid", "pod_name", "lifecycle"]
 _SCOPES = {"private": "사설", "public": "공인", "loopback": "루프백", "link_local": "링크 로컬", "other": "기타"}
 _VIEW_FIELDS = {
     "activities": (("verb", "행위"), ("certainty", "확실성"), ("temporal_state", "상태"), ("object_label", "대상")),
@@ -39,7 +41,7 @@ def _text(value, limit=95):
     return " ".join(safe_evidence(str(value)).split())[:limit]
 
 
-def observations(result, run_id):
+def observations(result, run_id, *, row_limit=8):
     """Project exact loaded rows, with original JSON pointers and no generated assertions."""
     if not run_id or result.get("status") not in {"ok", "limited"}:
         return []
@@ -58,7 +60,7 @@ def observations(result, run_id):
         digest = envelope.get("digest") or {}
         single_result = (isinstance(digest, dict) and type(digest.get("total")) is int and digest["total"] == 1
                          and (digest.get("partial") is not True or digest.get("known_total") is True))
-        for index, row in enumerate(data[:8] if isinstance(data, list) else []):
+        for index, row in enumerate(data[:row_limit] if isinstance(data, list) else []):
             if not isinstance(row, dict):
                 continue
             projected = []
@@ -173,55 +175,153 @@ def explain_previous(agent, plan):
     return checked({"status": "ok", "message": render_claims(claims)}, lead, claims)
 
 
+def _behavior_claims(envelope, reference, name):
+    """Summarize separate evidence types without claiming a code path executed."""
+    data = envelope["data"]
+    result = []
+    calls_by_caller = {}
+    for row in data.get("code_calls") or []:
+        caller, callee = _text(row["caller"], 100), _text(row["callee"], 100)
+        if caller and callee:
+            scope = f" ({row['owners']}/{data['owners']}개 프로세스)" if row["owners"] < data["owners"] else ""
+            calls_by_caller.setdefault(caller, []).append(callee + scope)
+    if calls_by_caller:
+        details = [f"{caller} → {', '.join(callees)}" for caller, callees in calls_by_caller.items()]
+        result.append({**reference, "view": "code", "evidence_id": envelope["id"], "path": "/code_calls",
+                       "comm": name or reference["comm"], "label": "복원 코드의 직접 호출 중 일부 · " + " / ".join(details)})
+    for key, view, title, limit in (("sockets", "sockets", "소유 소켓에서 관측", 4),
+                                     ("activities", "activities", "프로세스별 행위 기록", 4)):
+        details = []
+        for row in (data.get(key) or [])[:limit]:
+            if key == "sockets":
+                detail = (f"{_text(row['protocol'])} {_text(row['state'])} {row['count']}개"
+                          f" · 송신량 양수 {row['sent_owners']}개 프로세스 · 수신량 양수 {row['received_owners']}개 프로세스")
+            else:
+                detail = (f"{_text(row['verb'])} {row['count']}건 · {_text(row['certainty'])}"
+                          f" · {_text(row['temporal_state'])} · 출처 {_text(row['basis'])}")
+            details.append(detail)
+        if details:
+            result.append({**reference, "view": view, "evidence_id": envelope["id"], "path": "/" + key,
+                           "comm": name or reference["comm"], "label": title + " 중 일부 · " + " / ".join(details)})
+    return result
+
+
+def _read_purpose_behavior(agent, result, claims, name, *, unique):
+    from .resolve import pod_scope
+
+    owners = sorted({(claim["node"], claim["process_key"]) for claim in claims
+                     if claim["node"] and claim["process_key"]})
+    pod, _ = pod_scope(agent, "processes")
+    if (len(owners) != len(claims) or not owners or (unique and len(owners) != 1)
+            or (pod and any(claim["pod_uid"] != pod for claim in claims))):
+        return {**result, "status": "limited"}, claims
+    arguments = [{"node_id": node, "process_key": key} for node, key in owners]
+    run_id = agent.state["run_id"]
+    found = agent.call("process_behavior", {"run_id": run_id, "owners": arguments})
+    evidence = found.get("evidence") or {}
+    if (found.get("status") != "ok" or evidence.get("run_id") != run_id
+            or evidence.get("view") != "process_behavior" or evidence.get("truncated")
+            or (evidence.get("selector") or {}).get("owners") != arguments
+            or not _EVIDENCE_ID.fullmatch(str(evidence.get("id") or ""))
+            or not isinstance(data := evidence.get("data"), dict) or data.get("owners") != len(owners)):
+        return {**result, "status": "limited"}, claims
+    # A group receipt names only its common scope. It must not inherit one
+    # member's node, PID, or process key and masquerade as a single owner.
+    reference = {key: value if len({row[key] for row in claims}) == 1 else ""
+                 for key, value in claims[0].items() if key not in {"label", "path"}}
+    if len(owners) != 1:
+        reference.update(node="", pid=None, process_key="", single_result=False)
+    summary = _behavior_claims(evidence, reference, name)
+    current = result.get("evidence")
+    return {**result, "evidence": [*([current] if current else []), evidence],
+            "purpose_behavior": bool(summary)}, [*summary, *claims]
+
+
 def purpose_sources(agent, plan):
-    """Read the subject before any behavioral screens, without widening an ambiguous PID."""
+    """Read the subject before any behavioral screens, without widening an ambiguous PID.
+
+    The subject is the plan's: one exact process (node, PID and key, resolved
+    from the memo's current subject or a #ref), a PID, or a name. None of them
+    is checked against the question's wording (12-08: "pid 6189" fetched the
+    right row and then dropped it, because a copied "6189" was also used as a
+    name). A PID names one process; a name is a condition only without one."""
     from .cells.lookup import comm_prefix
-    from .cells.query_fixed import explicit_pids, run as fixed_read
-    from .resolve import pod_scope, said_in
+    from .cells.query_fixed import run as fixed_read
+    from .resolve import pod_scope
     from .router import RouteDecision
+    from mcp_server.session_fragments import MAX_OWNERS
 
     run_id = agent.state["run_id"]
-    question = agent.state["question"]
     name = plan.get("process_name")
     pid = plan.get("process_pid")
+    node, key = plan.get("process_node"), plan.get("process_key")
     result = {"status": "ok"}
-    prior = plan.get("basis") == "previous" or bool(agent.targets.get("items"))
-    explicit = explicit_pids(question)
-    if len(explicit) > 1 or pid is not None and (explicit and pid not in explicit or not explicit and not prior):
-        return checked({"status": "clarification", "message": "확인할 프로세스 PID와 필요하면 노드를 지정해 주세요."}, None), []
-    pid = pid or next(iter(explicit), None)
-    if prior:
+    collect_group = getattr(agent, "scoped_process_evidence", False)
+    exact = bool(pid and node and key)
+    prior = not exact and (plan.get("basis") == "previous" or (
+        bool(agent.targets.get("items")) and (not collect_group or plan.get("basis") != "current")))
+    if exact:
+        result = agent.call("find_rows", {"run_id": run_id, "view": "processes", "pid": pid, "node": node,
+                                          "where": {"process_key": {"op": "eq", "value": key}},
+                                          "fields": _PROCESS_IDENTITY_FIELDS, "limit": 2})
+        claims = [claim for claim in observations(result, run_id)
+                  if claim["node"] == node and claim["process_key"] == key and claim["pid"] == pid]
+        owner = (node, pid, key) if claims else None
+    elif prior:
         claims = subject_claims(agent, {**plan, "process_pid": pid})
         claims = [claim for claim in claims if claim["view"] == "processes"]
         exact_reference = bool(agent.targets.get("items"))
         owner = identity(claims) if exact_reference or any(claim["single_result"] for claim in claims) else None
-    elif name and not said_in(name, question):
-        claims, owner = [], None
     else:
         select = next((screen for screen in plan["screens"] if screen["view"] == "processes"), {})
         name = name or select.get("process_comm") or select.get("query")
         if not pid and not name:
             claims, owner = [], None
         else:
-            filters = {"pid": pid} if pid else {}
-            if name and str(name) != str(pid) and said_in(name, question):
-                filters["query"] = comm_prefix(name)
-            if not filters:
-                return checked({"status": "clarification", "message": "어느 프로세스를 볼까요? 이름, PID 또는 화면 번호를 지정해 주세요."}, None), []
-            result = fixed_read(agent, RouteDecision("query", view="processes", filters=filters), infer_pid=False)
-            claims = observations(result, run_id)
-            if name:
+            filters = {"pid": pid} if pid else {"query": comm_prefix(name)}
+            if collect_group:
+                pod, scope = pod_scope(agent, "processes")
+                if pod:
+                    filters["pod"] = pod
+                result = agent.call("find_rows", {"run_id": run_id, "view": "processes", "limit": MAX_OWNERS + 1,
+                                                  "fields": _PROCESS_IDENTITY_FIELDS, **filters})
+                envelope = result.get("evidence")
+                if isinstance(envelope, dict) and scope:
+                    envelope["scope"] = scope
+            else:
+                result = fixed_read(agent, RouteDecision("query", view="processes", filters=filters), infer_pid=False)
+            claims = observations(result, run_id, row_limit=MAX_OWNERS if collect_group else 8)
+            if name and not pid:
                 claims = [claim for claim in claims if _matches_name(claim, name)]
             owner = identity(claims) if any(claim["single_result"] for claim in claims) else None
     if not claims:
         return checked({**result, "status": "clarification", "message": "해당 범위의 프로세스 근거를 확인하지 못했습니다. 이름, 파드 또는 PID를 지정해 주세요."}, None), []
     if pid is not None and owner is None:
         return checked({**result, "status": "clarification", "message": "해당 PID의 프로세스를 하나로 확인하지 못했습니다. 파드 또는 노드를 지정해 주세요."}, None), []
+    if owner and isinstance(agent.targets, dict):
+        row = next((claim for claim in claims if claim["view"] == "processes"), claims[0])
+        agent.targets["subject"] = {key: value for key, value in {
+            "run_id": run_id, "node": owner[0], "pid": owner[1], "process_key": owner[2],
+            "name": row.get("comm") or None, "pod": row.get("pod") or None}.items() if value}
+
+    if collect_group:
+        if not prior:
+            envelope = result.get("evidence") or {}
+            digest = envelope.get("digest") or {}
+            rows = envelope.get("data")
+            if (result.get("complete") is not True or not isinstance(rows, list) or len(rows) > MAX_OWNERS
+                    or digest.get("total") != len(rows) or envelope.get("truncated")):
+                return checked({**result, "status": "clarification",
+                                "message": "일치한 프로세스 전체를 확인하지 못했습니다. 파드나 PID로 좁혀 주세요."}, None), []
+        return _read_purpose_behavior(agent, result, claims, name, unique=prior or pid is not None)
 
     envelopes = [result["evidence"]] if "evidence" in result else []
     if owner:
         node, host_pid, process_key = owner
-        for view in dict.fromkeys(screen["view"] for screen in plan["screens"]):
+        # The behavior screens the plan names, or all of them: the app reads
+        # what a role question needs when the plan leaves screens empty.
+        views = [screen["view"] for screen in plan["screens"]] or list(PURPOSE_VIEWS[1:])
+        for view in dict.fromkeys(views):
             if view not in PURPOSE_VIEWS[1:]:
                 continue
             pod, scope = pod_scope(agent, view)

@@ -113,9 +113,12 @@ def _previous_process(agent, run_id):
 
 
 def process_memory_target(agent, plan, question):
-    """Bind a planned fragment read to a literal subject or a same-run anchor."""
-    from .query import _AMBIGUOUS, _literal_name, _ports
-    from .query_fixed import explicit_pids
+    """Bind a planned fragment read to the plan's process, or to the previous one.
+
+    The process comes from the plan (target → process_pid / process_name, or the
+    resolved subject's node and key); it is not read again from the question's
+    wording (12-08). The fragment reader checks it against the run's rows."""
+    from .query import _ports
 
     if plan.get("intent") != "process_memory":
         return None
@@ -124,25 +127,25 @@ def process_memory_target(agent, plan, question):
     if (any(_ip_value(match[1]) for match in _IP_TOKEN.finditer(question)) or _ports(question)
             or _MEMORY_PEER_SCOPE.search(question)):
         return {**target, "needs_peer_scope": True}
-    pids = explicit_pids(question)
-    if len(pids) > 1 or _AMBIGUOUS.search(question):
-        return target
-    if pid := plan.get("process_pid"):
-        if pids and pid not in pids:
-            return target
-        if pids or re.search(rf"(?<![\w.:/]){pid}(?![0-9.:/])", question):
-            target["pid"] = pid
-    elif pids:
-        target["pid"] = next(iter(pids))
+    pid, node, key = plan.get("process_pid"), plan.get("process_node"), plan.get("process_key")
+    if pid and node and key:
+        return {**target, "node": node, "pid": pid, "process_key": key}
+    if pid:
+        target["pid"] = pid
     names = {name for name in [plan.get("process_name"), *(screen.get("process_comm") for screen in plan["screens"])]
-             if name and _literal_name(name, question.lower())}
+             if name}
     if len(names) > 1:
         return {"run_id": run_id, "preview": target["preview"]}
-    if names:
+    if names and not pid:
         target["process_name"] = names.pop()
     if "pid" in target or "process_name" in target:
         return target
     if plan.get("basis") == "previous":
+        if getattr(agent, "scoped_process_evidence", False) and (agent.targets or {}).get("items"):
+            if identity := _previous_process(agent, run_id):
+                node, pid, key = identity
+                return {**target, "node": node, "pid": pid, "process_key": key}
+            return target
         if previous := memo.last_process_memory(agent.state):
             return {**previous, **target}
         if identity := _previous_process(agent, run_id):
@@ -287,10 +290,12 @@ def _source_pod(text):
     return origin[1] if origin else None, explicit
 
 
-def network_delivery(agent, question, *, screens=()):
-    """Resolve a scoped destination and inspect separate connection and delivery evidence."""
+def network_delivery(agent, question, *, screens=(), pid=None):
+    """Resolve a scoped destination and inspect separate connection and delivery evidence.
+
+    pid: the process the plan's target names; this check is scoped by the
+    destination and the source pod, not by one process."""
     from .query import _ports
-    from .query_fixed import explicit_pids
 
     run_id = agent.state["run_id"]
     if not run_id:
@@ -298,7 +303,7 @@ def network_delivery(agent, question, *, screens=()):
     clarification = {"status": "clarification", "message": "조회할 전송 대상 IP를 하나 지정해 주세요."}
     if _ENDPOINT_EXCLUSION.search(question) or (screens and not any(s.get("view") in _NETWORK_VIEWS for s in screens)):
         return clarification
-    if _ports(question) or explicit_pids(question):
+    if _ports(question) or pid is not None:
         return {"status": "clarification",
                 "message": "전송 근거는 목적지 IP와 출발 파드 범위로 확인할 수 있습니다. 이 범위로 조회할까요?"}
 
@@ -477,8 +482,9 @@ def compare_runs(agent, alias, screen):
     prior = candidates[0]
     filters = {key: value for key, value in screen.items() if key != "view"}
     decision = RouteDecision("query", view=screen["view"], filters=filters)
-    a = query_fixed.run(agent, decision, run_id=prior, whole_run=True, answer_role="view")
-    b = query_fixed.run(agent, decision, run_id=current, whole_run=True, answer_role="view")
+    # The same selectors on both runs; a PID belongs to one capture, so none is read from the question.
+    a = query_fixed.run(agent, decision, run_id=prior, whole_run=True, infer_pid=False, answer_role="view")
+    b = query_fixed.run(agent, decision, run_id=current, whole_run=True, infer_pid=False, answer_role="view")
     notes = [f"비교 기준 {safe_text(prior)} → 현재 {safe_text(current)}"]
     checks = [check for result in (a, b) for check in result.get("answer_checks", [])]
     if (len(checks) == 2 and checks[0]["selector"] == checks[1]["selector"]

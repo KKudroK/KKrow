@@ -33,7 +33,8 @@ _TOOL_STEPS = {"list_dumps": "덤프 목록 읽는 중", "list_runs": "분석 �
                "check_case": "입력 파일 검사 중 (kkrow)", "start_analysis": "분석 시작 요청 중", "get_status": "분석 상태 읽는 중",
                "list_pods": "파드 목록 확인 중 (kkrow)", "get_audit": "감사 기록 읽는 중", "cleanup": "정리 후보 확인 중",
                "extract_iocs": "공개 지표 추리는 중", "lookup_iocs": "저장된 IoC 평판 조회 승인 준비 중", "get_evidence": "저장된 근거 읽는 중",
-               "build_report": "보고서 만드는 중", "list_reports": "보고서 목록 읽는 중"}
+               "build_report": "보고서 만드는 중", "list_reports": "보고서 목록 읽는 중",
+               "process_behavior": "프로세스 소유자별 역할 근거 읽는 중"}
 
 
 def _local_roots(service):
@@ -61,10 +62,11 @@ def _tool_step(name, args):
 
 
 class InvestigationAgent:
-    def __init__(self, service, *, offline=False, model_client=None):
+    def __init__(self, service, *, offline=False, model_client=None, scoped_process_evidence=False):
         self.service = service
         set_local_roots(_local_roots(service))
         self.offline = offline
+        self.scoped_process_evidence = scoped_process_evidence and not offline
         self.model = model_client if model_client is not None else None if offline else OllamaClient(service.config.model)
         self.router = Router(self.model, offline=offline)
         self.answer = AnswerNode(self)
@@ -485,6 +487,8 @@ class InvestigationAgent:
         # The router's next view of this turn: identity fields only, never
         # tool payloads or model prose (see memo.py).
         memo.note_result(self.state, result)
+        from . import subject
+        subject.remember(self.state, subject.from_turn(self, result))
         memo.update(self.state, question, self._decision, result, message, result.get("answer_node"),
                     same_turn=same_turn, screens=(self.query_plan or {}).get("screens"))
         self._record_turn(question, result)

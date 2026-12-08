@@ -198,7 +198,7 @@ class AgentTests(unittest.TestCase):
             client.opener.open.return_value.__enter__.return_value = response
             self.assertEqual(client.chat([], {"type": "object"}), "{}")
             sent = json.loads(client.opener.open.call_args.args[0].data)
-            self.assertFalse(sent["think"])
+            self.assertTrue(sent["think"])  # [model] reasoning defaults to medium (12-08)
             self.assertFalse(sent["stream"])
             self.assertEqual(sent["format"], {"type": "object"})
 
@@ -220,7 +220,7 @@ class AgentTests(unittest.TestCase):
         code = "#" + "x" * 3990
         responses = [json.dumps({"route": "query", "plan": {"screens": [{"view": "processes"}, {"view": "drift"}],
                                                                    "need": "investigate"}}),
-                     json.dumps({"kind": "codeact", "text": "", "facts": [], "counts": [], "lookup": None})]
+                     json.dumps({"kind": "codeact", "lookup": None})]
         responses.extend(json.dumps({"kind": "code", "code": code, "answer": ""}) for _ in range(8))
         model = FakeModel(responses)
         call = self.service.call
