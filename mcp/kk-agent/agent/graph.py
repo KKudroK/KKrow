@@ -249,7 +249,7 @@ class InvestigationAgent:
         command = parts[0]
         value = parts[1] if len(parts) == 2 else ""
         if command in ("/help", "/?"):
-            return {"status": "ok", "message": "/case NAME_OR_PATH · /use RUN_ID_OR_PATH · /pod NAME (/pod 만 쓰면 선택 해제) · /list · /status · /clear · /quit"}
+            return {"status": "ok", "message": "/case NAME_OR_PATH · /use RUN_ID_OR_PATH · /pod NAME (/pod 만 쓰면 선택 해제) · /list · /status · /trace · /clear · /quit"}
         if command == "/list":
             try:
                 cases = [safe_text(str(item["case_id"])) for item in (self.service.call("list_dumps", {}).get("cases") or [])
@@ -278,6 +278,10 @@ class InvestigationAgent:
                 return status
             return {"status": "ok", "message": f"{safe_text(run_id)} · {safe_text(status['status'])}"
                     + (f" · {safe_text(status['wait_message'])}" if status.get("wait_message") else "")}
+        if command == "/trace":
+            if self.react is None:
+                return {"status": "ok", "message": "단계 기록은 ReAct 모드([agent] mode = \"react\")에서만 남습니다."}
+            return {"status": "ok", "message": self.react.trace_text()}
         if command == "/clear":
             self.state = initial_state()
             return {"status": "ok", "message": "대화의 선택과 근거를 초기화했습니다."}

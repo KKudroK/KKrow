@@ -30,7 +30,10 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from datetime import datetime
 from ipaddress import ip_address
+from pathlib import Path
 
 from mcp_server.rrudrok_cli import GLOBAL_FILTERS
 
@@ -38,6 +41,8 @@ from .answer import ANSWER_POLICY
 from .manual import PLAN_SCREENS, VIEWS
 from .router import ModelError, safe_text
 
+TRACE_THINKING_CHARS = 8000   # thinking kept per step in the trace file
+SHOW_THINKING_CHARS = 400     # and shown per step by /trace
 MAX_STEPS = 15          # safety ceiling: the loop normally ends on its own
 STALL_LIMIT = 2         # reads in a row without new evidence before the reminder
 ANSWER_RETRIES = 2      # times an answer is sent back with reasons
@@ -98,7 +103,10 @@ _ANSWER_ONLY = {**ACTION_SCHEMA, "properties": {**ACTION_SCHEMA["properties"],
                                                 "tool": {"type": "string", "enum": ["answer"]}}}
 
 REACT_SYSTEM = (
-    "[할 일] 분석가의 한국어 질문에 이 메모리 덤프의 분석 결과로 답한다. 질문의 뜻과 대상을 먼저 이해하고, "
+    "[할 일] KKrow는 쿠버네티스 노드의 메모리 덤프를 분석하는 도구다. 분석가의 질문에 도구로 확인한 결과를 근거로 답한다.\n"
+    "덤프 목록, 분석 실행과 진행, 분석 결과, 서버 상태, 보고서에 관한 질문이면 먼저 도구로 확인한다. "
+    "도구 없이 답하는 것은 인사·잡담·일반 개념 질문뿐이다.\n"
+    "질문의 뜻과 대상을 이해하고, "
     "답에 필요한 근거를 도구로 하나씩 읽는다. 읽은 결과(관측)를 보고 다음에 읽을 것을 정한다. "
     "답이 되면 answer, 질문의 뜻이나 대상을 정할 수 없으면 ask를 쓴다.\n"
     "[고르는 법] 매번 {\"tool\": 도구 이름, \"args\": {인자}} 하나를 쓴다. 쓰지 않는 인자는 넣지 않는다.\n"
@@ -116,8 +124,11 @@ REACT_SYSTEM = (
     "- delivery: 목적지 ip로 데이터를 실제로 보냈는지 연결·복원 요청·보낸 기록을 함께 확인한다. pod는 출발 파드.\n"
     "- behavior: 프로세스 하나(node·process_key)의 함수 호출·소켓·행위를 모아 읽는다.\n"
     "- open: 앞에서 읽은 근거(evidence_id)를 다시 연다. offset으로 다음 행.\n"
-    "- server_status, list_dumps, list_runs, audit: 서버 상태, 등록된 덤프, 분석 결과(run) 목록, 이 run에서 부른 도구 기록.\n"
-    "- analysis_status: 선택된 run의 진행 상태.\n"
+    "- list_dumps: 분석할 수 있게 등록된 덤프(case) 목록.\n"
+    "- list_runs: 이미 돌린 분석 결과(run) 목록(끝난 것·진행 중인 것).\n"
+    "- server_status: 서버 디스크·메모리, 진행 중인 분석 수, 분석기 버전.\n"
+    "- audit: 이 run에서 부른 도구 기록.\n"
+    "- analysis_status: 선택된 run 한 건의 진행 상태(진행 중·끝남·실패).\n"
     "- select_run(run), select_pod(pod), select_case(case): 분석 결과·파드·덤프를 고른다.\n"
     "- start_analysis(case): 덤프를 새로 분석한다. 분석가의 승인을 받아야 시작하므로 이번 턴은 여기서 멈춘다.\n"
     "- build_report(format=pdf|html): 분석가가 보고서를 요청할 때만 만든다.\n"
@@ -129,7 +140,8 @@ REACT_SYSTEM = (
     "- cites: 답에 쓴 값마다 {evidence_id, value}. value는 관측의 행에 있는 값 그대로다.\n"
     "- absence: '없다'고 답하면 그 근거가 된 evidence_id. 끝까지 읽은 관측만 '없다'의 근거가 된다. "
     "일부만 읽었으면 없다고 하지 말고 확인하지 못한 범위를 쓴다.\n"
-    "- basis: 덤프 근거로 답하면 evidence, 일반 개념만 묻는 질문이면 general, 덤프와 상관없는 이야기면 off.\n"
+    "- basis: 도구로 확인한 근거로 답하면 evidence, 도구 없이 일반 개념을 설명하면 general, "
+    "KKrow와 관계없는 이야기면 off. general·off여도 text에 직접 짧게 답한다.\n"
     + ANSWER_POLICY + "\n"
     "[주의]\n"
     "- 앞에서 한 조회를 똑같이 다시 하지 않는다. 결과가 질문에 맞지 않으면 조건을 바꿔 읽는다.\n"
@@ -239,10 +251,92 @@ class ReactLoop:
         free = int(self._num_ctx() * CONTEXT_SHARE) - used
         return max(MIN_OBSERVATION_BYTES, free * 3)
 
+    # -- trace: what the model chose at each step, for /trace and state/react/DATE.jsonl --
+    def _step(self) -> dict:
+        step = {"step": len(self.trace) + 1}
+        self.trace.append(step)
+        self.step_started = time.monotonic()
+        return step
+
+    def _model_notes(self) -> dict:
+        """The model's thinking and token counts for the step just taken (never the prompt)."""
+        model = self.agent.model
+        thinking = getattr(model, "last_reasoning", None)
+        stats = getattr(model, "last_stats", None)
+        notes = {"seconds": round(time.monotonic() - self.step_started, 1),
+                 "thinking": safe_text(thinking)[:TRACE_THINKING_CHARS] if isinstance(thinking, str) else None}
+        if isinstance(stats, dict):
+            notes["tokens"] = {key: value for key, value in stats.items()
+                               if key.endswith("_count") and type(value) is int}
+        return notes
+
+    def _trace_file(self):
+        paths = getattr(getattr(self.agent.service, "config", None), "paths", None)
+        state = getattr(paths, "state", None)
+        if state is None:
+            return None
+        return Path(state) / "react" / (datetime.now().strftime("%Y-%m-%d") + ".jsonl")
+
+    def _write_trace(self, question, outcome):
+        model = getattr(getattr(self.agent.service, "config", None), "model", None)
+        record = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "question": question[:400],
+                  "situation": getattr(self, "situation", ""), "outcome": outcome,
+                  "seconds": round(time.monotonic() - self.turn_started, 1),
+                  "model": getattr(model, "name", None), "reasoning": getattr(model, "reasoning", None),
+                  "steps": self.trace}
+        self.last_trace = record
+        path = self._trace_file()
+        if path is None:
+            return
+        try:  # a trace that cannot be written never costs the analyst the answer
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+            record["file"] = str(path)
+        except OSError:
+            pass
+
+    def trace_text(self) -> str:
+        """The last turn's steps, for /trace."""
+        record = getattr(self, "last_trace", None)
+        if not record:
+            return "아직 기록된 질문이 없습니다. 질문을 한 뒤 /trace를 입력하세요."
+        lines = ["[방금 질문] {} · {}단계 · {}초 · 모델 {} · reasoning {}".format(
+            safe_text(record["question"]), len(record["steps"]), record["seconds"],
+            safe_text(record.get("model") or "?"), safe_text(record.get("reasoning") or "?"))]
+        for step in record["steps"]:
+            args = step.get("args")
+            lines.append("{}. {}{} · 모델 {}초{}".format(
+                step["step"], safe_text(step.get("tool") or "(도구 없음)"), f" {_args_text(args)}" if args else "",
+                step.get("seconds", "?"), f" · 도구 {step['tool_seconds']}초" if "tool_seconds" in step else ""))
+            thinking = " ".join((step.get("thinking") or "").split())
+            lines.append("   생각: " + ("(없음: reasoning off이거나 생각 없이 답함)" if not thinking else
+                                       thinking[:SHOW_THINKING_CHARS] + ("…" if len(thinking) > SHOW_THINKING_CHARS else "")))
+            if step.get("result"):
+                lines.append("   결과: " + safe_text(step["result"]))
+        lines.append("결과: " + safe_text(record["outcome"]))
+        if record.get("file"):
+            lines.append("기록 파일: " + record["file"])  # the analyst's own state folder
+        return "\n".join(lines)
+
     def run(self, question: str) -> dict:
+        """One turn. Every model step is traced, and the trace is written even when the turn fails."""
+        self.trace = []
+        self.turn_started = time.monotonic()
+        outcome = "error"
+        try:
+            result = self._loop(question)
+            outcome = result.get("status") or "ok"
+            return result
+        finally:
+            self._write_trace(question, outcome)
+
+    def _loop(self, question: str) -> dict:
         agent = self.agent
+        situation = self._situation()
+        self.situation = situation
         messages = [{"role": "system", "content": REACT_SYSTEM}, *self._history(),
-                    {"role": "user", "content": self._situation() + "\n[질문] " + question}]
+                    {"role": "user", "content": situation + "\n[질문] " + question}]
         self.messages = messages
         self.seen = {}           # repeated read -> observation number
         self.observed = {}       # evidence id -> (envelope, complete)
@@ -268,29 +362,40 @@ class ReactLoop:
                                                             "확인하지 못한 것은 확인하지 못했다고 쓰세요."})
             self._fit(messages)
             agent.step(f"{steps + 1}단계 고르는 중 (모델)" if not forced else "지금까지 근거로 답 쓰는 중 (모델)")
+            step = self._step()
+            raw = None
             try:
-                action = json.loads(agent.model.chat(messages, _ANSWER_ONLY if forced else ACTION_SCHEMA))
+                raw = agent.model.chat(messages, _ANSWER_ONLY if forced else ACTION_SCHEMA)
+                step.update(self._model_notes())
+                action = json.loads(raw)
                 if not isinstance(action, dict) or not isinstance(action.get("args", {}), dict):
                     raise ValueError("not an action")
             except (ModelError, ValueError, TypeError) as exc:
                 if isinstance(exc, ModelError):
+                    step.update(self._model_notes(), result="모델 오류: " + safe_text(str(exc))[:200])
                     raise
+                step["result"] = "형식 오류: " + (safe_text(raw)[:200] if isinstance(raw, str) else type(exc).__name__)
                 messages.append({"role": "user", "content": "[오류] 형식에 맞는 JSON 하나를 다시 쓰세요."})
                 steps += 1
                 continue
             tool, args = action.get("tool"), action.get("args") or {}
+            step.update(tool=tool, args=args)
             messages.append({"role": "assistant", "content": json.dumps(action, ensure_ascii=False)})
             if tool == "answer":
                 result, problems = self._answer(question, args, cut=forced)
                 if result is not None:
+                    step["result"] = "답함"
                     return result
                 rejected += 1
                 if rejected > ANSWER_RETRIES:
+                    step["result"] = "답 반려 한도: 확인 안 된 값을 표시해 답함 — " + "; ".join(problems)[:300]
                     return self._answer(question, args, cut=forced, warn=problems)[0]
+                step["result"] = "답 반려: " + "; ".join(problems)[:300]
                 messages.append({"role": "user", "content": "[답 반려] 다음을 고쳐 다시 답하세요(필요하면 더 읽어도 됩니다):\n- "
                                                             + "\n- ".join(problems)})
                 continue
             if tool == "ask":
+                step["result"] = "되물음"
                 return self._finish(question, {"status": "clarification",
                                                "message": safe_text(args.get("question") or "무엇을 볼지 조금 더 알려 주세요.")
                                                + (("\n후보: " + ", ".join(safe_text(c) for c in args["candidates"][:8]))
@@ -302,14 +407,20 @@ class ReactLoop:
                              "조건을 바꾸거나 지금까지 관측으로 답하세요."), False
                 self.number += 1
             else:
+                tool_started = time.monotonic()
                 result = self._run_tool(tool, args)
+                step["tool_seconds"] = round(time.monotonic() - tool_started, 1)
                 if result.get("status") == "approval_required" or (
                         tool in ("start_analysis", "build_report") and result.get("status") not in ("error", "invalid")):
                     # An approval prompt or a built report: the answer node writes it as before.
+                    step["result"] = safe_text(result.get("status") or "") + " " + safe_text(result.get("message") or "")[:200]
                     self._remember(question, result.get("message") or tool)
                     return result
                 text, new = self._observe(tool, args, result)
                 self.seen[key] = self.number
+            # What came back, without the call itself (the trace shows the arguments already).
+            body = text.split(" →", 1)[1].strip() if " →" in text else text
+            step["result"] = body.split("\n", 1)[0][:300]
             stalled = 0 if new else stalled + 1
             if stalled >= STALL_LIMIT:
                 text += "\n[알림] 두 번 연속 새 근거가 없습니다. 지금까지 확인한 것으로 답하거나 되물으세요."
@@ -570,24 +681,30 @@ class ReactLoop:
 
     # -- answer -------------------------------------------------------------------------
     def _answer(self, question, args, *, cut=False, warn=None):
-        """(result, None) when the answer stands, else (None, problems)."""
-        from .resolve import _SCOPE_REPLY
-        basis = args.get("basis") or "evidence"
-        if basis in ("general", "off"):
-            return self._finish(question, {"status": "ok", "message": _SCOPE_REPLY[basis]}), None
+        """(result, None) when the answer stands, else (None, problems).
+
+        The model's own words are shown for every basis (12-08): a fixed
+        scope reply replaced whole answers whenever the model labelled one
+        general or off. A general answer is only marked as not from the dump."""
+        basis = args.get("basis") if args.get("basis") in ("evidence", "general", "off") else "evidence"
         text = safe_text(args.get("text") or "").strip()
         problems = list(warn or ()) if warn else self._check(question, text, args)
         if problems and not warn:
             return None, problems
         message = text
+        if basis == "general":
+            message += "\n\n※ 덤프 근거가 아닌 일반 설명입니다."
         if warn:
             message += "\n\n※ 아래 값은 읽은 근거에서 확인되지 않았습니다: " + "; ".join(warn)
         if cut:
             message += "\n\n※ 조회 한도에 닿아 여기까지 확인했습니다. '계속'이라고 하면 이어서 조사합니다."
         cited = [cite["evidence_id"] for cite in args.get("cites") or () if isinstance(cite, dict)]
+        shown = [self.observed[e][0] for e in dict.fromkeys(cited) if e in self.observed]
         result = {"status": "limited" if (warn or cut) else "ok", "message": message,
-                  "answer_lead": text.split("\n", 1)[0][:300], "react_cut": cut,
-                  "evidence": [self.observed[e][0] for e in dict.fromkeys(cited) if e in self.observed] or self.evidence[:3]}
+                  "answer_lead": text.split("\n", 1)[0][:300], "react_cut": cut, "answer_basis": basis,
+                  # Screens under an answer are the evidence it rests on; a general or
+                  # unrelated answer shows only what it cited.
+                  "evidence": shown or (self.evidence[:3] if basis == "evidence" else [])}
         return self._finish(question, result, reads=True), None
 
     def _check(self, question, text, args) -> list[str]:

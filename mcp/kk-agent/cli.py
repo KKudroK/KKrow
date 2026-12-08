@@ -25,6 +25,7 @@ COMMANDS = {
     "/pod ": "Select a pod", "/status": "Show analysis status",
     "/clear": "Clear the screen and conversation", "/quit": "Exit",
     "/list": "List available dumps and results",
+    "/trace": "Show the steps of the last question",
 }
 
 

@@ -240,10 +240,75 @@ class ReactLoopTests(unittest.TestCase):
         self.assertTrue(result["message"].startswith("답을 확정하지 못했습니다."))
         self.assertLessEqual(len(agent.model.calls), 1 + 2 + 4 + 1)
 
-    def test_general_and_unrelated_questions_keep_the_fixed_replies(self):
+    def test_general_and_unrelated_answers_show_the_models_own_words(self):
+        # 12-08: "분석할 수 있는 덤프 있어?" came back as the fixed scope reply three
+        # times; the model's text was replaced whenever it chose general or off.
         from agent.resolve import _SCOPE_REPLY
-        agent, _ = agent_with([act("answer", text="eBPF는 …", basis="general")])
-        self.assertEqual(agent.handle("eBPF가 뭐야?")["message"], _SCOPE_REPLY["general"])
+        agent, _ = agent_with([act("answer", text="eBPF는 커널 안에서 작은 프로그램을 돌리는 기능입니다.", basis="general")])
+        message = agent.handle("eBPF가 뭐야?")["message"]
+        self.assertTrue(message.startswith("eBPF는 커널 안에서"))
+        self.assertIn("덤프 근거가 아닌 일반 설명", message)
+        self.assertNotIn(_SCOPE_REPLY["general"], message)
+        agent, _ = agent_with([act("answer", text="안녕하세요. 메모리 덤프 분석을 돕는 KKrow입니다.", basis="off")])
+        result = agent.handle("안녕")
+        self.assertEqual(result["message"], "안녕하세요. 메모리 덤프 분석을 돕는 KKrow입니다.")
+        self.assertEqual(agent.state["dialogue"][-1]["answer"], "안녕하세요. 메모리 덤프 분석을 돕는 KKrow입니다.")
+
+    def test_the_dump_list_question_is_answered_from_the_list_tool(self):
+        service = capture_service()
+        service.list_dumps = Mock(return_value={"status": "ok", "cases": [{"case_id": "rs01"}, {"case_id": "rs04"}]})
+        with patch.object(InvestigationAgent, "call", lambda self, name, args: getattr(service, name)(**args)):
+            agent, _ = agent_with([act("list_dumps"),
+                                   act("answer", text="등록된 덤프는 rs01, rs04 두 개입니다.", basis="evidence")], service)
+            result = agent.handle("분석할 수 있는 덤프 있어?")
+        self.assertTrue(result["message"].startswith("등록된 덤프는 rs01, rs04 두 개입니다."))
+        self.assertIn("list_dumps", REACT_SYSTEM.split("[화면]")[0])
+        self.assertIn("KKrow는 쿠버네티스 노드의 메모리 덤프를 분석하는 도구다", REACT_SYSTEM)
+
+    def test_each_step_is_traced_with_its_thinking_and_written_to_the_state_folder(self):
+        import tempfile
+        from agent.router import ModelError
+
+        class ThinkingModel(ScriptModel):
+            def chat(self, messages, schema=None):
+                self.last_reasoning = f"생각 {len(self.calls) + 1}: 덤프 목록부터 본다."
+                self.last_stats = {"thinking_eval_count": 40, "eval_count": 12, "eval_duration": 5}
+                return super().chat(messages, schema)
+
+        with tempfile.TemporaryDirectory() as folder:
+            service = capture_service()
+            service.config.paths = SimpleNamespace(state=Path(folder))
+            agent = InvestigationAgent(service, model_client=ThinkingModel([PREFIX, prefix_answer]))
+            agent.state.update(case_id="rs01", run_id=RUN,
+                               catalog={"cases": ["rs01"], "runs": [{"run_id": RUN, "status": "complete"}], "pods": {}})
+            agent.handle("45로 시작하는 ip")
+            trace = agent.handle("/trace")["message"]
+            self.assertIn("[방금 질문] 45로 시작하는 ip · 2단계", trace)
+            self.assertIn("1. rows view=indicators kind=ip query=45", trace)
+            self.assertIn("생각: 생각 1: 덤프 목록부터 본다.", trace)
+            self.assertRegex(trace, r"결과: E-[0-9a-f]{16} · indicators")
+            self.assertIn("기록 파일: " + str(Path(folder) / "react"), trace)
+            self.assertIn("2. answer", trace)
+            files = list((Path(folder) / "react").glob("*.jsonl"))
+            self.assertEqual(len(files), 1)
+            record = json.loads(files[0].read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual([step["tool"] for step in record["steps"]], ["rows", "answer"])
+            self.assertEqual(record["steps"][0]["tokens"], {"thinking_eval_count": 40, "eval_count": 12})
+            self.assertEqual(record["outcome"], "ok")
+
+            # A failed model call still leaves the turn's trace.
+            agent.model.answers = []
+            agent.model.chat = Mock(side_effect=ModelError("Ollama 서버에 연결하지 못했습니다.", code="connection"))
+            agent.handle("외부 통신 정보 보여줘")
+            self.assertEqual(agent.react.last_trace["outcome"], "error")
+            self.assertEqual(len(files[0].read_text(encoding="utf-8").splitlines()), 2)
+
+    def test_trace_needs_the_react_mode(self):
+        classic = InvestigationAgent(SimpleNamespace(config=SimpleNamespace(model=SimpleNamespace())),
+                                     model_client=ScriptModel([]))
+        self.assertIn("ReAct 모드", classic.handle("/trace")["message"])
+        agent, _ = agent_with([])
+        self.assertIn("아직 기록된 질문이 없습니다", agent.handle("/trace")["message"])
 
     def test_the_process_tool_confirms_one_process_as_the_current_subject(self):
         def answer(messages):

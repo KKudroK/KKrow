@@ -366,6 +366,7 @@ dedicated_ollama = false    # 전용 Ollama 서버일 때만 true 권장
 - `/use`: 이미 분석 완료된 결과(`RUN_ID`) 전환
 - `/pod`: 조사 범위를 특정 파드로 고정
 - `/status`: 현재 진행 중인 분석 및 모델 상태 확인
+- `/trace`: 방금 질문에서 모델이 고른 도구, 결과, 생각(thinking)을 단계별로 확인(`state/react/날짜.jsonl`에도 남음)
 - `/clear`: 화면과 대화 컨텍스트 초기화
 - `/quit`: 대화 종료
 
