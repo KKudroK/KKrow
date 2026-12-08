@@ -139,6 +139,7 @@ fn empty_report(kernel: Arc<LinuxKernel>) -> KernelAnalysisReport {
         vmas: Vec::new(),
         code_anomalies: Vec::new(),
         dcache_files: Vec::new(),
+        overlay_upper_dirs: Default::default(),
         network: NetworkScanResult::default(),
         control_trace: ControlTrace::default(),
         isolation: IsolationSnapshot::default(),
@@ -2019,4 +2020,170 @@ fn recovered_image_index_links_a_reported_runtime_image_only_with_complete_file_
     assert_eq!(builds[0].path, "/tmp/layout-1/index.json");
     assert!(builds[0].sha256.is_some() && builds[0].pod_uid.is_none());
     let _ = (uid, digest);
+}
+
+#[test]
+fn overlay_lowerdir_image_binary_does_not_trigger_writable_drift_or_false_replica_diff() {
+    let td = TempDir::new("ovl_lower_vs_upper");
+    let (_, isf, kernel) = build_synthetic_kernel(&td.path, &[0u8; 4096]);
+    let mut report = empty_report(kernel);
+
+    let pod_a_uid = "0111140e-8ae3-43f0-8401-a021618eff77";
+    let pod_b_uid = "446a8d8d-edd7-4ba1-bdd0-d8578d13a40f";
+    let app_uid = "780b76a3-ccb0-4c70-a262-a7d3d28a35e1";
+    let lower_path = "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/18/fs/usr/local/bin/kube-proxy";
+    let upper_root = "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/134/fs";
+    let upper_dropped = format!("{upper_root}/usr/local/bin/dropped-implant");
+    let lower_inode = "0xffff8bbc97b105c8";
+    let upper_inode = "0xffff8bbc97b19999";
+
+    // Kernel VFS observed `snapshots/134/work` -> only snapshot 134 is a writable upperdir;
+    // snapshot 18 has no `work` directory and is a read-only committed image layer (lowerdir).
+    report.overlay_upper_dirs.insert(upper_root.to_string());
+
+    for (uid, ns, name) in [
+        (pod_a_uid, "kube-system", "kube-proxy-kt7ht"),
+        (pod_b_uid, "kube-system", "kube-proxy-sc9mp"),
+        (
+            app_uid,
+            "commerce-prod",
+            "storefront-gateway-6dc6bf7df8-mpbfp",
+        ),
+    ] {
+        report.slab.pod_hints.push(kkrow_kernel::slab::PodPathHint {
+            pod_uid: uid.into(),
+            pod_namespace: Some(ns.into()),
+            pod_name: Some(name.into()),
+            container_name: None,
+            source: "slab_dentry_pod_logs".into(),
+            path: format!("/var/log/pods/{ns}_{name}_{uid}"),
+        });
+    }
+
+    // Two live kube-proxy DaemonSet replicas; only pod B has a mapped exe_inode_addr matching
+    // the ext4 lowerdir inode (reproducing the asymmetric per-node VMA coverage).
+    report.processes.push(ProcessRecord {
+        process_key: "1615:100".into(),
+        host_pid: 1615,
+        host_tgid: 1615,
+        comm: "kube-proxy".into(),
+        exe_path: Some("/usr/local/bin/kube-proxy".into()),
+        exe_inode_addr: None,
+        pod_uid: Some(pod_a_uid.into()),
+        ..Default::default()
+    });
+    report.processes.push(ProcessRecord {
+        process_key: "2236:200".into(),
+        host_pid: 2236,
+        host_tgid: 2236,
+        comm: "kube-proxy".into(),
+        exe_path: Some("/usr/local/bin/kube-proxy".into()),
+        exe_inode_addr: Some(lower_inode.into()),
+        pod_uid: Some(pod_b_uid.into()),
+        ..Default::default()
+    });
+    // Also add an unrelated pod owning a real file dropped into confirmed writable upperdir 134.
+    report.processes.push(ProcessRecord {
+        process_key: "3000:300".into(),
+        host_pid: 3000,
+        host_tgid: 3000,
+        comm: "app".into(),
+        exe_path: Some("/usr/local/bin/dropped-implant".into()),
+        exe_inode_addr: Some(upper_inode.into()),
+        pod_uid: Some(app_uid.into()),
+        ..Default::default()
+    });
+
+    report.dcache_files.push(DcacheFileRecord {
+        file_id: "5671".into(),
+        path: lower_path.into(),
+        fs_type: "ext4".into(),
+        inode_address: lower_inode.into(),
+        inode_number: "266390".into(),
+        size_bytes: 67_518_648,
+        cached_pages: 0,
+        cached_bytes: 0,
+        unlinked: 0,
+        status: "cache_unavailable".into(),
+        extents: vec![],
+        issues: vec![],
+    });
+    report.dcache_files.push(DcacheFileRecord {
+        file_id: "5672".into(),
+        path: upper_dropped,
+        fs_type: "ext4".into(),
+        inode_address: upper_inode.into(),
+        inode_number: "999999".into(),
+        size_bytes: 4096,
+        cached_pages: 0,
+        cached_bytes: 0,
+        unlinked: 0,
+        status: "cache_unavailable".into(),
+        extents: vec![],
+        issues: vec![],
+    });
+
+    let out = td.path.join("out");
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out,
+        run_id: "ovl-lower-upper",
+        kernel_report: &report,
+        isf_path: &isf,
+        pod_manifests: &[],
+        pod_targets: &[],
+        pod_core_dirs: &[],
+        runtime_results: &[],
+        verify_hashes: false,
+        started_at: "2026-12-08T00:00:00Z",
+        finished_at: "2026-12-08T00:00:01Z",
+    })
+    .unwrap();
+
+    let reader = AnalysisReader::open(&out).unwrap();
+    let kube_proxy_pods: Vec<_> = reader
+        .pods(&QueryFilter::default(), None, None)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|p| {
+            p.pod_name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("kube-proxy-"))
+        })
+        .collect();
+    assert_eq!(
+        kube_proxy_pods.len(),
+        2,
+        "both live kube-proxy replicas must be present so replica diff actually runs"
+    );
+
+    let drifts = reader
+        .drift_files(
+            &QueryFilter::default(),
+            Some("writable_container_artifact"),
+            false,
+            false,
+            None,
+        )
+        .unwrap()
+        .items;
+    assert_eq!(
+        drifts.len(),
+        1,
+        "only active upperdir file should be classified as writable_container_artifact; got: {drifts:?}"
+    );
+    assert_eq!(drifts[0].path, "/usr/local/bin/dropped-implant");
+    assert_eq!(
+        drifts[0].pod_name.as_deref(),
+        Some("storefront-gateway-6dc6bf7df8-mpbfp")
+    );
+
+    let diffs = reader
+        .replica_differences(&QueryFilter::default(), None, None, None)
+        .unwrap()
+        .items;
+    assert!(
+        diffs.is_empty(),
+        "unmodified kube-proxy lowerdir binary must not produce replica_differences; got: {diffs:?}"
+    );
 }
