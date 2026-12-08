@@ -1,6 +1,6 @@
 # KKrow (`kkrow`)
 
-**KKrow**는 Kubernetes 클러스터에서 수집한 **파드 프로세스 메모리(PodDump)**와 **노드 커널 메모리(KernelDump)**를 하나의 SQLite 결과 파일(`analysis.db`, Schema v13)로 통합 분석하고, CLI 조회·VirusTotal 네트워크 IoC 평판 조회·한국어 대화형 AI 조사(`kkrow mcp`)·웹 대시보드(`kkudrok_GUI`)까지 한 흐름으로 연결하는 Kubernetes 메모리 포렌식 분석 도구입니다.
+**KKrow**는 Kubernetes 클러스터에서 수집한 **파드 프로세스 메모리**(PodDump)와 **노드 커널 메모리**(KernelDump)를 하나의 SQLite 결과 파일(`analysis.db`, Schema v13)로 통합 분석하고, CLI 조회·VirusTotal 네트워크 IoC 평판 조회·한국어 대화형 AI 조사(`kkrow mcp`)·웹 대시보드(`kkudrok_GUI`)까지 한 흐름으로 연결하는 Kubernetes 메모리 포렌식 분석 도구입니다.
 
 - **핵심 분석 엔진 (`crates/kkrow-*`, Rust)**: LiME 물리 메모리, 커널 심볼(ISF), ELF Core, 매니페스트를 읽어 프로세스·소켓·파일·고루틴·Go 자료형 객체·복원 코드(CFG·의사코드)·행위 프로비넌스를 추출합니다.
 - **네트워크 IoC 평판 워커 (`kkrow ioc`, Rust)**: OS 자격 증명 저장소에서 VirusTotal API 키를 안전하게 읽고, 분석 결과의 공인 IP·공개 도메인만 정규화해 VirusTotal API v3으로 조회한 뒤 `analysis.db`의 `ioc_reputation` 테이블에 저장합니다.
