@@ -491,6 +491,8 @@ class InvestigationAgent:
         subject.remember(self.state, subject.from_turn(self, result))
         memo.update(self.state, question, self._decision, result, message, result.get("answer_node"),
                     same_turn=same_turn, screens=(self.query_plan or {}).get("screens"))
+        # [앞 대화]: the question, the answer as the analyst read it, and what was looked up.
+        memo.note_turn(self.state, question, result, message, self._decision, same_turn=same_turn)
         self._record_turn(question, result)
         return dict(result, message=message)
 

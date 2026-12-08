@@ -29,8 +29,10 @@ TOOL_ARGUMENTS = {
     "list_dumps": set(), "list_runs": set(), "server_status": set(),
     "check_case": {"case_id"}, "start_analysis": {"case_id","verify_hashes","fresh"},
     "get_status": {"run_id"}, "list_pods": {"run_id"},
-    "get_result": {"run_id","view","pod","kind","query","section","option","limit","offset","pid","node","detail","unit","process_comm",*SHOW_FILTERS},
-    "find_rows": {"run_id","view","where","fields","limit","pod","kind","query","section","option","pid","node",*SHOW_FILTERS},
+    "get_result": {"run_id","view","pod","kind","query","section","option","limit","offset","budget","pid","node","detail","unit",
+                   "process_comm",*SHOW_FILTERS},
+    "find_rows": {"run_id","view","where","fields","limit","offset","budget","pod","kind","query","section","option","pid",
+                  "node",*SHOW_FILTERS},
     "get_audit": {"run_id","limit"}, "cleanup": {"target","dry_run"},
     "extract_iocs": {"run_id"}, "lookup_iocs": {"run_id","items"},
     "get_evidence": {"run_id","evidence_id"},
@@ -42,8 +44,12 @@ APP_READ_ARGUMENTS = {
 }
 
 PAGE_ROWS = 128
-MAX_SCAN_PAGES = 16
-MAX_SCAN_SECONDS = 4
+# Rows one find_rows call may hand back (the size budget decides what is shown).
+MAX_FIND_ROWS = 100000
+# Bytes of rows one call may hand back when the caller asks for more than limits.result_bytes.
+MAX_FIND_BYTES = 2 * 1024 * 1024
+# The largest page rrudrok show hands back (rrudrok_cli: --limit 1..1000).
+MAX_PAGE_ROWS = 1000
 
 # Pod lists need rrudrok's enrichment profile, and pod dossiers and function
 # details are item-shaped. Socket-filter rarity also uses the whole list.
@@ -518,24 +524,25 @@ class Service:
         return {"_timeout_s": seconds}
 
     def _scan_list(self, path, view, **selectors):
-        """Bound native scans by page count and elapsed time; keep completeness explicit."""
-        deadline = time.monotonic() + MAX_SCAN_SECONDS
+        """Read every page (12-08: a 4-second, 2048-row bound left most searches partial).
+
+        Each rrudrok call keeps its own timeout (limits.query_timeout_s); a call
+        that times out leaves the scan partial, and completeness stays explicit.
+        The pages end: rrudrok's total is fixed and every page with more to
+        come has rows (checked in _native_page)."""
         try:
-            first = self._native_page(path, view, 0, PAGE_ROWS, deadline=deadline, **selectors)
+            first = self._native_page(path, view, 0, PAGE_ROWS, **selectors)
             if first is None:
                 # Older wrappers carry no paging metadata. Other legacy failures
-                # still surface as errors; an elapsed budget is partial.
-                return self.cli.show(path, view, limit=1, offset=0, all=True, **selectors,
-                                     **self._scan_timeout(deadline)), True
+                # still surface as errors.
+                return self.cli.show(path, view, limit=1, offset=0, all=True, **selectors), True
         except CLITimeout:
             return [], False
         rows = list(first["items"])
         response = first
-        for _ in range(MAX_SCAN_PAGES - 1):
-            if not response["has_more"] or time.monotonic() >= deadline:
-                break
+        while response["has_more"]:
             try:
-                response = self._native_page(path, view, len(rows), PAGE_ROWS, deadline=deadline, **selectors)
+                response = self._native_page(path, view, len(rows), PAGE_ROWS, **selectors)
             except CLITimeout:
                 return rows, False
             if response is None or response["total"] != first["total"]:
@@ -543,8 +550,14 @@ class Service:
             rows.extend(response["items"])
         return rows, not response["has_more"]
 
-    def get_result(self,run_id,view="summary",limit=50,offset=0,process_comm=None,**kwargs):
-        if type(limit) is not int or not 1<=limit<=self.config.limits.max_rows:raise ValueError("Invalid row limit")
+    def get_result(self,run_id,view="summary",limit=50,offset=0,process_comm=None,budget=None,**kwargs):
+        """One page of a screen. budget (bytes) lets a caller that reads the rows
+        itself (the answer model, 12-08) take a rrudrok page of up to 1000 rows
+        instead of limits.max_rows rows in limits.result_bytes."""
+        if budget is not None and (type(budget) is not int or not 1024 <= budget <= MAX_FIND_BYTES):
+            raise ValueError("Invalid result budget")
+        most = MAX_PAGE_ROWS if budget is not None else self.config.limits.max_rows
+        if type(limit) is not int or not 1<=limit<=most:raise ValueError("Invalid row limit")
         if type(offset) is not int or not 0<=offset<=1000000:raise ValueError("Invalid offset")
         options = kwargs.get("option")
         option_arguments(view, options, **{key: kwargs[key] for key in SHOW_FILTERS if key in kwargs})
@@ -623,7 +636,7 @@ class Service:
                     table["unfiltered_total"] = base["total"]
             except (CLIError,ValueError):
                 pass
-        evidence=shape(run_id,view,shown,self.config.limits.result_bytes,self.roots,selector=requested,summary=table,raw=raw,
+        evidence=shape(run_id,view,shown,budget or self.config.limits.result_bytes,self.roots,selector=requested,summary=table,raw=raw,
                        protect=shown_lists(view,requested))
         self.audit.save_evidence(evidence)
         return {"status":"ok","evidence":evidence}
@@ -1061,7 +1074,7 @@ class Service:
         path = result_dir if result_dir.is_file() else result_dir / "analysis.db"
         try:
             result = read_fragments(path, pid=pid, process_name=process_name, node=node, process_key=process_key,
-                                    pod=pod, preview=preview, timeout_s=min(MAX_SCAN_SECONDS, self.config.limits.query_timeout_s))
+                                    pod=pod, preview=preview, timeout_s=self.config.limits.query_timeout_s)
         except sqlite3.Error:
             return {"status": "error", "error_code": "session_fragments_read_failed",
                     "error": "복원 조각의 저장 근거를 조회할 수 없습니다."}
@@ -1084,7 +1097,7 @@ class Service:
         result_dir = self._run(run_id)
         path = result_dir if result_dir.is_file() else result_dir / "analysis.db"
         try:
-            result = read_process_behavior(path, owners=owners, timeout_s=min(MAX_SCAN_SECONDS, self.config.limits.query_timeout_s))
+            result = read_process_behavior(path, owners=owners, timeout_s=self.config.limits.query_timeout_s)
         except sqlite3.Error:
             return {"status": "error", "error_code": "process_behavior_read_failed",
                     "error": "프로세스에 연결된 역할 근거를 조회할 수 없습니다."}
@@ -1095,13 +1108,20 @@ class Service:
         self.audit.save_evidence(evidence)
         return {"status": "ok", "evidence": evidence}
 
-    def find_rows(self,run_id,view,where=None,fields=None,limit=20,**selectors):
-        """Search bounded pages using validated fields and expose incomplete scans."""
+    def find_rows(self,run_id,view,where=None,fields=None,limit=20,offset=0,budget=None,**selectors):
+        """Search every page using validated fields and expose incomplete scans.
+
+        offset skips matches; budget (bytes) lets a caller that reads the rows
+        itself, such as the answer model (12-08), take more than limits.result_bytes."""
+        if type(offset) is not int or not 0 <= offset <= MAX_FIND_ROWS:
+            raise ValueError("Invalid row offset")
+        if budget is not None and (type(budget) is not int or not 1024 <= budget <= MAX_FIND_BYTES):
+            raise ValueError("Invalid result budget")
         if where is not None and (not isinstance(where,dict) or len(where)>6 or not all(isinstance(k,str) and 0<len(k)<=64 for k in where)):
             raise ValueError("where must map up to 6 field names to values")
         if fields is not None and (not isinstance(fields,list) or len(fields)>12 or not all(isinstance(f,str) and 0<len(f)<=64 for f in fields)):
             raise ValueError("fields must list up to 12 field names")
-        if type(limit) is not int or not 1<=limit<=50:raise ValueError("Invalid row limit")
+        if type(limit) is not int or not 1<=limit<=MAX_FIND_ROWS:raise ValueError("Invalid row limit")
         if view != "pod" and view not in ROW_FIELDS:
             raise ValueError("Search requires a row view")
         option_arguments(view, selectors.get("option"), **{key: selectors[key] for key in SHOW_FILTERS if key in selectors})
@@ -1114,7 +1134,8 @@ class Service:
         where=where or {}
         unknown = (set(where) | set(fields or ())) - allowed
         if unknown:
-            raise ValueError(f"Unsupported search field for show {view}: {sorted(unknown)[0]}")
+            usable = ", ".join(sorted(allowed - HIDDEN_SEARCH_FIELDS))[:600]
+            raise ValueError(f"Unsupported search field for show {view}: {sorted(unknown)[0]} (fields: {usable})")
         for key,value in where.items():
             self._search_value(key,value)
         status=self.get_status(run_id)
@@ -1166,17 +1187,19 @@ class Service:
                  if fields else {k:v for k,v in row.items() if k in visible})
             if name!=view:out["_list"]=name
             return out
-        shown=[project(n,r) for n,r in matched[:limit]]
+        shown=[project(n,r) for n,r in matched[offset:offset+limit]]
         selector={**selectors,"where":where,"fields":fields or [],"limit":limit}
+        if offset:
+            selector["offset"] = offset
         table={**summarize(view,[r for _,r in matched],selector), "total":len(matched),"scanned":len(rows)}
         if not complete:
             table["partial"] = True
-        evidence=shape(run_id,view,shown,self.config.limits.result_bytes,self.roots,selector=selector,summary=table,raw=full)
+        evidence=shape(run_id,view,shown,budget or self.config.limits.result_bytes,self.roots,selector=selector,summary=table,raw=full)
         self.audit.save_evidence(evidence)
         result = {"status":"ok" if complete else "limited", "complete":complete, "evidence":evidence,
                   "matched":len(matched), "scanned":len(rows)}
         if not complete:
-            result["message"] = "조회 한도에 도달했습니다. 표시된 건수는 읽은 범위에 한하며 전체 건수는 확인하지 못했습니다."
+            result["message"] = "rrudrok 조회 시간이 초과돼 끝까지 읽지 못했습니다. 표시된 건수는 읽은 범위에 한하며 전체 건수는 확인하지 못했습니다."
         return result
 
     def list_pods(self,run_id):

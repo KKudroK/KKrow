@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from agent.answer import AnswerNode, answer_input, checked_answer, lead_answer
+from agent.answer import AnswerNode, answer_input, answer_problems, lead_answer
 
 SCREEN = """■ 소켓 (query=198.51.100.77) [E-a746650426977789]
 소켓 6건
@@ -24,34 +24,35 @@ def activity(i):
             "temporal_state": "residual"}
 
 
-class CheckedAnswerTests(unittest.TestCase):
-    def test_a_long_answer_in_several_lines_is_kept_whole(self):
+class AnswerProblemsTests(unittest.TestCase):
+    def test_a_long_answer_in_several_lines_passes(self):
         text = ("네, 198.51.100.77:3333에 연결된 소켓이 6건 있습니다. 모두 ESTABLISHED 상태입니다.\n"
                 "- compute-worker pid 6190 (storefront-gateway-6dc6bf7df8-mpbfp)\n"
                 "- compute-worker pid 6262 (order-processor-7fcb4b9cb6-rpnnt)")
-        self.assertEqual(checked_answer(text, SCREEN, "198.51.100.77에 접속한 프로세스 전부 보여 줘"), (text, 0))
+        self.assertEqual(answer_problems(text, SCREEN, "198.51.100.77에 접속한 프로세스 전부 보여 줘"), [])
 
-    def test_only_sentences_with_values_not_in_the_results_go(self):
+    def test_each_value_not_in_the_results_is_named(self):
         text = "소켓 6건이 있습니다. 그중 compute-worker 8건이 채굴 풀에 붙어 있습니다. pid 9999도 보입니다."
-        self.assertEqual(checked_answer(text, SCREEN, "q"), ("소켓 6건이 있습니다.", 2))
+        self.assertEqual(answer_problems(text, SCREEN, "q"),
+                         ["'8건/개': 결과에 없는 건수입니다.", "'9999': 결과에 없는 값입니다."])
 
-    def test_success_claims_and_evidence_ids_go(self):
-        self.assertEqual(checked_answer("198.51.100.77로 유출했습니다.", SCREEN, "q"), (None, 1))
-        self.assertEqual(checked_answer("소켓 6건 [E-a746650426977789]", SCREEN, "q"), (None, 1))
+    def test_success_claims_and_evidence_ids_are_named(self):
+        self.assertEqual(answer_problems("198.51.100.77로 유출했습니다.", SCREEN, "q"),
+                         ["'유출했': 결과에 이 단정의 근거가 없습니다."])
+        self.assertEqual(answer_problems("소켓 6건 [E-a746650426977789]", SCREEN, "q"),
+                         ["'E-a746650426977789': 근거 번호는 앱이 답 아래에 붙입니다."])
 
-    def test_a_list_item_keeps_its_number_or_goes_whole(self):
+    def test_list_numbers_are_not_values(self):
         text = "통신 6건입니다.\n1. compute-worker pid 6190\n2. compute-worker pid 9999\n3. compute-worker pid 6262"
-        self.assertEqual(checked_answer(text, SCREEN, "q"),
-                         ("통신 6건입니다.\n1. compute-worker pid 6190\n3. compute-worker pid 6262", 1))
+        self.assertEqual(answer_problems(text, SCREEN, "q"), ["'9999': 결과에 없는 값입니다."])
 
     def test_unicode_dashes_in_names_are_plain_dashes(self):
         text = "compute\u2011worker pid 6190이 storefront\u2011gateway\u20116dc6bf7df8\u2011mpbfp에 있습니다."
-        self.assertEqual(checked_answer(text, SCREEN, "q"),
-                         ("compute-worker pid 6190이 storefront-gateway-6dc6bf7df8-mpbfp에 있습니다.", 0))
+        self.assertEqual(answer_problems(text, SCREEN, "q"), [])
 
-    def test_nothing_is_none(self):
-        self.assertEqual(checked_answer("", SCREEN, "q"), (None, 0))
-        self.assertEqual(checked_answer(None, SCREEN, "q"), (None, 0))
+    def test_nothing_is_a_problem(self):
+        self.assertEqual(answer_problems("", SCREEN, "q"), ["답이 비어 있습니다."])
+        self.assertEqual(answer_problems(None, SCREEN, "q"), ["답이 비어 있습니다."])
 
 
 class AnswerInputTests(unittest.TestCase):
@@ -94,18 +95,15 @@ def make_agent(model, *, enabled=True, router_messages=None, prefix=None, calls=
         router=router, state={"run_id": "rs01-s3", "route": "query", "evidence": []}, targets={},
         call=(lambda name, args: {"status": "error"}) if calls is None else (lambda name, args: _call(calls, name, args)),
         service=SimpleNamespace(config=SimpleNamespace(
-            model=SimpleNamespace(model_answer=enabled, num_ctx=8192),
+            model=SimpleNamespace(model_answer=enabled, num_ctx=65536),
             limits=SimpleNamespace(max_rows=100, approval_ttl_s=300))))
     return agent
 
 
 def _call(calls, name, args):
     calls.append((name, dict(args)))
-    if name == "get_result":
-        start = args["offset"]
-        rows = [activity(i) for i in range(start + 1, min(start + args["limit"], 24) + 1)]
-    else:
-        rows = [activity(i) for i in range(1, min(args["limit"], 24) + 1)]
+    start = args.get("offset", 0)
+    rows = [activity(i) for i in range(start + 1, min(start + args["limit"], 24) + 1)]
     return {"status": "ok", "evidence": envelope("activities", 24, data=rows, run_id="rs01-s3")}
 
 
@@ -130,10 +128,28 @@ class ModelAnswerTests(unittest.TestCase):
         self.answer(make_agent(model, prefix=[{"role": "system", "content": "guide"}]))
         self.assertEqual(model.seen[0][0][0], {"role": "system", "content": "guide"})
 
-    def test_a_dropped_sentence_is_counted_in_the_reply(self):
-        model = Model({"answer": "소켓 6건이 있습니다. pid 9999가 열었습니다."})
-        self.assertEqual(self.answer(make_agent(model))[0],
-                         "소켓 6건이 있습니다.\n※ 결과에서 확인되지 않는 값이 들어간 문장 1개는 뺐습니다.")
+    def test_a_value_not_in_the_results_goes_back_and_the_model_writes_again(self):
+        model = Model({"answer": "소켓 6건이 있습니다. pid 9999가 열었습니다."}, {"answer": "소켓 6건이 있습니다."})
+        self.assertEqual(self.answer(make_agent(model)), ("소켓 6건이 있습니다.", ""))
+        again = model.seen[1][0]
+        self.assertEqual(again[-2]["role"], "assistant")
+        self.assertTrue(again[-1]["content"].startswith("[답 확인] 앱이 이번 결과에서 확인하지 못한 것:"))
+        self.assertIn("'9999': 결과에 없는 값입니다.", again[-1]["content"])
+
+    def test_after_two_returns_the_answer_is_shown_with_the_values_named(self):
+        # [09] 12-08: nine sentences went in silence and only the heading was left.
+        bad = {"answer": "소켓 6건이 있습니다. pid 9999가 열었습니다."}
+        model = Model(bad, bad, bad)
+        answer, _ = self.answer(make_agent(model))
+        self.assertEqual(answer, "소켓 6건이 있습니다. pid 9999가 열었습니다.\n"
+                                 "※ 결과에서 확인되지 않은 값: '9999': 결과에 없는 값입니다.")
+        self.assertEqual(len(model.seen), 3)
+
+    def test_paths_and_urls_in_the_answer_are_kept(self):
+        screen = SCREEN + "\n3. /tmp/.perfcc/miner · http://198.51.100.77:3333/upload"
+        model = Model({"answer": "/tmp/.perfcc/miner가 http://198.51.100.77:3333/upload로 연결했습니다."})
+        answer, _ = AnswerNode(make_agent(model))._model_answer("q", {"status": "ok", "evidence": []}, screen)
+        self.assertEqual(answer, "/tmp/.perfcc/miner가 http://198.51.100.77:3333/upload로 연결했습니다.")
 
     def test_off_or_failing_model_gives_none(self):
         model = Model()
@@ -141,70 +157,64 @@ class ModelAnswerTests(unittest.TestCase):
         self.assertEqual(model.seen, [])
         self.assertIsNone(self.answer(make_agent(Model(RuntimeError("timeout")))))
 
-    def test_the_model_asks_for_the_next_rows_and_answers_after_reading_them(self):
-        calls = []
-        first = [activity(i) for i in range(1, 11)]
-        env = envelope("activities", 24, data=first, run_id="rs01-s3",
-                        selector={"pod": "pod:payment", "limit": 10, "offset": 0, "target_only": True,
-                                  "exclude_namespace": ["monitoring", "infra"]})
-        model = Model({"answer": "", "more": [1]}, {"answer": "proc12가 45.9.150.12:80으로 보냈습니다.", "more": []})
-        answer, extra = self.answer(make_agent(model, calls=calls), {"status": "ok", "evidence": [env]},
-                                    question="payment 파드 행위 전부 보여 줘")
-        self.assertEqual(answer, "proc12가 45.9.150.12:80으로 보냈습니다.")
-        self.assertEqual(calls, [("get_result", {"run_id": "rs01-s3", "view": "activities", "pod": "pod:payment",
-                                                  "limit": 10, "offset": 10, "target_only": True,
-                                                  "exclude_namespace": ["monitoring", "infra"]})])
-        self.assertIn("추가 행 11~20번째 (전체 24건 중 20건 봄, 화면 1)", extra)
-        self.assertIn("proc12", extra)
-        second, schema = model.seen[1]
-        self.assertEqual(second[-2]["role"], "assistant")
-        self.assertTrue(second[-1]["content"].startswith("[추가 행]"))
-        self.assertIn("more", schema["properties"])  # rows 21-24 are still there
-        self.assertIn("1) 행위 전체 24건 중 10건 봄", "\n".join(m["content"] for m in model.seen[0][0]))
 
-    def test_a_search_result_pages_by_asking_for_more_rows(self):
+class RestRowsTests(unittest.TestCase):
+    """12-08 ([10]~[13]): the model reads past the screen's rows without the question saying 전부/모두."""
+
+    def answer(self, agent, env, question="payment 파드 행위 보여 줘"):
+        return AnswerNode(agent)._model_answer(question, {"status": "ok", "evidence": [env]}, SCREEN)
+
+    def test_rows_after_the_screen_are_read_up_front(self):
+        calls = []
+        env = envelope("activities", 24, data=[activity(i) for i in range(1, 11)], run_id="rs01-s3",
+                       selector={"pod": "pod:payment", "limit": 10, "offset": 0, "target_only": True,
+                                 "exclude_namespace": ["monitoring", "infra"]})
+        model = Model({"answer": "proc24가 45.9.150.24:80으로 보냈습니다."})
+        answer, extra = self.answer(make_agent(model, calls=calls), env)
+        self.assertEqual(answer, "proc24가 45.9.150.24:80으로 보냈습니다.\n"
+                                 "※ 행위: 화면의 10건 밖 행까지 전체 24건을 읽었습니다.")
+        self.assertEqual(extra, "")
+        (name, args), = calls
+        self.assertEqual(name, "get_result")
+        self.assertEqual({k: args[k] for k in ("offset", "limit", "pod", "target_only", "exclude_namespace")},
+                         {"offset": 10, "limit": 1000, "pod": "pod:payment", "target_only": True,
+                          "exclude_namespace": ["monitoring", "infra"]})
+        material = model.seen[0][0][-1]["content"]
+        self.assertIn("[화면 뒤의 행]", material)
+        self.assertIn("■ 행위 11~24번째 행 (전체 24건)", material)
+        self.assertIn("proc24 pid 8424", material)
+        self.assertEqual(len(model.seen), 1)  # one answer, no asking for more
+
+    def test_a_search_reads_on_with_its_offset(self):
         calls = []
         env = envelope("activities", 24, data=[activity(i) for i in range(1, 11)], run_id="rs01-s3",
                        selector={"where": {"object": "45.9.150"}, "fields": [], "limit": 10, "exclude_namespace": "infra"})
-        model = Model({"answer": "", "more": [1]}, {"answer": "proc11도 있습니다.", "more": []})
-        answer, extra = self.answer(make_agent(model, calls=calls), {"status": "ok", "evidence": [env]},
-                                    question="45.9.150으로 보낸 행위 모두 찾아 줘")
-        self.assertEqual(calls[0][0], "find_rows")
-        self.assertEqual(calls[0][1]["limit"], 20)
-        self.assertEqual(calls[0][1]["exclude_namespace"], "infra")
-        self.assertNotIn("fields", calls[0][1])
-        self.assertIn("· proc11 pid 8411 → ", extra)
-        self.assertNotIn("45.9.150.10:80", extra)  # rows 1-10 are not repeated
-        self.assertIn("추가 행 11~20번째", extra)
+        model = Model({"answer": "proc11도 있습니다."})
+        self.answer(make_agent(model, calls=calls), env, question="45.9.150으로 보낸 행위")
+        (name, args), = calls
+        self.assertEqual((name, args["offset"], args["limit"], args["exclude_namespace"]), ("find_rows", 10, 100000, "infra"))
+        self.assertNotIn("fields", args)
+        material = model.seen[0][0][-1]["content"]
+        self.assertIn("· proc11 pid 8411 → ", material)
+        self.assertNotIn("· proc10 pid 8410", material)  # rows 1-10 are on the screen already
 
-    def test_no_rows_back_means_answer_from_what_was_seen(self):
+    def test_rows_already_in_the_result_need_no_call(self):
+        calls = []
+        env = envelope("activities", 24, data=[activity(i) for i in range(1, 25)], run_id="rs01-s3",
+                       selector={"limit": 50, "offset": 0})
+        model = Model({"answer": "행위 24건입니다."})
+        self.answer(make_agent(model, calls=calls), env)
+        self.assertEqual(calls, [])
+        self.assertIn("proc24 pid 8424", model.seen[0][0][-1]["content"])
+
+    def test_what_could_not_be_read_is_said_to_the_model_and_the_analyst(self):
         env = envelope("activities", 24, data=[activity(i) for i in range(1, 11)], run_id="rs01-s3",
                        selector={"limit": 10, "offset": 0})
-        agent = make_agent(Model({"answer": "", "more": [1]}, {"answer": "본 행으로는 소켓 6건입니다."}), calls=[])
+        agent = make_agent(Model({"answer": "행위 24건 중 10건까지 읽었습니다."}), calls=[])
         agent.call = lambda name, args: {"status": "error"}
-        self.assertEqual(self.answer(agent, {"status": "ok", "evidence": [env]}, question="행위 전부 보여 줘"),
-                         ("본 행으로는 소켓 6건입니다.", ""))
-        last, schema = agent.model.seen[1]
-        self.assertIn("추가 행을 가져오지 못했습니다", last[-1]["content"])
-        self.assertNotIn("more", schema["properties"])
-
-
-class MoreRowsGateTests(unittest.TestCase):
-    def env(self):
-        return envelope("activities", 24, data=[activity(i) for i in range(1, 11)], run_id="rs01-s3",
-                        selector={"limit": 10, "offset": 0})
-
-    def test_a_list_question_is_answered_from_the_visible_rows(self):
-        model = Model({"answer": "소켓 6건입니다."})
-        AnswerNode(make_agent(model, calls=[]))._model_answer("파드 목록 보여 줘", {"status": "ok", "evidence": [self.env()]}, SCREEN)
-        self.assertNotIn("more", model.seen[0][1]["properties"])
-
-    def test_an_answer_written_with_more_is_kept_and_no_rows_are_read(self):
-        calls = []
-        model = Model({"answer": "소켓 6건입니다.", "more": [1]})
-        got = AnswerNode(make_agent(model, calls=calls))._model_answer(
-            "행위 전부 보여 줘", {"status": "ok", "evidence": [self.env()]}, SCREEN)
-        self.assertEqual((got, calls, len(model.seen)), (("소켓 6건입니다.", ""), [], 1))
+        answer, _ = self.answer(agent, env)
+        self.assertEqual(answer, "행위 24건 중 10건까지 읽었습니다.\n※ 행위: 전체 24건 중 10건까지 읽었습니다(모델 입력 한도).")
+        self.assertIn("[읽은 범위]\n- 행위: 전체 24건 중 10건까지 읽었습니다", agent.model.seen[0][0][-1]["content"])
 
 
 class EveryQuestionTests(unittest.TestCase):
@@ -220,8 +230,9 @@ class EveryQuestionTests(unittest.TestCase):
                "reputation": {"last_analysis_stats": {"malicious": 8, "suspicious": 0, "harmless": 48, "undetected": 36}}}
         result = {"status": "ok", "evidence": [envelope("indicators", 1, data=[row])]}
         answer = "45.9.148.108의 VirusTotal 판정은 악성 8건, 의심 0건, 정상 48건, 미탐지 36건입니다."
-        (text, source), model = self.compose(result, {"answer": answer + " 악성 판정이 88건입니다."},
+        (text, source), model = self.compose(result, {"answer": answer + " 악성 판정이 88건입니다."}, {"answer": answer},
                                              question="저장된 IoC 평판을 알려 줘")
+        self.assertIn("'88건/개': 결과에 없는 건수입니다.", model.seen[1][0][-1]["content"])
         self.assertIn("malicious=8개 suspicious=0개 harmless=48개 undetected=36개", model.seen[0][0][-1]["content"])
         self.assertIn("표시된 행 중 저장된 평판이 있는 지표 1건", text)
         self.assertEqual(source, "grounded")

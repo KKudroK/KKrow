@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from mcp_server.rrudrok_cli import CLITimeout, RrudrokCLI
-from mcp_server.service import MAX_SCAN_SECONDS, PAGE_ROWS, Service
+from mcp_server.service import PAGE_ROWS, Service
 
 
 class PagedCLI:
@@ -75,16 +75,23 @@ class MemoryQueryBackendTests(unittest.TestCase):
         self.assertEqual(result["evidence"]["data"][0]["remote_endpoint"], "[2001:0db8::1]:443")
         self.assertNotIn("preview_text", result["evidence"]["data"][0])
 
-    def test_bounded_incomplete_scan_does_not_report_definitive_zero(self):
-        cli = PagedCLI([{"comm": "ordinary", "host_pid": pid} for pid in range(1, PAGE_ROWS + 1)] +
-                       [{"comm": "target", "host_pid": PAGE_ROWS + 1}])
+    def test_scans_read_every_page_and_a_timed_out_page_stays_partial(self):
+        # 12-08: no page count or overall clock; 40 pages are read to the end.
+        rows = [{"comm": "ordinary", "host_pid": pid} for pid in range(1, PAGE_ROWS * 40 + 1)]
+        cli = PagedCLI(rows + [{"comm": "target", "host_pid": PAGE_ROWS * 40 + 1}])
         service = make_service(cli)
-        with patch("mcp_server.service.MAX_SCAN_PAGES", 1):
-            result = service.find_rows("run", "processes", where={"comm": "target"})
-        self.assertEqual(result["status"], "limited")
-        self.assertFalse(result["complete"])
-        self.assertEqual(result["scanned"], PAGE_ROWS)
-        self.assertEqual(service.find_rows("run", "processes", where={"comm": "target"})["matched"], 1)
+        result = service.find_rows("run", "processes", where={"comm": "target"})
+        self.assertEqual((result["status"], result["complete"], result["matched"]), ("ok", True, 1))
+        self.assertEqual(result["scanned"], PAGE_ROWS * 40 + 1)
+        original = cli.show_page
+
+        def second_page_times_out(path, view, *, offset, limit, **selectors):
+            if offset:
+                raise CLITimeout("rrudrok query timed out")
+            return original(path, view, offset=offset, limit=limit, **selectors)
+        cli.show_page = second_page_times_out
+        partial = service.find_rows("run", "processes", where={"comm": "target"})
+        self.assertEqual((partial["status"], partial["complete"], partial["scanned"]), ("limited", False, PAGE_ROWS))
 
     def test_typed_paths_preserve_exact_directory_and_basename_semantics(self):
         cli = PagedCLI([{"path": "/tmp/agent.conf", "cached_bytes": 0},
@@ -127,7 +134,7 @@ class MemoryQueryBackendTests(unittest.TestCase):
         with patch.object(cli, "run_json", side_effect=CLITimeout("rrudrok query timed out")) as run:
             result = service.find_rows("run", "sockets", where={"dst_ip": "192.0.2.5"})
         self.assertEqual((result["status"], result["complete"], result["scanned"]), ("limited", False, 0))
-        self.assertLessEqual(run.call_args.kwargs["timeout_s"], MAX_SCAN_SECONDS)
+        self.assertNotIn("timeout_s", run.call_args.kwargs)  # the CLI's own timeout (60 s), no shared clock
 
     def test_code_process_is_filtered_before_paging_and_detail_keeps_node(self):
         rows = [{"name": "main.main", "comm": "other", "unit_id": "other"}] * PAGE_ROWS

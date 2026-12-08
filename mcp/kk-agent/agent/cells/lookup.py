@@ -1,7 +1,6 @@
 """Scope exact read-only requests after a compatible screen is chosen."""
 import ipaddress
 import re
-import time
 
 from .. import memo
 from ..router import RouteDecision, safe_text
@@ -338,7 +337,6 @@ def network_delivery(agent, question, *, screens=(), pid=None):
 
 
 def _read_network_endpoint(agent, ip, *, origin, pod_source, owner, previous, http, send, tcp):
-    from mcp_server.service import MAX_SCAN_SECONDS
     from ..resolve import pod_scope
     from .query_fixed import checked_rows, expected_check
 
@@ -350,7 +348,6 @@ def _read_network_endpoint(agent, ip, *, origin, pod_source, owner, previous, ht
     if (pod_source or selected) and pod_uid is None:
         return {"status": "clarification", "message": "연결의 출발 파드를 하나 지정해 주세요."}
 
-    deadline = time.monotonic() + MAX_SCAN_SECONDS
     results = []
     checks = []
     compound = http and send
@@ -362,12 +359,10 @@ def _read_network_endpoint(agent, ip, *, origin, pod_source, owner, previous, ht
     def find(view, where, **filters):
         args = {"run_id": run_id, "view": view, "where": where, "limit": 10, **filters}
         check = expected_check(roles[view], args) if compound else None
-        if time.monotonic() >= deadline:
-            result = {"status": "limited"}
-        else:
-            result = agent.call("find_rows", args)
-            if check is not None:
-                check = checked_rows(check, result)
+        # Every check reads to the end (12-08: no shared 4-second clock); each call keeps its own timeout.
+        result = agent.call("find_rows", args)
+        if check is not None:
+            check = checked_rows(check, result)
         if check is not None:
             checks.append(check)
         result = {**result, "lookup_view": view}

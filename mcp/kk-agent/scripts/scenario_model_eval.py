@@ -41,7 +41,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="gpt-oss:20b")
     parser.add_argument("--host", default="http://127.0.0.1:11434")
-    parser.add_argument("--num-ctx", type=int, default=16384)
+    parser.add_argument("--num-ctx", type=int, default=65536)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--think", choices=("off", "low", "medium", "high"), default="medium")
     parser.add_argument("--sets", default="original,rephrased")
