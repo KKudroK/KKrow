@@ -38,6 +38,7 @@ TOOL_ARGUMENTS = {
 }
 APP_READ_ARGUMENTS = {
     "process_session_fragments": {"run_id", "pid", "process_name", "node", "process_key", "pod", "preview"},
+    "process_behavior": {"run_id", "owners"},
 }
 
 PAGE_ROWS = 128
@@ -1074,6 +1075,25 @@ class Service:
         self.audit.save_evidence(evidence)
         return {"status": "ok", **redact(metadata, self.roots), "evidence": evidence,
                 "analyst_previews": redact(result["analyst_previews"], self.roots)}
+
+    def process_behavior(self, run_id, *, owners):
+        from .process_behavior import read_process_behavior
+
+        if self.get_status(run_id).get("status") != "complete":
+            return {"status": "not_ready"}
+        result_dir = self._run(run_id)
+        path = result_dir if result_dir.is_file() else result_dir / "analysis.db"
+        try:
+            result = read_process_behavior(path, owners=owners, timeout_s=min(MAX_SCAN_SECONDS, self.config.limits.query_timeout_s))
+        except sqlite3.Error:
+            return {"status": "error", "error_code": "process_behavior_read_failed",
+                    "error": "프로세스에 연결된 역할 근거를 조회할 수 없습니다."}
+        if result.get("status") != "ok":
+            return result
+        evidence = shape(run_id, "process_behavior", result["data"], self.config.limits.result_bytes, self.roots,
+                         selector={"owners": owners}, summary={"total": result["data"]["owners"]})
+        self.audit.save_evidence(evidence)
+        return {"status": "ok", "evidence": evidence}
 
     def find_rows(self,run_id,view,where=None,fields=None,limit=20,**selectors):
         """Search bounded pages using validated fields and expose incomplete scans."""

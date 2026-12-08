@@ -347,6 +347,7 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, default=Path.cwd()/"config.toml")
     parser.add_argument("--once", help="질문 하나를 실행하고 종료; 승인 작업은 대기 상태로만 표시")
     parser.add_argument("--offline", action="store_true", help="Ollama 없이 고정 경로와 앱 흐름만 확인")
+    parser.add_argument("--scoped-process-evidence", action="store_true", help="소유자가 확인된 프로세스 근거만 추가 조회")
     parser.add_argument("--debug", action="store_true", help="Run interactive UI with randomized mock responses (no EC2/Ollama)")
     initial = parser.add_mutually_exclusive_group()
     initial.add_argument("--run", help="초기 분석 run 이름")
@@ -396,7 +397,7 @@ def _run(args, resources):
             service = MCPClientService.from_config(args.config)
         else:
             service = Service.from_config(args.config)
-        agent = InvestigationAgent(service, offline=args.offline)
+        agent = InvestigationAgent(service, offline=args.offline, scoped_process_evidence=args.scoped_process_evidence)
         if args.case:
             names = [entry["case_id"] for entry in service.call("list_dumps", {}).get("cases", [])]
             agent.handle("/case " + _case_input(service, args.case, names))

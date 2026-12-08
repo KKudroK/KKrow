@@ -20,6 +20,7 @@ ROWS = 10  # numbered rows per screen; memo.MAX_ITEMS is the same
 
 TITLES = {"summary": "전체 요약", "nodes": "노드", "pods": "파드 목록", "diff": "레플리카 비교", "pod": "파드 상세",
           "processes": "프로세스", "code": "코드", "sockets": "소켓", "between": "통신 관계", "sessions": "세션",
+          "process_behavior": "프로세스 역할 근거",
           "secrets": "비밀정보", "drift": "변조 흔적", "host-accesses": "호스트 접근", "indicators": "지표",
           "activities": "행위", "timeline": "타임라인", "log": "커널 로그", "find": "전체 검색",
           "anomalies": "코드 이상", "goroutines": "고루틴", "objects": "런타임 객체", "conntrack": "conntrack",

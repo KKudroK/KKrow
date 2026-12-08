@@ -174,13 +174,13 @@ class MCPClientService:
         allowed = TOOL_ARGUMENTS.get(name, APP_READ_ARGUMENTS.get(name))
         if allowed is None or not isinstance(arguments, dict) or set(arguments) - allowed:
             return {"status": "error", "error": "Unknown tool or unsupported arguments"}
-        if name == "process_session_fragments":
-            return self._trusted_call("_app_process_session_fragments", arguments)
+        if name in APP_READ_ARGUMENTS:
+            return self._trusted_call("_app_" + name, arguments)
         return self._submit(name, arguments)
 
     def _trusted_call(self, name: str, arguments: dict):
-        if name not in {"_app_approve", "_app_record_code", "_app_record_turn", "_app_select_case_file", "_app_select_run_dir",
-                        "_app_process_session_fragments"}:
+        if (name not in {"_app_approve", "_app_record_code", "_app_record_turn", "_app_select_case_file", "_app_select_run_dir"}
+                and not (name.startswith("_app_") and name.removeprefix("_app_") in APP_READ_ARGUMENTS)):
             raise ValueError("Unknown app operation")
         return self._submit(name, {**arguments, "capability": self._capability})
 

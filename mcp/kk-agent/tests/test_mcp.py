@@ -70,6 +70,14 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(reader("run-1", capability="c" * 48, pid=6189, preview=True)["status"], "ok")
         self.assertEqual(self.service.calls, [("process_session_fragments", {"run_id": "run-1", "pid": 6189, "preview": True})])
 
+    def test_role_evidence_requires_the_app_capability(self):
+        reader = self.server.tools["_app_process_behavior"]
+        owners = [{"node_id": "node-a", "process_key": "42:100"}]
+        self.assertEqual(reader("run-1", owners), {"status": "denied"})
+        self.assertEqual(self.service.calls, [])
+        self.assertEqual(reader("run-1", owners, capability="c" * 48)["status"], "ok")
+        self.assertEqual(self.service.calls, [("process_behavior", {"run_id": "run-1", "owners": owners})])
+
     def test_show_filters_reach_both_public_mcp_tools(self):
         for tool in ("get_result", "find_rows"):
             for view, filters in (("indicators", {"scope": "private", "distinct": True}),

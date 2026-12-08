@@ -296,7 +296,7 @@ def _verified_explanation(agent, intent, result, proposed, selected):
             or _REFERENCE.search(proposed) or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in proposed)
             or not selected):
         return None
-    behavior_views = {"activities", "code", "indicators", "sessions"}
+    behavior_views = {"activities", "code", "sessions", "sockets"}
     if intent == "process_purpose" and not any(claim["view"] in behavior_views for claim in selected):
         return None
     text = safe_evidence(proposed.strip())
@@ -371,7 +371,7 @@ def respond_checked(agent, plan, result, claims=None):
     selected = [candidates[key] for key in chosen]
     intent = plan["intent"]
     if intent == "process_purpose":
-        behavior = any(claim["view"] in ("activities", "code", "sessions", "indicators") for claim in claims)
+        behavior = any(claim["view"] in ("activities", "code", "sessions", "sockets") for claim in claims)
         lead = ("메모리에서 아래 프로세스와 연관된 관측을 확인했습니다. 관측한 동작으로 프로세스의 전체 역할은 확정할 수 없습니다."
                 if behavior else "프로세스의 식별 정보와 부모 관계를 확인했습니다. 이름·경로·부모 관계만으로 어떤 작업을 수행했는지는 판단할 수 없습니다.")
     elif intent == "incident_assessment":
@@ -381,6 +381,9 @@ def respond_checked(agent, plan, result, claims=None):
         lead = "아래는 메모리 결과에서 관측한 지표와 출처입니다. 지표의 관측만으로 악성을 판정할 수 없습니다."
     if proposed and (explanation := _verified_explanation(agent, intent, result, proposed, selected)):
         lead = explanation + "\n\n" + lead
+    if intent == "process_purpose" and result.get("purpose_behavior"):
+        summaries = [claim for claim in claims if claim["view"] in {"code", "sockets", "activities"}]
+        selected = [*summaries, *(claim for claim in selected if claim not in summaries)]
     if selected:
         lead += "\n" + render_claims(selected)
     return checked(result, lead, selected)

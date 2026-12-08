@@ -110,6 +110,13 @@ def create_server(service: Service, *, capability: str | None = None):
         return invoke("process_session_fragments", arguments)
 
     @server.tool()
+    def _app_process_behavior(run_id: str, owners: list[dict[str, str]], capability: str = "") -> dict:
+        """Read evidence belonging to the analyst interface's resolved process owners."""
+        if not trusted(capability):
+            return {"status": "denied"}
+        return invoke("process_behavior", {"run_id": run_id, "owners": owners})
+
+    @server.tool()
     def cleanup(target: str, dry_run: bool = True) -> dict:
         """Preview logs or reports to clean; execution requires app approval."""
         return invoke("cleanup", {"target": target, "dry_run": dry_run})

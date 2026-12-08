@@ -829,7 +829,12 @@ def _run_checked(agent, decision, plan, question):
     if intent == "process_memory":
         target = lookup.process_memory_target(agent, plan, question)
         if target:
-            return lookup.process_memory(agent, target)
+            if getattr(agent, "scoped_process_evidence", False) and target.get("needs_peer_scope"):
+                return grounded.checked({"status": "limited", "message": "현재 조회로는 특정 연결에서 오간 본문을 확인할 수 없습니다."}, None)
+            result = lookup.process_memory(agent, target)
+            if getattr(agent, "scoped_process_evidence", False) and result.get("status") != "ok":
+                return grounded.checked(result, None)
+            return result
         return grounded.checked({"status": "clarification", "message": "통신을 확인할 프로세스의 이름, 파드 또는 PID를 지정해 주세요."}, None)
 
     allowed = grounded.INCIDENT_VIEWS if intent == "incident_assessment" else {"indicators"}

@@ -143,6 +143,11 @@ def process_memory_target(agent, plan, question):
     if "pid" in target or "process_name" in target:
         return target
     if plan.get("basis") == "previous":
+        if getattr(agent, "scoped_process_evidence", False) and (agent.targets or {}).get("items"):
+            if identity := _previous_process(agent, run_id):
+                node, pid, key = identity
+                return {**target, "node": node, "pid": pid, "process_key": key}
+            return target
         if previous := memo.last_process_memory(agent.state):
             return {**previous, **target}
         if identity := _previous_process(agent, run_id):
