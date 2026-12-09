@@ -527,7 +527,9 @@ fn assemble_hybrid_drift_bytes(
         && (expected_bytes == 0 || expected_bytes <= MAX_ELF_BYTES)
         && (drift_kind == "memfd_fileless"
             || drift_kind == "modified_exec_vma"
-            || (drift_kind == "overlay_upper_artifact" && expected_bytes > 0)
+            || (drift_kind == "overlay_upper_artifact"
+                && expected_bytes > 0
+                && !page_cache_ranges.is_empty())
             || drift_kind == "unlinked_artifact"
             || path.starts_with("memfd:")
             || path.contains("/memfd:"));
@@ -1148,10 +1150,9 @@ pub(crate) fn populate_container_drift_v13(
             return Ok(());
         }
 
-        // Suppress unattributed host temp ghosts that yielded no recoverable bytes
+        // Suppress unattributed host/upper ghosts that yielded no recoverable bytes
         if pod_uid.is_none()
             && drift_kind != "memfd_fileless"
-            && drift_kind != "overlay_upper_artifact"
             && drift_kind != "modified_exec_vma"
             && drift_kind != "host_persistence_config"
             && drift_kind != "host_build_artifact"
@@ -1174,6 +1175,17 @@ pub(crate) fn populate_container_drift_v13(
                 .or_else(|| inode_address.map(str::to_string))
                 .unwrap_or_else(|| host_pid.map(|p| p.to_string()).unwrap_or_default())
         };
+        if drift_kind == "overlay_upper_artifact"
+            && backing_source == "vfs_residual"
+            && unlinked == 0
+            && seen.contains(&(
+                "unlinked_artifact".to_string(),
+                path.to_string(),
+                scope_key.clone(),
+            ))
+        {
+            return Ok(());
+        }
         let key = (drift_kind.to_string(), path.to_string(), scope_key);
         if !seen.insert(key) {
             return Ok(());

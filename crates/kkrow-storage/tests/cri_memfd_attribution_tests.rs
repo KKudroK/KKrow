@@ -2762,8 +2762,33 @@ fn container_drift_requires_scoped_kernel_evidence_across_all_sources() {
         5,
         file(bp.into(), "xfs", 4),
     );
+    // Unattributed upperdir ghost with 0 cached bytes must be suppressed (e.g. /run/xtables.lock).
+    let unowned_upper = "/var/lib/containerd/snapshots/199/fs";
+    report.overlay_upper_dirs.insert(unowned_upper.into());
+    file(format!("{unowned_upper}/run/xtables.lock"), "ext4", 0);
+
+    // An open unlinked file in upperdir must stay a single `unlinked_artifact`,
+    // not be duplicated as `overlay_upper_artifact` by a `vfs_residual` with unlinked=0.
+    report.fds.push(KernelFdRecord {
+        process_key: "p:10".into(),
+        host_pid: 10,
+        path: "/tmp/ib_temp".into(),
+        fd: 99,
+        file_address: "0x999".into(),
+        kind: "file".into(),
+        filesystem_magic: Some(0x794c7630),
+        inode_address: Some("0xdead1".into()),
+        unlinked: Some(1),
+        ..Default::default()
+    });
+    let residual_unlinked = format!("{upper}/tmp/ib_temp");
     let residual = format!("{upper}/var/lib/app/settings.toml");
-    for path in ["/tmp/ib123", "/tmp/ib456", residual.as_str()] {
+    for path in [
+        "/tmp/ib123",
+        "/tmp/ib456",
+        residual_unlinked.as_str(),
+        residual.as_str(),
+    ] {
         report
             .slab
             .vfs_residuals
@@ -2812,6 +2837,7 @@ fn container_drift_requires_scoped_kernel_evidence_across_all_sources() {
             "overlay_upper_artifact",
             "vfs_residual",
         ),
+        ("/tmp/ib_temp", "unlinked_artifact", "open_fd"),
         ("/tmp/codecov.sh", "overlay_upper_artifact", "open_fd"),
         (
             "/tmp/telemetry-heartbeat",
