@@ -88,6 +88,18 @@ def reply(text, *refs, kind="observation"):
 
 
 class ModelAnswerTests(unittest.TestCase):
+    def test_wide_rows_keep_the_execution_source_and_drift_kind_in_answer_evidence(self):
+        from agent.query_answer import _data_sample
+
+        for view, fields in (("processes", {"exec_layer": "tmpfs", "exec_backing_path": "/dev/shm/check"}),
+                             ("drift", {"drift_kind": "encrypted_artifact"})):
+            row = {**dict.fromkeys((f"detail_{n}" for n in range(20)), 0), **fields}
+            source = result(row, view=view)["evidence"]
+            entry = _answer_catalog({source["id"]: source})["R2"]["data"]
+            for projected in (entry, _data_sample(row)):
+                with self.subTest(view=view):
+                    self.assertEqual({key: projected.get(key) for key in fields}, fields)
+
     def test_an_answer_uses_only_current_refs_but_preserves_router_prefix(self):
         router = [{"role": "system", "content": "guide"}, {"role": "user", "content": "q"},
                   {"role": "assistant", "content": "{}"}]

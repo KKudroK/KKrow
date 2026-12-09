@@ -19,7 +19,8 @@ _JOIN_FIELDS = {"host_pid", "process_key", "session_id", "pod_uid", "sock_addr",
                 "file_id", "unit_id", "src_ip", "dst_ip", "remote_ip", "orig_dst_ip", "path", "node_id"}
 _NODE_SCOPED = {"host_pid", "process_key", "sock_addr", "socket_addr", "file_id", "unit_id"}
 _JOIN_VIEWS = sorted(set(ROW_FIELDS) - {"inputs", "secrets"})
-_SAMPLE_FIRST = ("node_id", "host_pid", "process_key", "comm", "pod_uid", "pod_name", "owners", "session_id")
+_SAMPLE_FIRST = ("node_id", "host_pid", "process_key", "comm", "pod_uid", "pod_name", "owners", "session_id",
+                 "exec_layer", "exec_backing_path", "drift_kind")
 _REDACTED = re.compile(r"\[(?:REDACTED|LOCAL_PATH|PATH)\]")
 _OUTBOUND_CLAIM = re.compile(r"유출|탈취|반출|(?:전송|송신|전달)\s*(?:성공|했|됐|되었|완료)|exfiltrat|sent successfully", re.I)
 _EXECUTION_CLAIM = re.compile(r"실제로\s*(?:호출|실행)|실행\s*(?:됐|되었|성공)|실제 실행|ran successfully", re.I)

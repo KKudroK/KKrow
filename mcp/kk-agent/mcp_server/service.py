@@ -105,7 +105,7 @@ ROW_FIELDS = {view: frozenset(names.split()) for view, names in {
     "coverage": "subsystem state status coverage_state detail reason source_kind input_id",
     "diagnostics": "severity code phase subsystem source_kind input_id",
     "pods": "namespace name state lifecycle pod_ip node_id target_dump_count live_proc_count workload_stem",
-    "processes": "process.host_pid process.comm process.exe_path process_key pid host_ppid ppid exe_path spoofed_comm lifecycle parent_process_key parent_comm start_time_ns end_time_ns uid gid euid cap_effective",
+    "processes": "process.host_pid process.comm process.exe_path process.exec_layer process.exec_backing_path process_key pid host_ppid ppid exe_path exec_layer exec_backing_path spoofed_comm lifecycle parent_process_key parent_comm start_time_ns end_time_ns uid gid euid cap_effective",
     "threads": "thread_key tid tgid syscall_name syscall_number thread_state exe_path",
     "anomalies": "anomaly_kind kind severity address path",
     "vmas": "vma_id start_va end_va start_addr end_addr path perms flags file_offset inode_addr inode_number unlinked is_anonymous is_exec is_executable is_writable inode",

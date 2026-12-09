@@ -9,7 +9,7 @@ from mcp_server.rrudrok_cli import VALUE_MATCHES, option_arguments
 from . import memo
 
 
-FIELDS = ("kind", "query", "value_match", "scope", "destination_scope", "option")
+FIELDS = ("kind", "query", "value_match", "scope", "destination_scope", "option", "exec_layer")
 SCOPE_FIELDS = ("scope", "destination_scope")
 REFINEMENT_FILTERS = {("conntrack", "orig_dst_ip"): ("destination_ip", "destination_match")}
 _ADDRESS_FRAGMENT = re.compile(r"[0-9a-fA-F.:]{1,80}")
@@ -215,6 +215,6 @@ def bind(state, screen, question):
     if screen.get("value_match") and not screen.get("query"):
         raise ValueError("A value match requires a query")
     option_arguments(screen["view"], screen.get("option"), **{
-        name: screen[name] for name in (*SCOPE_FIELDS, "value_match") if name in screen
+        name: screen[name] for name in (*SCOPE_FIELDS, "value_match", "exec_layer") if name in screen
     })
     return screen, inherited

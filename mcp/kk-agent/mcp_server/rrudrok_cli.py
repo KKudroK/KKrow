@@ -30,7 +30,8 @@ COMMANDS = {
     "summary": {}, "nodes": {}, "inputs": {"kind": "--kind"}, "coverage": {"query": "--subsystem"},
     "diagnostics": {"kind": "--severity", "query": "--code"},
     "pods": {"kind": "--state", "query": "--namespace"}, "pod": {"section": None},
-    "processes": {"kind": "--lifecycle", "query": "--comm", "exclude_namespace": "--exclude-namespace"},
+    "processes": {"kind": "--lifecycle", "query": "--comm", "exclude_namespace": "--exclude-namespace",
+                  "exec_layer": "--exec-layer"},
     "threads": {"query": "--syscall"}, "anomalies": {"kind": "--kind"}, "vmas": {"query": "--path"},
     "namespaces": {"kind": "--kind"}, "open-files": {"kind": "--kind", "query": "--path"},
     "files": {"query": "--path", "exclude_namespace": "--exclude-namespace"}, "pipes": {},
@@ -55,10 +56,11 @@ COMMANDS = {
 OPTION_LIMIT = 3
 INTERNAL_OPTIONS = frozenset({"group_namespace"})
 SHOW_FILTERS = ("scope", "destination_scope", "destination_ip", "destination_match", "destination_counts",
-                "value_match", "distinct", "target_only", "exclude_namespace", "comm")
+                "value_match", "distinct", "target_only", "exclude_namespace", "comm", "exec_layer")
+EXEC_LAYERS = ("overlay_lower", "overlay_upper", "tmpfs", "memfd", "volume", "unlinked", "unknown")
 IP_SCOPES = ("public", "private", "link_local", "loopback", "other")
 VALUE_MATCHES = ("prefix", "contains", "eq")
-TYPED_QUERY_FILTERS = ("scope", "destination_scope", "destination_ip", "destination_match", "value_match")
+TYPED_QUERY_FILTERS = ("scope", "destination_scope", "destination_ip", "destination_match", "value_match", "exec_layer")
 OPTIONS = {
     "pods": {"group_namespace": ("--group-by-namespace",)},
     "sockets": {"filters": ("--filters",), "timewait": ("--timewait-only",)},
@@ -130,6 +132,8 @@ def option_arguments(view, option, **filters):
             raise ValueError("Invalid destination IP scope")
         if name in ("value_match", "destination_match") and value not in VALUE_MATCHES:
             raise ValueError("Invalid value match")
+        if name == "exec_layer" and (not isinstance(value, str) or value.lower() not in EXEC_LAYERS):
+            raise ValueError("Invalid exec_layer")
         values = value if name == "exclude_namespace" and isinstance(value, list) else [value]
         arguments.extend((flag, selector(item, name)) for item in values)
     return tuple(dict.fromkeys(arguments))

@@ -17,7 +17,7 @@ from collections import Counter
 # Category fields counted for each list view, in display order (rrudrok Schema v13 rows).
 GROUPS = {
     "pods": ("state",),
-    "processes": ("lifecycle",),
+    "processes": ("lifecycle", "exec_layer"),
     "drift": ("drift_kind",),
     "secrets": ("secret_kind",),
     "sessions": ("protocol", "source_kind"),
@@ -161,8 +161,14 @@ def pod_rank(row: dict) -> tuple:
     return (dumps <= 0, live <= 0, "dead" in state or "residual" in state, not row.get("pod_name"))
 
 
+def _process_row(row):
+    if isinstance(row, dict) and isinstance(row.get("process"), dict):
+        return {**row, **row["process"]}
+    return row
+
+
 def _pid_of(row):
-    proc = row.get("process") if isinstance(row, dict) and isinstance(row.get("process"), dict) else row
+    proc = _process_row(row)
     return (proc.get("host_pid"), proc.get("ppid")) if isinstance(proc, dict) else (None, None)
 
 
@@ -195,7 +201,9 @@ def tree_order(rows: list) -> list:
 
 _DRIFT_RANK = {kind: n for n, kind in enumerate((
     "memfd_fileless", "identity_mismatch", "modified_exec_vma", "unlinked_artifact", "host_socket_mount",
-    "writable_container_artifact", "temporary_archive", "host_build_artifact", "oci_image_document",
+    "overlay_upper_artifact", "tmpfs_artifact", "volume_artifact", "encrypted_artifact",
+    "writable_container_artifact",  # Earlier v13 databases used this undivided kind.
+    "temporary_archive", "host_build_artifact", "oci_image_document",
     "host_persistence_config"))}
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
@@ -347,6 +355,8 @@ def native_pod_counts(page):
 
 
 def _list(view, rows):
+    if view == "processes":
+        rows = [_process_row(row) for row in rows]
     out = {"total": len(rows)}
     groups = {}
     for key in GROUPS.get(view, ()):
@@ -470,9 +480,12 @@ def _pod(data, section):
                 peers.append(pod_label(rel, side) or _text(rel.get(side + "endpoint"), 60) or "(상대 미상)")
             out["peers"] = _count(peers)
     if not sections or "tree" in sections:
-        procs = [p for p in data.get("processes") or [] if isinstance(p, dict)]
+        procs = [_process_row(p) for p in data.get("processes") or [] if isinstance(p, dict)]
         if procs:
             out["comms"] = _count(_text(p.get("comm"), 40) for p in procs)
+            layers = _count(_text(p.get("exec_layer"), 30) for p in procs)
+            if layers:
+                out["exec_layers"] = layers
             flagged = [p for p in procs if process_flags(p)]
             if flagged:
                 out["flagged"] = [{"pid": p.get("host_pid"), "comm": _text(p.get("comm"), 40),

@@ -115,6 +115,44 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(result["status"], "ok", result)
         return result
 
+    def test_drift_pages_rank_and_count_new_and_legacy_kinds(self):
+        kinds = ("memfd_fileless", "overlay_upper_artifact", "tmpfs_artifact", "volume_artifact",
+                 "encrypted_artifact", "writable_container_artifact", "host_persistence_config")
+        rows = [{"drift_kind": kind} for kind in reversed(kinds)]
+        for view, raw, selectors in (("drift", rows, {}), ("pod", {"drift_files": rows}, {"pod": "u", "section": "drift"})):
+            with self.subTest(view=view), patch.object(self.cli, "show", return_value=raw):
+                result = self.get(view, **selectors)
+                env = result["evidence"]
+                data = env["data"] if view == "drift" else env["data"]["drift_files"]
+                counts = env["digest"]["groups"]["drift_kind"] if view == "drift" else env["digest"]["drift_files_kinds"]
+                self.assertEqual([row["drift_kind"] for row in data], list(kinds))
+                self.assertEqual(counts, dict.fromkeys(kinds, 1))
+                for kind in kinds:
+                    self.assertIn(kind, render_result(result))
+
+    def test_process_layers_and_paths_in_lists_and_pod_details(self):
+        rows = [{"host_pid": 1, "comm": "init", "exec_layer": "overlay_lower"},
+                {"pod_name": "worker-pod", "process": {"host_pid": 2, "ppid": 1, "comm": "worker",
+                                                       "exec_layer": "tmpfs", "exec_backing_path": "/dev/shm/worker"}},
+                {"host_pid": 3, "exec_layer": None, "exec_backing_path": None},
+                {"host_pid": 4}, {"host_pid": 5, "exec_layer": "unknown"}]
+        for view, raw, selectors in (("processes", rows, {}), ("pod", {"processes": rows}, {"pod": "u", "section": "tree"})):
+            with self.subTest(view=view), patch.object(self.cli, "show", return_value=raw):
+                result = self.get(view, **selectors)
+                digest = result["evidence"]["digest"]
+                counts = digest["groups"]["exec_layer"] if view == "processes" else digest["exec_layers"]
+                self.assertEqual(counts, {"overlay_lower": 1, "tmpfs": 1, "unknown": 1})
+                if view == "processes":
+                    self.assertEqual(digest["by_pod"]["worker-pod"], 1)
+                text = render_result(result)
+                self.assertIn("실행 파일 출처 tmpfs", text)
+                self.assertIn("근거 경로 /dev/shm/worker", text)
+                self.assertNotIn("근거 경로 None", text)
+        with patch.object(self.cli, "show", return_value=rows[1:2]):
+            self.assertIn("exec_layer=tmpfs", render_result(self.get("processes", exec_layer="tmpfs")))
+        with patch.object(self.cli, "show", return_value=rows[2:4]):
+            self.assertNotIn("실행 파일 출처", render_result(self.get("processes")))
+
     def test_pods_are_counted_whole_and_listed_important_first(self):
         result = self.get("pods")
         self.assertTrue(self.cli.calls[-1][1]["all"])

@@ -28,13 +28,14 @@ POD_VIEWS = ("processes", "code", "sockets", "between", "sessions", "secrets", "
              "open-files", "objects", "goroutines", "bindings", "vmas")
 # A pod picked earlier does not narrow these lists of the whole run.
 RUN_VIEWS = ("summary", "nodes", "pods", "diff", "log", "conntrack", "files", "diagnostics", "namespaces")
-SELECTORS = ("kind", "query", "section", "option", "comm", "exclude_namespace", "scope", "destination_scope",
+SELECTORS = ("kind", "query", "section", "option", "comm", "exec_layer", "exclude_namespace", "scope", "destination_scope",
              "destination_ip", "destination_match", "destination_counts", "value_match")
 
 # kind values each screen accepts (rrudrok_cli.COMMANDS says which flag).
+CONTAINER_DRIFT_KINDS = ("overlay_upper_artifact", "tmpfs_artifact", "volume_artifact", "encrypted_artifact")
 KINDS = {
     "drift": ("memfd_fileless", "identity_mismatch", "host_socket_mount", "modified_exec_vma",
-              "unlinked_artifact", "writable_container_artifact", "temporary_archive",
+              "unlinked_artifact", *CONTAINER_DRIFT_KINDS, "writable_container_artifact", "temporary_archive",
               "host_persistence_config", "host_build_artifact", "oci_image_document"),
     "secrets": ("k8s_sa_jwt", "env_secret", "runtime_credential", "symmetric_key", "bearer_token",
                 "db_credential", "cloud_credential", "tls_private_key"),
@@ -71,7 +72,11 @@ KIND_WORDS = {
     "host_socket_mount": ("host_socket", "호스트 소켓", "소켓 마운트"),
     "modified_exec_vma": ("exec_vma", "vma", "실행 메모리"),
     "unlinked_artifact": ("unlinked", "삭제", "지워진", "지운", "지웠"),
-    "writable_container_artifact": ("writable", "쓰기 가능"),
+    "overlay_upper_artifact": ("overlay_upper", "upper", "upperdir", "상위 레이어", "쓰기 레이어"),
+    "tmpfs_artifact": ("tmpfs", "dev/shm"),
+    "volume_artifact": ("volume_artifact", "볼륨 실행", "볼륨에서 실행"),
+    "encrypted_artifact": ("encrypted", "암호화 파일", "암호화된 파일", "랜섬"),
+    "writable_container_artifact": ("writable", "쓰기 가능", "구버전 쓰기 흔적"),
     "temporary_archive": ("archive", "압축"),
     "host_persistence_config": ("persistence", "지속성", "자동 실행 설정", "cron", "systemd"),
     "host_build_artifact": ("build_artifact", "빌드 산출물", "이미지 빌드"),
@@ -240,11 +245,11 @@ POD_SECTIONS = ("tree", "net", "sessions", "secrets", "drift", "host-access", "a
 # it ("이미 죽은" → exited_slab). Names alone ("namespaces=host") left the
 # model guessing, and code then threw away whatever did not match a word list
 # (12-03: 24 of 45 rephrased questions lost a correct condition).
-PLAN_SCREENS = """[화면] 화면 이름 뒤 괄호가 그 화면에만 쓰는 kind·query·option과 뜻이다.
-현황: summary 전체 건수·분석 상태·수집 노드 / nodes 노드 / pods: 관측된 Kubernetes 파드 목록. 범위가 없으면 현재 run 전체를 읽는다. group_by=namespace는 파드 관측에 나타난 Kubernetes 네임스페이스 목록이다. / pod: 지정한 파드 하나의 상세(section). / diff 같은 워크로드 레플리카끼리 차이 / diagnostics 분석 경고·오류·빠진 이유(kind warning, error; query=진단 코드).
-프로세스·코드: processes 프로세스(query=이름 앞부분; kind live=실행 중, exited_slab=종료 뒤 커널에 남은 프로세스, core_only=코어 덤프에만, census_only=목록에만; option unlinked=실행 파일이 삭제됨, cred=권한·자격이 바뀜). code 메모리에서 복원한 함수(query=함수 이름 예 main.main; kind go, c, rust). vmas 메모리 매핑(query=경로). goroutines Go 고루틴·스택(query=함수). objects 런타임 객체(query=검색어). bindings 프로세스·런타임 객체와 커널 자원 연결(kind는 go, native, rust 중 하나. query=객체 ID, comm=프로세스 이름. option socket=소켓 연결만, object_backed=같은 노드와 수집 대상에서 실제 객체가 확인된 연결만).
+PLAN_SCREENS = """[화면] 괄호 안은 화면별 조회 조건이다.
+현황: summary 전체 건수·분석 상태·수집 노드 / nodes 노드 / pods 관측 파드 목록(기본 범위는 현재 run 전체, group_by=namespace는 관측된 Kubernetes 네임스페이스 목록) / pod 파드 하나의 상세(section) / diff 같은 워크로드 레플리카끼리 차이 / diagnostics 분석 경고·오류·빠진 이유(kind warning, error; query=진단 코드).
+프로세스·코드: processes(query=이름 앞부분, kind live=실행 중, exited_slab=종료 후 커널에 남음, core_only=코어에만, census_only=목록에만, option unlinked=실행 파일 삭제, cred=권한 변경). exec_layer(--exec-layer)는 실행 파일 출처로 선택(overlay_lower, overlay_upper, tmpfs, memfd, volume, unlinked, unknown). exec_backing_path는 근거 경로. code 메모리에서 복원한 함수(query=함수 이름 예 main.main; kind go, c, rust). vmas 메모리 매핑(query=경로). goroutines Go 고루틴·스택(query=함수). objects 런타임 객체(query=검색어). bindings 객체와 커널 자원 연결(kind go, native, rust, query=객체 ID, comm=프로세스 이름, option socket=소켓만, object_backed=같은 노드·수집 대상에서 객체가 확인된 연결만).
 통신·데이터: sockets 소켓과 소유 프로세스·파드(query=IP나 포트; option filters=소켓에 붙은 cBPF·BPF 패킷 필터, timewait=TIME_WAIT로 남은 연결). conntrack 커널 연결 추적, 끝난 연결 흔적(query=IP나 포트). between 파드·노드 사이 통신 관계(query=상대 파드·IP; option cross_node=서로 다른 노드 사이만). sessions 복원한 요청·세션(kind http, grpc, tls, k8s_api; query=URI·호스트·IP). buffers 소켓·런타임 버퍼(query=텍스트). carved 복원한 프로토콜·본문 조각(query=텍스트).
-흔적·자격증명: secrets 자격증명(kind k8s_sa_jwt=SA 토큰, env_secret=환경변수 비밀, runtime_credential=런타임 자격, symmetric_key=대칭키, bearer_token, db_credential=DB 계정·비밀번호, cloud_credential=클라우드·IMDS 자격, tls_private_key=TLS 개인키; option cross_pod=같은 값이 여러 파드에, cross_node=여러 노드에, sightings=값이 발견된 위치). drift 컨테이너 시작 뒤 변조 흔적(query=경로; kind memfd_fileless=파일 없이 메모리에서 실행, identity_mismatch=이름·경로 위장, modified_exec_vma=실행 메모리 변조, unlinked_artifact=삭제됐지만 남은 파일, host_socket_mount=호스트 소켓 마운트, writable_container_artifact=새로 쓴 파일, temporary_archive=임시 압축, host_persistence_config=호스트 자동 실행 설정, host_build_artifact, oci_image_document; option unlinked=링크가 끊긴 것만). files 파일·페이지 캐시(query=경로; option unlinked=삭제된 파일, cached=캐시에 남은 파일). open-files 지금 열려 있는 파일 디스크립터(query=경로). host-accesses 호스트 자원 접근(kind held_file=호스트 파일을 열고 있음, mapped_mount=호스트 경로 마운트, device_node=장치 파일). namespaces: Linux 커널의 격리 네임스페이스(kind net=네트워크; option host=호스트 네임스페이스). indicators: 메모리에서 관측한 IOC 목록과 건수(kind ip, domain, url, sha256; query=지표 값; option public=공인 IP만, distinct=중복 값 묶기, with_reputation=DB에 저장된 VirusTotal 평판이 있는 지표만 읽고 악성 판정 수가 높은 순으로 정렬한다. 악성 판정 수가 같으면 의심 판정 수가 높은 순이다). find 모든 색인에서 검색어 하나(query 필수).
+흔적·자격증명: secrets 자격증명(kind k8s_sa_jwt=SA 토큰, env_secret=환경변수 비밀, runtime_credential=런타임 자격, symmetric_key=대칭키, bearer_token, db_credential=DB 계정·비밀번호, cloud_credential=클라우드·IMDS 자격, tls_private_key=TLS 개인키; option cross_pod=같은 값이 여러 파드에, cross_node=여러 노드에, sightings=값이 발견된 위치). drift 파일 변조 흔적(query=경로, kind overlay_upper_artifact=쓰기 레이어에 추가·수정된 파일, tmpfs_artifact=파드의 메모리 파일, volume_artifact=파드 볼륨의 실행 파일 매핑, encrypted_artifact=암호화 흔적, writable_container_artifact=구버전 쓰기 흔적, memfd_fileless=파일 없이 메모리 실행, identity_mismatch=이름·경로 위장, modified_exec_vma=실행 메모리 변조, unlinked_artifact=삭제 후 남은 파일, host_socket_mount=호스트 소켓 마운트, temporary_archive=임시 압축, host_persistence_config=호스트 자동 실행 설정, host_build_artifact, oci_image_document; option unlinked=링크가 끊긴 것만). files 파일·페이지 캐시(query=경로; option unlinked=삭제된 파일, cached=캐시에 남은 파일). open-files 지금 열려 있는 파일 디스크립터(query=경로). host-accesses 호스트 자원 접근(kind held_file=호스트 파일을 열고 있음, mapped_mount=호스트 경로 마운트, device_node=장치 파일). namespaces: Linux 커널의 격리 네임스페이스(kind net=네트워크; option host=호스트 네임스페이스). indicators: 메모리에서 관측한 IOC 목록과 건수(kind ip, domain, url, sha256; query=지표 값; option public=공인 IP만, distinct=중복 값 묶기, with_reputation=저장된 VirusTotal 평판만, 악성 판정 수 내림차순(동률이면 의심 판정 수 내림차순)). find 모든 색인에서 검색어 하나(query 필수).
 행위·시간: activities 누가 무엇을 했는지(query=대상; kind는 동사 9가지: start=컨테이너 안에서 프로세스 시작, close=프로세스 종료, clone=자식 프로세스 생성, open=파일 열기, exec=파일 실행, read=읽기, write=쓰기, send=보냄·내보냄, receive=받음. 접속·연결·삭제·권한 변경·네임스페이스 진입을 나타내는 동사는 없다: 연결은 sockets·conntrack, 삭제된 파일은 files에 남는다). timeline 시간순 행위(kind in_progress=수집 순간 진행 중, retained=남아 있음, residual=잔존 흔적). log 커널 로그(query=검색어).
 processes·files·activities·timeline 공통 조건은 option target_only=수집 대상 파드만, exclude_namespace=제외할 네임스페이스 이름 목록."""
 
@@ -271,7 +276,7 @@ VIEW_MANUAL = """[화면 설명서] rrudrok 분석 결과 화면. 화면 하나�
 - pod: 선택된 파드 하나의 상세. section으로 일부만 본다: tree(프로세스), net(통신 상대·소켓), sessions, secrets, drift, host-access(호스트 접근), activities(행위), diff(레플리카 차이). section 없으면 개요.
 - diff: 같은 워크로드의 레플리카끼리 미리 비교해 둔 차이(종류 process/drift/network/secret…, 심각도). 정상 레플리카와 뭐가 다른지 물을 때.
 2단계 프로세스·코드
-- processes: 프로세스(살아 있는·종료 후 남은·코어에만 있는). 실행 파일 경로, 부모, 이름 위장(spoofed_comm). kind: live, exited_slab, core_only, census_only. query는 프로세스 이름(comm, 앞부분 가능). option: unlinked(실행 파일 삭제), cred(권한 변경), target_only(수집 대상 파드만).
+- processes: 이름(query=comm 앞부분), 실행 경로, 부모, 이름 위장(spoofed_comm). kind는 live, exited_slab, core_only, census_only. exec_layer(--exec-layer)는 실행 파일 출처로 고른다(대소문자 무관, 값 전체 일치). 이미지 overlay_lower, 쓰기 레이어 overlay_upper, 메모리 tmpfs·memfd, 볼륨 volume, 삭제 unlinked, 판별 불가 unknown. exec_backing_path는 근거 경로다. 두 필드 모두 미기록이면 null. option은 unlinked(실행 파일 삭제), cred(권한 변경), target_only(수집 대상 파드).
 - code: 메모리에서 복원한 함수(Go·C·Rust). query에 함수 이름(예: main.main)을 주면 그 함수의 의사코드·호출하는 함수·문자열을 보여 주고, 없으면 함수 목록. 같은 이름 함수가 여러 프로세스에 있으면 후보를 보여 준다. kind는 언어(go, c, rust).
 - vmas: 프로세스의 가상 메모리 매핑 범위와 권한. query는 매핑 경로.
 - goroutines: Go 런타임 고루틴과 스택 프레임. query는 함수 이름.
@@ -286,7 +291,7 @@ VIEW_MANUAL = """[화면 설명서] rrudrok 분석 결과 화면. 화면 하나�
 - carved: 분리해 복원한 프로토콜·본문 조각의 메타데이터를 본다. query는 텍스트 검색어.
 4단계 흔적·자격증명
 - secrets: 가려진 자격증명 메타데이터와 출처 파드. kind: k8s_sa_jwt, env_secret, runtime_credential, symmetric_key, bearer_token, db_credential, cloud_credential, tls_private_key. option: cross_pod(여러 파드), cross_node(여러 노드), sightings(발견 위치).
-- drift: 컨테이너 시작 뒤 생긴 변조 흔적. kind: memfd_fileless(파일 없이 메모리에서 실행), identity_mismatch(실행 이름·경로 불일치), host_socket_mount(호스트 소켓·타 파드 경로 마운트), modified_exec_vma(변조된 실행 메모리), unlinked_artifact(삭제됐지만 남은 파일), writable_container_artifact, temporary_archive, host_persistence_config(호스트 자동 실행 설정), host_build_artifact, oci_image_document. query는 경로 검색어, option unlinked는 링크가 끊긴 흔적만.
+- drift: 파일 변조 흔적. kind는 overlay_upper_artifact(이미지 빌드 뒤 쓰기 레이어에 추가·수정), tmpfs_artifact(파드 메모리 파일, 예 /dev/shm), volume_artifact(파드 볼륨에서 실행용으로 매핑), encrypted_artifact(암호화 흔적, 예 .enc·.locked), writable_container_artifact(구버전 v13 쓰기 흔적). 그 외 memfd_fileless(메모리 실행), identity_mismatch(이름·경로 불일치), host_socket_mount(호스트 소켓 마운트), modified_exec_vma(실행 메모리 변조), unlinked_artifact(삭제 후 남은 파일), temporary_archive, host_persistence_config, host_build_artifact, oci_image_document. query는 경로, option unlinked는 삭제 파일만.
 - files: 복원한 파일·페이지 캐시 메타데이터. query는 경로, option: unlinked(삭제 파일), cached(페이지 캐시에 남은 파일), target_only(수집 대상 파드만).
 - open-files: 프로세스가 현재 열고 있는 파일 디스크립터와 연결 자원. 과거에 파일을 연 행위는 activities. query는 경로.
 - host-accesses: 컨테이너가 호스트 자원에 닿은 경로(호스트 파일을 열고 있음·호스트 경로 마운트·장치 파일), 심각도. kind: held_file, mapped_mount, device_node.

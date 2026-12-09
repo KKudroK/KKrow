@@ -168,7 +168,8 @@ _ANSWER_ROWS = 24
 _ANSWER_BYTES = 4600
 _ROW_KEYS = ("node_id", "host_pid", "process_key", "comm", "name", "pod_name", "subject_label", "verb",
              "object_label", "protocol", "direction", "state", "certainty", "temporal_state", "lifecycle",
-             "path", "exe_path", "local_endpoint", "remote_endpoint", "src_ip", "dst_ip", "src_port", "dst_port",
+             "path", "exe_path", "exec_layer", "exec_backing_path", "drift_kind",
+             "local_endpoint", "remote_endpoint", "src_ip", "dst_ip", "src_port", "dst_port",
              "indicator_value", "reputation", "status", "source_kind", "owners")
 _COUNT = re.compile(r"(?<![0-9.:])(\d{1,7})\s*(?:건|개|곳|명|종)")
 _SENTENCE = re.compile(r"(?<=[.!?。])[ \t]+")
