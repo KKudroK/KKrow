@@ -4,6 +4,7 @@ use kkrow_core::paging::PageTable;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 const VM_READ: u64 = 0x1;
@@ -12,8 +13,14 @@ const VM_EXEC: u64 = 0x4;
 const VM_SHARED: u64 = 0x8;
 const PAGE_MAPPING_ANON: u64 = 0x1;
 const MAX_VMAS_PER_MM: usize = 4096;
+pub(crate) const TMPFS_MAGIC: u64 = 0x0102_1994;
+pub(crate) const OVERLAYFS_MAGIC: u64 = 0x794c_7630;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) fn is_virtual_overlay(fs_type: Option<&str>, magic: Option<u64>) -> bool {
+    fs_type == Some("overlay") || magic == Some(OVERLAYFS_MAGIC)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KernelVmaEntry {
     pub process_key: String,
     pub host_pid: i64,
@@ -24,12 +31,24 @@ pub struct KernelVmaEntry {
     pub perms: String,
     pub vm_pgoff: u64,
     pub file_path: String,
+    #[serde(default)]
+    pub backing_path: Option<String>,
+    #[serde(default)]
+    pub backing_fs_type: Option<String>,
     pub file_path_basis: Option<String>,
     pub file_path_error: Option<String>,
     pub inode_address: Option<String>,
     pub s_magic: Option<u64>,
     pub is_anonymous_exec: bool,
     pub is_unlinked_exec: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecBackingInfo {
+    pub backing_path: Option<String>,
+    pub backing_fs_type: Option<String>,
+    pub s_magic: Option<u64>,
+    pub unlinked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,164 +96,308 @@ pub fn walk_mm_vmas(
     host_pid: i64,
     mm_va: u64,
 ) -> Vec<KernelVmaEntry> {
-    if !is_kvaddr(mm_va) {
-        return Vec::new();
-    }
+    let mut out = Vec::new();
+    let pgoff = kernel
+        .isf
+        .field_offset("vm_area_struct", "vm_pgoff")
+        .unwrap_or(80);
+    visit_vmas(kernel, mm_va, false, |vma_va, mut vma| {
+        vma.process_key = process_key.to_string();
+        vma.host_pid = host_pid;
+        vma.vma_address = format!("{vma_va:#x}");
+        vma.perms = format_vma_perms(vma.vm_flags);
+        vma.vm_pgoff = kernel.layer.read_u64(vma_va + pgoff).unwrap_or(0);
+        out.push(vma);
+        ControlFlow::Continue(())
+    });
+    out.sort_by_key(|v| v.vm_start);
+    out
+}
 
-    let mut vma_addrs: Vec<u64> = Vec::new();
+fn field_pointer(kernel: &LinuxKernel, base: u64, offset: Option<u64>) -> Option<u64> {
+    kernel
+        .layer
+        .read_u64(base.checked_add(offset?)?)
+        .ok()
+        .filter(|&v| is_kvaddr(v))
+}
+
+fn inode_unlinked(kernel: &LinuxKernel, inode: u64) -> Option<bool> {
+    let offset = kernel.isf.field_offset("inode", "i_nlink")?;
+    Some(kernel.layer.read_u32(inode.checked_add(offset)?).ok()? == 0)
+}
+
+fn read_file_backing(
+    kernel: &LinuxKernel,
+    file: u64,
+    visible_path: Option<&str>,
+) -> (Option<u64>, ExecBackingInfo) {
+    let field = |ty, name| kernel.isf.field_offset(ty, name);
+    let inode = field_pointer(kernel, file, field("file", "f_inode"));
+    let sb = inode.and_then(|i| field_pointer(kernel, i, field("inode", "i_sb")));
+    let s_magic = sb.and_then(|s| {
+        kernel
+            .layer
+            .read_u64(s.checked_add(field("super_block", "s_magic")?)?)
+            .ok()
+    });
+    let fs_type = sb
+        .and_then(|s| field_pointer(kernel, s, field("super_block", "s_type")))
+        .and_then(|t| field_pointer(kernel, t, field("file_system_type", "name")))
+        .and_then(|name| kernel.layer.read_cstring(name, 64).ok())
+        .filter(|name| !name.is_empty());
+    let unlinked = inode.and_then(|i| inode_unlinked(kernel, i)) == Some(true);
+    let tmpfs = fs_type.as_deref() == Some("tmpfs") || s_magic == Some(TMPFS_MAGIC);
+    let raw_path = field("file", "f_path").and_then(|off| file.checked_add(off));
+    let dentry = raw_path.and_then(|p| field_pointer(kernel, p, field("path", "dentry")));
+    let mnt = raw_path.and_then(|p| field_pointer(kernel, p, field("path", "mnt")));
+
+    // The overlay private mount may be rooted at <snapshot>/fs. Only the
+    // underlying dentry ancestry includes the snapshot's host directory.
+    let usable = |path: &str| path != "/" && (path.starts_with('/') || path.starts_with("memfd:"));
+    let mounted_path = if tmpfs {
+        visible_path
+            .filter(|p| usable(p) && p.starts_with('/'))
+            .map(str::to_owned)
+            .or_else(|| {
+                Some(resolve_dentry_path(kernel, dentry?, Some(mnt?))).filter(|p| usable(p))
+            })
+    } else {
+        None
+    };
+    let backing_path = mounted_path.or_else(|| {
+        dentry
+            .map(|d| crate::processes::underlying_dentry_path(kernel, d))
+            .filter(|p| usable(p))
+    });
+    (
+        inode,
+        ExecBackingInfo {
+            backing_path,
+            backing_fs_type: if tmpfs { Some("tmpfs".into()) } else { fs_type },
+            s_magic,
+            unlinked,
+        },
+    )
+}
+
+fn visit_vmas(
+    kernel: &LinuxKernel,
+    mm_va: u64,
+    exec_only: bool,
+    mut visit: impl FnMut(u64, KernelVmaEntry) -> ControlFlow<()>,
+) {
+    if !is_kvaddr(mm_va) {
+        return;
+    }
+    let vma_field = |name| kernel.isf.field_offset("vm_area_struct", name);
+    let vm_flags_off = vma_field("vm_flags").unwrap_or(32);
+    let vm_file_off = vma_field("vm_file").unwrap_or(88);
+    let vm_start_off = vma_field("vm_start").unwrap_or(0);
+    let vm_end_off = vma_field("vm_end").unwrap_or(8);
+    let vm_mm_off = vma_field("vm_mm");
+    let path_dentry_off = kernel.isf.field_offset("path", "dentry");
+    let path_mnt_off = kernel.isf.field_offset("path", "mnt");
+
+    let mut read_vma = |vma_va| {
+        let vm_flags = kernel.layer.read_u64(vma_va + vm_flags_off).unwrap_or(0);
+        let is_exec = vm_flags & VM_EXEC != 0;
+        if exec_only && !is_exec {
+            return ControlFlow::Continue(());
+        }
+        let vm_file = field_pointer(kernel, vma_va, Some(vm_file_off));
+        if exec_only && vm_file.is_none() {
+            return ControlFlow::Continue(());
+        }
+        if vm_mm_off.is_some_and(|o| kernel.layer.read_u64(vma_va + o).ok() != Some(mm_va)) {
+            return ControlFlow::Continue(());
+        }
+        let (Ok(vm_start), Ok(vm_end)) = (
+            kernel.layer.read_u64(vma_va + vm_start_off),
+            kernel.layer.read_u64(vma_va + vm_end_off),
+        ) else {
+            return ControlFlow::Continue(());
+        };
+        if vm_end <= vm_start {
+            return ControlFlow::Continue(());
+        }
+        let mut vma = KernelVmaEntry {
+            vm_start,
+            vm_end,
+            vm_flags,
+            is_anonymous_exec: is_exec && vm_file.is_none(),
+            ..Default::default()
+        };
+        if let Some(file) = vm_file {
+            match crate::file_path::mapped_path_address(kernel, file) {
+                Ok((path_va, basis)) => {
+                    vma.file_path_basis = Some(basis.to_string());
+                    if let Some(dentry) = field_pointer(kernel, path_va, path_dentry_off) {
+                        let mnt = field_pointer(kernel, path_va, path_mnt_off);
+                        vma.file_path = resolve_dentry_path(kernel, dentry, mnt);
+                    } else {
+                        vma.file_path_error = Some("path_dentry_unavailable".into());
+                    }
+                }
+                Err(e) => vma.file_path_error = Some(e.to_string()),
+            }
+            let (inode, backing) = read_file_backing(kernel, file, Some(&vma.file_path));
+            vma.inode_address = inode.map(|i| format!("{i:#x}"));
+            vma.backing_path = backing.backing_path;
+            vma.backing_fs_type = backing.backing_fs_type;
+            vma.s_magic = backing.s_magic;
+            vma.is_unlinked_exec = is_exec
+                && (backing.unlinked
+                    || vma.file_path.contains("memfd:")
+                    || vma.file_path.contains("(deleted)")
+                    || vma.file_path.starts_with("/[deleted]"));
+        }
+        visit(vma_va, vma)
+    };
     if let Some(mm_mt_off) = kernel.isf.field_offset("mm_struct", "mm_mt") {
         let ma_root_off = kernel
             .isf
             .field_offset("maple_tree", "ma_root")
             .unwrap_or(8);
         if let Ok(root) = kernel.layer.read_u64(mm_va + mm_mt_off + ma_root_off) {
-            if root != 0 {
-                walk_maple_tree(kernel, root, &mut vma_addrs);
-            }
+            walk_maple_tree(kernel, root, read_vma);
         }
-    } else if let Some(mmap_off) = kernel.isf.field_offset("mm_struct", "mmap") {
-        let vm_next_off = kernel.isf.field_offset("vm_area_struct", "vm_next");
-        if let (Ok(mut cur), Some(next_off)) =
-            (kernel.layer.read_u64(mm_va + mmap_off), vm_next_off)
-        {
-            let mut seen = HashSet::new();
-            while is_kvaddr(cur) && seen.insert(cur) && vma_addrs.len() < MAX_VMAS_PER_MM {
-                vma_addrs.push(cur);
-                cur = kernel.layer.read_u64(cur + next_off).unwrap_or(0);
+    } else if let (Some(mut cur), Some(next_off)) = (
+        field_pointer(kernel, mm_va, kernel.isf.field_offset("mm_struct", "mmap")),
+        vma_field("vm_next"),
+    ) {
+        let mut seen = HashSet::new();
+        while seen.len() < MAX_VMAS_PER_MM && seen.insert(cur) {
+            if read_vma(cur).is_break() {
+                break;
             }
+            let Some(next) = field_pointer(kernel, cur, Some(next_off)) else {
+                break;
+            };
+            cur = next;
         }
     }
-
-    if vma_addrs.is_empty() {
-        return Vec::new();
-    }
-
-    let vm_start_off = kernel
-        .isf
-        .field_offset("vm_area_struct", "vm_start")
-        .unwrap_or(0);
-    let vm_end_off = kernel
-        .isf
-        .field_offset("vm_area_struct", "vm_end")
-        .unwrap_or(8);
-    let vm_mm_off = kernel.isf.field_offset("vm_area_struct", "vm_mm");
-    let vm_flags_off = kernel
-        .isf
-        .field_offset("vm_area_struct", "vm_flags")
-        .unwrap_or(32);
-    let vm_pgoff_off = kernel
-        .isf
-        .field_offset("vm_area_struct", "vm_pgoff")
-        .unwrap_or(80);
-    let vm_file_off = kernel
-        .isf
-        .field_offset("vm_area_struct", "vm_file")
-        .unwrap_or(88);
-
-    let path_dentry_off = kernel.isf.field_offset("path", "dentry");
-    let path_mnt_off = kernel.isf.field_offset("path", "mnt");
-    let f_inode_off = kernel.isf.field_offset("file", "f_inode");
-    let i_nlink_off = kernel.isf.field_offset("inode", "i_nlink");
-    let i_sb_off = kernel.isf.field_offset("inode", "i_sb");
-    let s_magic_off = kernel.isf.field_offset("super_block", "s_magic");
-
-    let mut out = Vec::with_capacity(vma_addrs.len());
-    for vma_va in vma_addrs {
-        if let Some(m_off) = vm_mm_off {
-            if kernel.layer.read_u64(vma_va + m_off).ok() != Some(mm_va) {
-                continue;
-            }
-        }
-        let Ok(vm_start) = kernel.layer.read_u64(vma_va + vm_start_off) else {
-            continue;
-        };
-        let Ok(vm_end) = kernel.layer.read_u64(vma_va + vm_end_off) else {
-            continue;
-        };
-        if vm_end <= vm_start {
-            continue;
-        }
-        let vm_flags = kernel.layer.read_u64(vma_va + vm_flags_off).unwrap_or(0);
-        let vm_pgoff = kernel.layer.read_u64(vma_va + vm_pgoff_off).unwrap_or(0);
-        let vm_file = kernel.layer.read_u64(vma_va + vm_file_off).unwrap_or(0);
-        let perms = format_vma_perms(vm_flags);
-
-        let mut file_path = String::new();
-        let mut file_path_basis = None;
-        let mut file_path_error = None;
-        let mut inode_address = None;
-        let mut s_magic = None;
-        let mut unlinked = false;
-
-        if is_kvaddr(vm_file) {
-            match crate::file_path::mapped_path_address(kernel, vm_file) {
-                Ok((path_va, basis)) => {
-                    file_path_basis = Some(basis.to_string());
-                    let dentry_va = path_dentry_off
-                        .and_then(|o| kernel.layer.read_u64(path_va + o).ok())
-                        .filter(|&v| is_kvaddr(v));
-                    let mnt_va = path_mnt_off
-                        .and_then(|o| kernel.layer.read_u64(path_va + o).ok())
-                        .filter(|&v| is_kvaddr(v));
-                    if let Some(dv) = dentry_va {
-                        file_path = resolve_dentry_path(kernel, dv, mnt_va);
-                    } else {
-                        file_path_error = Some("path_dentry_unavailable".into());
-                    }
-                }
-                Err(e) => file_path_error = Some(e.to_string()),
-            }
-            if let Some(ino_va) = f_inode_off
-                .and_then(|o| kernel.layer.read_u64(vm_file + o).ok())
-                .filter(|&v| is_kvaddr(v))
-            {
-                inode_address = Some(format!("{ino_va:#x}"));
-                if let Some(nl) = i_nlink_off.and_then(|o| kernel.layer.read_u32(ino_va + o).ok()) {
-                    if nl == 0 {
-                        unlinked = true;
-                    }
-                }
-                if let Some(sb_va) = i_sb_off
-                    .and_then(|o| kernel.layer.read_u64(ino_va + o).ok())
-                    .filter(|&v| is_kvaddr(v))
-                {
-                    s_magic = s_magic_off.and_then(|o| kernel.layer.read_u64(sb_va + o).ok());
-                }
-            }
-        }
-
-        let is_exec = (vm_flags & VM_EXEC) != 0;
-        let is_anonymous_exec = is_exec && !is_kvaddr(vm_file);
-        let is_unlinked_exec = is_exec
-            && (unlinked
-                || file_path.contains("memfd:")
-                || file_path.contains("(deleted)")
-                || file_path.starts_with("/[deleted]"));
-
-        out.push(KernelVmaEntry {
-            process_key: process_key.to_string(),
-            host_pid,
-            vma_address: format!("{vma_va:#x}"),
-            vm_start,
-            vm_end,
-            vm_flags,
-            perms,
-            vm_pgoff,
-            file_path,
-            file_path_basis,
-            file_path_error,
-            inode_address,
-            s_magic,
-            is_anonymous_exec,
-            is_unlinked_exec,
-        });
-    }
-
-    out.sort_by_key(|v| v.vm_start);
-    out
 }
 
-fn walk_maple_tree(kernel: &LinuxKernel, root: u64, out: &mut Vec<u64>) {
+fn normalize_exec_path(path: &str) -> &str {
+    path.strip_suffix(" (deleted)").unwrap_or(path)
+}
+
+fn exec_match_rank(vma: &KernelVmaEntry, exe: Option<&str>) -> Option<u8> {
+    if vma.vm_flags & VM_EXEC == 0 {
+        return None;
+    }
+    let visible = normalize_exec_path(&vma.file_path);
+    let raw = vma
+        .backing_path
+        .as_deref()
+        .map(normalize_exec_path)
+        .unwrap_or_default();
+    if visible == "[vdso]" || (visible.is_empty() && raw.is_empty()) {
+        return None;
+    }
+    let exe = exe
+        .map(normalize_exec_path)
+        .filter(|p| !p.is_empty() && *p != "/");
+    if exe == Some(visible) {
+        return Some(0);
+    }
+    if exe.is_some_and(|p| p.starts_with('/') && raw.ends_with(p)) {
+        return Some(1);
+    }
+    let names = [visible, raw].map(|p| p.rsplit('/').next().unwrap_or_default());
+    if names.iter().all(|name| name.is_empty())
+        || names
+            .iter()
+            .any(|name| name.ends_with(".so") || name.contains(".so.") || *name == "[vdso]")
+    {
+        return None;
+    }
+    Some(
+        if exe
+            .and_then(|p| p.rsplit('/').next())
+            .is_some_and(|name| !name.is_empty() && names.contains(&name))
+        {
+            2
+        } else {
+            3
+        },
+    )
+}
+
+/// Read only executable file mappings when the full VMA inventory was not requested.
+pub fn resolve_process_exec_backing(
+    kernel: &LinuxKernel,
+    mm_va: u64,
+    exe_path: Option<&str>,
+    exe_file_va: Option<u64>,
+    prewalked_vmas: &[KernelVmaEntry],
+) -> ExecBackingInfo {
+    let mut best_key = None;
+    let mut best = ExecBackingInfo::default();
+    let mut consider = |vma: &KernelVmaEntry| {
+        let Some(rank) = exec_match_rank(vma, exe_path) else {
+            return ControlFlow::Continue(());
+        };
+        let has_path = vma.backing_path.as_deref().is_some_and(|p| !p.is_empty());
+        let concrete = has_path
+            && !is_virtual_overlay(vma.backing_fs_type.as_deref(), vma.s_magic)
+            && (vma.backing_fs_type.is_some() || vma.s_magic.is_some());
+        let key = (!has_path, rank, rank == 0 && !concrete, vma.vm_start);
+        if best_key.is_none_or(|current| key < current) {
+            best_key = Some(key);
+            best = ExecBackingInfo {
+                backing_path: vma.backing_path.clone(),
+                backing_fs_type: vma.backing_fs_type.clone(),
+                s_magic: vma.s_magic,
+                // The anomaly flag also reports path labels. Only zero links
+                // on the mapped inode prove deletion of the backing file.
+                unlinked: vma.is_unlinked_exec
+                    && vma
+                        .inode_address
+                        .as_deref()
+                        .and_then(|a| u64::from_str_radix(a.strip_prefix("0x")?, 16).ok())
+                        .and_then(|i| inode_unlinked(kernel, i))
+                        == Some(true),
+            };
+        }
+        if rank == 0 && concrete {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    if prewalked_vmas.is_empty() {
+        visit_vmas(kernel, mm_va, true, |_, vma| consider(&vma));
+    } else {
+        for vma in prewalked_vmas {
+            if consider(vma).is_break() {
+                break;
+            }
+        }
+    }
+    let no_path = best.backing_path.as_deref().is_none_or(str::is_empty);
+    if no_path || is_virtual_overlay(best.backing_fs_type.as_deref(), best.s_magic) {
+        if let Some(file) = exe_file_va.filter(|&f| is_kvaddr(f)) {
+            let (_, mut direct) = read_file_backing(kernel, file, exe_path);
+            let direct_usable = direct.backing_path.is_some()
+                && !is_virtual_overlay(direct.backing_fs_type.as_deref(), direct.s_magic);
+            if direct_usable
+                || (no_path
+                    && (direct.backing_path.is_some()
+                        || direct.backing_fs_type.is_some()
+                        || direct.s_magic.is_some()))
+            {
+                direct.unlinked |= best.unlinked;
+                return direct;
+            }
+            best.unlinked |= direct.unlinked;
+        }
+    }
+    best
+}
+
+fn walk_maple_tree(kernel: &LinuxKernel, root: u64, mut visit: impl FnMut(u64) -> ControlFlow<()>) {
     let mr64_pivot_off = kernel
         .isf
         .field_offset("maple_range_64", "pivot")
@@ -268,11 +431,12 @@ fn walk_maple_tree(kernel: &LinuxKernel, root: u64, out: &mut Vec<u64>) {
             continue;
         }
         if !is_node {
-            if (entry & 3) == 0 && is_kvaddr(entry) && visited_vmas.insert(entry) {
-                out.push(entry);
-                if visited_vmas.len() >= MAX_VMAS_PER_MM {
-                    break;
-                }
+            if (entry & 3) == 0
+                && is_kvaddr(entry)
+                && visited_vmas.insert(entry)
+                && (visit(entry).is_break() || visited_vmas.len() >= MAX_VMAS_PER_MM)
+            {
+                break;
             }
             continue;
         }
@@ -515,4 +679,40 @@ fn sample_first_resident_page(
         va = va.saturating_add(4096);
     }
     (None, None, None)
+}
+
+#[cfg(test)]
+mod exec_match_tests {
+    use super::*;
+
+    #[test]
+    fn ranks_only_executable_file_mappings_and_normalizes_deleted_labels() {
+        let exe = Some("/usr/local/bin/tool (deleted)");
+        for (flags, visible, raw, rank) in [
+            (VM_EXEC, "/usr/local/bin/tool", None, Some(0)),
+            (VM_EXEC, "/usr/local/bin/tool (deleted)", None, Some(0)),
+            (
+                VM_EXEC,
+                "",
+                Some("/snap/fs/usr/local/bin/tool (deleted)"),
+                Some(1),
+            ),
+            (VM_EXEC, "/other/tool", None, Some(2)),
+            (VM_EXEC, "/alias", Some("/real/tool"), Some(2)),
+            (VM_EXEC, "/other/program", None, Some(3)),
+            (VM_EXEC, "/lib/libc.so", None, None),
+            (VM_EXEC, "/lib/libc.so.6 (deleted)", None, None),
+            (VM_EXEC, "[vdso]", None, None),
+            (VM_EXEC, "", None, None),
+            (VM_READ, "/usr/local/bin/tool", None, None),
+        ] {
+            let vma = KernelVmaEntry {
+                vm_flags: flags,
+                file_path: visible.into(),
+                backing_path: raw.map(str::to_owned),
+                ..Default::default()
+            };
+            assert_eq!(exec_match_rank(&vma, exe), rank, "{visible} {raw:?}");
+        }
+    }
 }

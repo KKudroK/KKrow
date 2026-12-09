@@ -52,6 +52,15 @@ pub struct KernelAnalysisReport {
     pub scan_warnings: Vec<String>,
 }
 
+impl KernelAnalysisReport {
+    /// Whether the kernel superblock inode lists were scanned for upper directories.
+    pub fn dcache_scanned(&self) -> bool {
+        self.coverage.iter().any(|r| {
+            r.scope == "kernel_dcache" && r.subject == "super_blocks" && r.observed_count > 0
+        })
+    }
+}
+
 pub fn analyze_kernel(
     case: Arc<DumpCase>,
     isf: Arc<Isf>,
@@ -167,7 +176,7 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     };
 
     let stage = progress.start("kernel", "processes / FDs / threads / memory maps");
-    let proc_res = processes::scan_processes(&kernel, target_pids)?;
+    let mut proc_res = processes::scan_processes(&kernel, target_pids)?;
     stage.finish("complete");
     let stage = progress.start("kernel", "host sharing / host access");
     let expanded_isolation_pids = expand_isolation_target_pids(&proc_res.processes, target_pids);
@@ -227,22 +236,45 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     let mut scan_warnings = Vec::new();
     let stage = progress.start("kernel", "file cache / VFS");
     let dcache_scan = dcache::scan_dcache_files(&kernel);
-    stage.finish(if dcache_scan.is_ok() {
-        "complete"
-    } else {
-        "unavailable"
-    });
+    stage.finish(
+        if dcache_scan.as_ref().is_ok_and(|scan| scan.dcache_scanned) {
+            "complete"
+        } else {
+            "unavailable"
+        },
+    );
     let mut dcache_res = match dcache_scan {
-        Ok(res) => res,
+        Ok(res) => {
+            if !res.dcache_scanned {
+                scan_warnings.push("dcache upper directory scan unavailable: missing kernel layout or unreadable superblock list".into());
+            }
+            res
+        }
         Err(err) => {
             scan_warnings.push(format!("dcache scan failed: {err}"));
-            dcache::DcacheScanResult {
-                files: Vec::new(),
-                residuals: Vec::new(),
-                overlay_upper_dirs: BTreeSet::new(),
-            }
+            dcache::DcacheScanResult::default()
         }
     };
+    processes::finalize_process_exec_layers(
+        &mut proc_res.processes,
+        &dcache_res.overlay_upper_dirs,
+        &isolation,
+        dcache_res.dcache_scanned,
+    );
+    proc_res.coverage.push(processes::CoverageRecord {
+        scope: "kernel_dcache".into(),
+        subject: "super_blocks".into(),
+        status: if dcache_res.dcache_scanned {
+            "traversed"
+        } else {
+            "unavailable"
+        }
+        .into(),
+        observed_count: i64::from(dcache_res.dcache_scanned),
+        skipped_count: i64::from(!dcache_res.dcache_scanned),
+        reason: "Superblock traversal for OverlayFS work directories".into(),
+        ..Default::default()
+    });
     if let Err(err) = dcache::add_open_tmpfs(&kernel, &proc_res.fds, &mut dcache_res.files) {
         scan_warnings.push(format!("open tmpfs page cache unavailable: {err}"));
     }
