@@ -366,11 +366,10 @@ pub fn scan_processes(
 
     let syscall_table = build_syscall_table(kernel);
 
-    const MAX_TOTAL_LIVE_FDS: usize = 65_536;
     const MAX_TOTAL_LIVE_THREADS: usize = 16_384;
 
     let mut processes = Vec::new();
-    let mut fds = Vec::new();
+    let mut task_addresses = Vec::new();
     let workload_socket_fds = Vec::new();
     let mut threads = Vec::new();
     let mut thread_activities = Vec::new();
@@ -381,7 +380,6 @@ pub fn scan_processes(
     let mut live_task_addrs = HashSet::new();
     let mut live_nsproxy_addrs = HashSet::new();
     let mut pod_mount_cache: HashMap<i64, Vec<HostMountExposure>> = HashMap::new();
-    let mut skipped_fd_procs = 0i64;
     let mut skipped_thread_procs = 0i64;
 
     let mut seen = HashSet::new();
@@ -643,10 +641,8 @@ pub fn scan_processes(
             }
 
             let process_key = format!("{pid}:{starttime_ticks}");
-            let is_target = target_pids.is_empty() || target_pids.contains(&pid);
-            let is_userspace = is_kvaddr(mm_address);
             let spoofed_comm = is_comm_spoofed(&comm, exe_path.as_deref(), &argv, mm_address);
-            let mut host_mounts = if pod_uid.is_some() && comm != "pause" {
+            let host_mounts = if pod_uid.is_some() && comm != "pause" {
                 if let (Some(inum), Some(mns_va)) = (mntns_inum, mnt_ns_va) {
                     pod_mount_cache
                         .entry(inum)
@@ -659,120 +655,7 @@ pub fn scan_processes(
                 Vec::new()
             };
 
-            if is_target || is_userspace {
-                let mut proc_fds = Vec::new();
-                if fds.len() < MAX_TOTAL_LIVE_FDS {
-                    if let Some(f_off) = files_off {
-                        if let Ok(files_va) = kernel.layer.read_u64(cur + f_off) {
-                            if is_kvaddr(files_va) {
-                                let fd_cap =
-                                    if is_target || is_journal_executable(exe_path.as_deref()) {
-                                        PROCESS_FD_LIMIT
-                                    } else {
-                                        512
-                                    };
-                                let remaining = MAX_TOTAL_LIVE_FDS.saturating_sub(fds.len());
-                                collect_process_fds_capped(
-                                    kernel,
-                                    &process_key,
-                                    pid,
-                                    files_va,
-                                    fd_cap.min(remaining),
-                                    &mut proc_fds,
-                                );
-                            }
-                        }
-                    }
-                } else {
-                    skipped_fd_procs += 1;
-                }
-
-                let proc_vmas = if is_target && is_userspace {
-                    let vmas = walk_mm_vmas(kernel, &process_key, pid, mm_address);
-                    let mut anomalies =
-                        inspect_exec_vmas(kernel, &process_key, pid, &comm, mm_pgd_phys, &vmas);
-                    if exe_unlinked
-                        && !anomalies
-                            .iter()
-                            .any(|a| a.anomaly_kind == "UNLINKED_EXEC_ACTIVE")
-                    {
-                        anomalies.push(KernelCodeAnomalyRecord {
-                            process_key: process_key.clone(),
-                            host_pid: pid,
-                            comm: comm.clone(),
-                            anomaly_kind: "UNLINKED_EXEC_ACTIVE".to_string(),
-                            vm_start: 0,
-                            vm_end: 0,
-                            perms: "r-xp".to_string(),
-                            path: exe_path.clone().unwrap_or_default(),
-                            page_va: None,
-                            page_sha256: None,
-                            preview_hex: None,
-                            note: "Process mm_exe_file refers to an unlinked/memfd inode"
-                                .to_string(),
-                        });
-                    }
-                    code_anomalies.extend(anomalies);
-                    vmas
-                } else {
-                    Vec::new()
-                };
-
-                if threads.len() < MAX_TOTAL_LIVE_THREADS {
-                    if let Some(tg_off) = thread_group_off {
-                        let sig_head = signal_off.zip(sig_thread_head_off).and_then(|(so, tho)| {
-                            kernel
-                                .layer
-                                .read_u64(cur + so)
-                                .ok()
-                                .filter(|&sv| is_kvaddr(sv))
-                                .map(|sv| sv + tho)
-                        });
-                        let thread_cap = if is_target { 512 } else { 64 };
-                        collect_process_threads(
-                            kernel,
-                            &syscall_table,
-                            &process_key,
-                            cur,
-                            pid,
-                            &comm,
-                            sig_head,
-                            tg_off,
-                            pid_off,
-                            tgid_off,
-                            comm_off,
-                            stack_off,
-                            mm_pgd_phys,
-                            &proc_fds,
-                            &proc_vmas,
-                            thread_cap.min(MAX_TOTAL_LIVE_THREADS.saturating_sub(threads.len())),
-                            &mut threads,
-                            &mut thread_activities,
-                            &mut syscall_buffers,
-                        );
-                    }
-                } else {
-                    skipped_thread_procs += 1;
-                }
-
-                if pod_uid.is_some() {
-                    for fd_rec in &proc_fds {
-                        if crate::cri_wire::is_cri_socket_path(Some(&fd_rec.path))
-                            && !host_mounts.iter().any(|hm| hm.mountpoint == fd_rec.path)
-                        {
-                            host_mounts.push(HostMountExposure {
-                                mountpoint: fd_rec.path.clone(),
-                                source_path: fd_rec.path.clone(),
-                                devname: None,
-                                exposure_kind: "runtime_socket".to_string(),
-                            });
-                        }
-                    }
-                }
-                fds.extend(proc_fds);
-                all_vmas.extend(proc_vmas);
-            }
-
+            task_addresses.push(cur);
             processes.push(ProcessRecord {
                 process_key,
                 task_address: format!("{cur:#x}"),
@@ -839,16 +722,107 @@ pub fn scan_processes(
         cur = next_task;
     }
 
+    let (by_process, fd_coverage) =
+        collect_live_fds(kernel, &processes, &task_addresses, target_pids, files_off);
+    let mut fds = Vec::with_capacity(fd_coverage.observed_count as usize);
+    coverage.push(fd_coverage);
+    // Thread budgets, host mounts and downstream consumers retain task-list order.
+    for ((p, cur), proc_fds) in processes.iter_mut().zip(task_addresses).zip(by_process) {
+        let start = fds.len();
+        fds.extend(proc_fds);
+        let proc_fds = &fds[start..];
+        let pid = p.host_pid;
+        let is_target = target_pids.is_empty() || target_pids.contains(&pid);
+        let is_userspace = is_kvaddr(p.mm_address);
+        if !is_target && !is_userspace {
+            continue;
+        }
+        let proc_vmas = if is_target && is_userspace {
+            let vmas = walk_mm_vmas(kernel, &p.process_key, pid, p.mm_address);
+            let mut anomalies =
+                inspect_exec_vmas(kernel, &p.process_key, pid, &p.comm, p.mm_pgd_phys, &vmas);
+            if p.exe_unlinked
+                && !anomalies
+                    .iter()
+                    .any(|a| a.anomaly_kind == "UNLINKED_EXEC_ACTIVE")
+            {
+                anomalies.push(KernelCodeAnomalyRecord {
+                    process_key: p.process_key.clone(),
+                    host_pid: pid,
+                    comm: p.comm.clone(),
+                    anomaly_kind: "UNLINKED_EXEC_ACTIVE".to_string(),
+                    vm_start: 0,
+                    vm_end: 0,
+                    perms: "r-xp".to_string(),
+                    path: p.exe_path.clone().unwrap_or_default(),
+                    page_va: None,
+                    page_sha256: None,
+                    preview_hex: None,
+                    note: "Process mm_exe_file refers to an unlinked/memfd inode".to_string(),
+                });
+            }
+            code_anomalies.extend(anomalies);
+            vmas
+        } else {
+            Vec::new()
+        };
+
+        if threads.len() < MAX_TOTAL_LIVE_THREADS {
+            if let Some(tg_off) = thread_group_off {
+                let sig_head = signal_off.zip(sig_thread_head_off).and_then(|(so, tho)| {
+                    kernel
+                        .layer
+                        .read_u64(cur + so)
+                        .ok()
+                        .filter(|&sv| is_kvaddr(sv))
+                        .map(|sv| sv + tho)
+                });
+                let thread_cap = if is_target { 512 } else { 64 };
+                collect_process_threads(
+                    kernel,
+                    &syscall_table,
+                    &p.process_key,
+                    cur,
+                    pid,
+                    &p.comm,
+                    sig_head,
+                    tg_off,
+                    pid_off,
+                    tgid_off,
+                    comm_off,
+                    stack_off,
+                    p.mm_pgd_phys,
+                    proc_fds,
+                    &proc_vmas,
+                    thread_cap.min(MAX_TOTAL_LIVE_THREADS.saturating_sub(threads.len())),
+                    &mut threads,
+                    &mut thread_activities,
+                    &mut syscall_buffers,
+                );
+            }
+        } else {
+            skipped_thread_procs += 1;
+        }
+
+        if p.pod_uid.is_some() {
+            for fd_rec in proc_fds {
+                if crate::cri_wire::is_cri_socket_path(Some(&fd_rec.path))
+                    && !p.host_mounts.iter().any(|hm| hm.mountpoint == fd_rec.path)
+                {
+                    p.host_mounts.push(HostMountExposure {
+                        mountpoint: fd_rec.path.clone(),
+                        source_path: fd_rec.path.clone(),
+                        devname: None,
+                        exposure_kind: "runtime_socket".to_string(),
+                    });
+                }
+            }
+        }
+        all_vmas.extend(proc_vmas);
+    }
+
     // Collect pipe metadata & full ring buffers across ALL observed live processes.
     let pipes = collect_all_pipe_buffers(kernel, &fds, &mut syscall_buffers, &mut coverage);
-    coverage.push(CoverageRecord::budget(
-        "kernel_fds",
-        "live_processes",
-        fds.len(),
-        skipped_fd_procs,
-        MAX_TOTAL_LIVE_FDS,
-        "Observed FDs; omitted processes",
-    ));
     coverage.push(CoverageRecord::budget(
         "kernel_threads",
         "live_processes",
@@ -1134,12 +1108,314 @@ fn collect_live_thread_addrs(
     }
 }
 
-const PROCESS_FD_LIMIT: usize = 4096;
+// The budgets count installed files. The independent slot bound also limits
+// fallback work when a damaged table advertises an implausible capacity.
+pub(crate) const MAX_TOTAL_LIVE_FDS: usize = 65_536;
+pub(crate) const PROCESS_FD_LIMIT: usize = 4096;
+const OTHER_FD_LIMIT: usize = 512;
+const FD_SLOT_LIMIT: usize = 1 << 20;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FdScanScope {
-    All,
-    Sockets,
+fn collect_live_fds(
+    kernel: &LinuxKernel,
+    processes: &[ProcessRecord],
+    tasks: &[u64],
+    targets: &HashSet<i64>,
+    files_off: Option<u64>,
+) -> (Vec<Vec<KernelFdRecord>>, CoverageRecord) {
+    let mut by_process = vec![Vec::new(); processes.len()];
+    let mut coverage = LiveFdCoverage::default();
+    let mut observed = 0;
+    let mut order: Vec<_> = processes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (fd_priority(p, targets), i))
+        .collect();
+    order.sort_unstable();
+    for (priority, i) in order {
+        let p = &processes[i];
+        let per_process = if priority <= 1 {
+            PROCESS_FD_LIMIT
+        } else {
+            OTHER_FD_LIMIT
+        };
+        let files = files_off
+            .and_then(|off| tasks[i].checked_add(off))
+            .and_then(|addr| kernel.layer.read_u64(addr).ok());
+        let omissions = match files {
+            Some(0) => continue, // A task can legitimately have no files_struct.
+            Some(addr) if is_kvaddr(addr) => collect_process_fds(
+                kernel,
+                &p.process_key,
+                p.host_pid,
+                addr,
+                FdBudget {
+                    per_process,
+                    remaining: MAX_TOTAL_LIVE_FDS - observed,
+                },
+                &mut by_process[i],
+            ),
+            _ => FdOmissions::unknown_table("task_struct.files"),
+        };
+        observed += by_process[i].len();
+        coverage.record(p.host_pid, per_process, &omissions);
+    }
+    (by_process, coverage.finish(observed))
+}
+
+fn fd_priority(p: &ProcessRecord, targets: &HashSet<i64>) -> u8 {
+    if targets.is_empty() || targets.contains(&p.host_pid) {
+        0
+    } else if is_journal_executable(p.exe_path.as_deref()) {
+        1
+    } else if is_kvaddr(p.mm_address) {
+        2
+    } else {
+        3
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FdBudget {
+    pub per_process: usize,
+    pub remaining: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct FdOmissions {
+    process_cap: usize,
+    global_cap: usize,
+    slot_cap: usize,
+    budget_uninspected: Option<std::ops::Range<usize>>,
+    unreadable: usize,
+    without_bitmap: usize,
+    unreadable_ranges: Vec<std::ops::Range<usize>>,
+    conflicts: usize,
+    conflict_ranges: Vec<std::ops::Range<usize>>,
+    table: Option<&'static str>,
+}
+
+impl FdOmissions {
+    fn unknown_table(field: &'static str) -> Self {
+        Self {
+            table: Some(field),
+            ..Self::default()
+        }
+    }
+
+    fn unreadable_slot(&mut self, fd: usize, missing_bitmap: bool) {
+        self.unreadable += 1;
+        self.without_bitmap += usize::from(missing_bitmap);
+        record_fd_range(&mut self.unreadable_ranges, fd);
+    }
+}
+
+fn record_fd_range(ranges: &mut Vec<std::ops::Range<usize>>, fd: usize) {
+    if let Some(range) = ranges.last_mut().filter(|r| r.end == fd) {
+        range.end += 1;
+    } else {
+        ranges.push(fd..fd + 1);
+    }
+}
+
+fn format_fd_ranges(ranges: &[std::ops::Range<usize>]) -> String {
+    let mut labels: Vec<_> = ranges
+        .iter()
+        .take(8)
+        .map(|r| {
+            if r.len() == 1 {
+                r.start.to_string()
+            } else {
+                format!("{}-{}", r.start, r.end - 1)
+            }
+        })
+        .collect();
+    if ranges.len() > labels.len() {
+        labels.push(format!("and {} more ranges", ranges.len() - labels.len()));
+    }
+    labels.join(", ")
+}
+
+#[derive(Default)]
+struct LiveFdCoverage {
+    omitted: i64,
+    details: Vec<String>,
+}
+
+impl LiveFdCoverage {
+    fn record(&mut self, pid: i64, per_process: usize, o: &FdOmissions) {
+        let mut reasons = Vec::new();
+        if o.process_cap > 0 {
+            reasons.push(format!(
+                "{} open FDs over the per-process budget of {per_process}",
+                o.process_cap
+            ));
+        }
+        if o.global_cap > 0 {
+            reasons.push(format!(
+                "{} open FDs over the node budget of {MAX_TOTAL_LIVE_FDS}",
+                o.global_cap
+            ));
+        }
+        if o.slot_cap > 0 {
+            reasons.push(format!(
+                "{} uninspected slots starting at FD {FD_SLOT_LIMIT} (safety limit)",
+                o.slot_cap
+            ));
+        }
+        let uninspected = o.budget_uninspected.as_ref().map_or(0, |r| {
+            reasons.push(format!(
+                "{} uninspected slots starting at FD {} (budget exhausted)",
+                r.len(),
+                r.start
+            ));
+            r.len()
+        });
+        if o.conflicts > 0 {
+            reasons.push(format!(
+                "{} FD slots [{}] with a file pointer but a clear open_fds bit",
+                o.conflicts,
+                format_fd_ranges(&o.conflict_ranges)
+            ));
+        }
+        if o.unreadable > 0 {
+            reasons.push(format!("{} unreadable FD slots [{}] ({} marked open, {} without a readable open_fds bitmap)",
+                o.unreadable, format_fd_ranges(&o.unreadable_ranges), o.unreadable - o.without_bitmap, o.without_bitmap));
+        }
+        if let Some(field) = o.table {
+            reasons.push(format!("one unavailable FD table ({field}, size unknown)"));
+        }
+        if !reasons.is_empty() {
+            self.omitted += (o.process_cap
+                + o.global_cap
+                + o.slot_cap
+                + uninspected
+                + o.conflicts
+                + o.unreadable) as i64
+                + i64::from(o.table.is_some());
+            self.details
+                .push(format!("PID {pid}: {}", reasons.join(", ")));
+        }
+    }
+
+    fn finish(self, observed: usize) -> CoverageRecord {
+        let mut row = CoverageRecord::budget(
+            "kernel_fds",
+            "live_processes",
+            observed,
+            self.omitted,
+            MAX_TOTAL_LIVE_FDS,
+            "Observed open FDs",
+        );
+        if self.omitted > 0 {
+            row.status = "capped".into();
+            row.reason = format!("FD scan incomplete. Affected processes: {}. Omissions count skipped open FDs, unverified slots, and one per unavailable table. {}",
+                self.details.len(), self.details.join("; "));
+        }
+        row
+    }
+}
+
+// Each table is an array of aligned 64-bit words on the supported x86-64
+// kernels. Cache only the part of one virtual page that belongs to the array,
+// including failed reads, so holes never invalidate neighboring pages.
+struct FdWords<'a, R> {
+    read: &'a R,
+    base: Option<u64>,
+    words: usize,
+    page: Option<u64>,
+    start: u64,
+    data: Vec<u8>,
+}
+
+impl<'a, R: Fn(u64, usize) -> Option<Vec<u8>>> FdWords<'a, R> {
+    fn new(read: &'a R, base: Option<u64>, words: usize) -> Self {
+        Self {
+            read,
+            base: base.filter(|a| is_kvaddr(*a) && a % 8 == 0),
+            words,
+            page: None,
+            start: 0,
+            data: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, index: usize) -> Option<u64> {
+        let base = self.base?;
+        let address = base.checked_add((index * 8) as u64)?;
+        let page = address & !4095;
+        if self.page != Some(page) {
+            self.page = Some(page);
+            self.start = page.max(base);
+            let consumed = ((self.start - base) / 8) as usize;
+            let bytes = ((self.words - consumed) * 8).min(4096 - (self.start % 4096) as usize);
+            self.data = (self.read)(self.start, bytes).unwrap_or_default();
+        }
+        let i = (address - self.start) as usize;
+        Some(u64::from_le_bytes(
+            self.data.get(i..i + 8)?.try_into().ok()?,
+        ))
+    }
+}
+
+fn scan_fd_slots(
+    size: usize,
+    fd_array: Option<u64>,
+    open_bitmap: Option<u64>,
+    budget: FdBudget,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> (Vec<(usize, u64)>, FdOmissions) {
+    let slots = size.min(FD_SLOT_LIMIT);
+    let words = slots.div_ceil(64);
+    let mut pointers = FdWords::new(&read, fd_array, slots);
+    let mut bitmap = FdWords::new(&read, open_bitmap, words);
+    let mut found = Vec::new();
+    let mut omissions = FdOmissions {
+        slot_cap: size - slots,
+        ..Default::default()
+    };
+    let mut installed = 0;
+    for word in 0..words {
+        let first = word * 64;
+        // Still count exact omissions in small tails. Reading a large table
+        // after the output budget is spent would only refine diagnostics.
+        if slots - first > PROCESS_FD_LIMIT
+            && (installed >= budget.per_process || found.len() >= budget.remaining)
+        {
+            omissions.budget_uninspected = Some(first..slots);
+            break;
+        }
+        let open = bitmap.get(word);
+        for bit in 0..(slots - first).min(64) {
+            let fd = first + bit;
+            let marked_open = open.map(|mask| mask & (1 << bit) != 0);
+            match pointers.get(fd) {
+                Some(0) => (), // A reserved FD can have a set bit before installation.
+                Some(ptr) if is_kvaddr(ptr) && ptr.checked_add(4096).is_some() => {
+                    if fd >= budget.per_process && marked_open == Some(false) {
+                        // A torn snapshot can capture a pointer after its bit
+                        // was cleared. Outside the legacy window, report the
+                        // conflict without treating it as an installed FD.
+                        omissions.conflicts += 1;
+                        record_fd_range(&mut omissions.conflict_ranges, fd);
+                        continue;
+                    }
+                    if installed >= budget.per_process {
+                        omissions.process_cap += 1;
+                    } else if found.len() >= budget.remaining {
+                        omissions.global_cap += 1;
+                    } else {
+                        found.push((fd, ptr));
+                    }
+                    installed += 1;
+                }
+                _ if marked_open != Some(false) => {
+                    omissions.unreadable_slot(fd, marked_open.is_none())
+                }
+                _ => (),
+            }
+        }
+    }
+    (found, omissions)
 }
 
 pub(crate) fn collect_process_fds(
@@ -1147,82 +1423,39 @@ pub(crate) fn collect_process_fds(
     process_key: &str,
     host_pid: i64,
     files_va: u64,
+    budget: FdBudget,
     out: &mut Vec<KernelFdRecord>,
-) {
-    collect_process_fds_capped(
-        kernel,
-        process_key,
-        host_pid,
-        files_va,
-        PROCESS_FD_LIMIT,
-        out,
+) -> FdOmissions {
+    let field_ptr = |base: u64, offset: Option<u64>| {
+        base.checked_add(offset?)
+            .and_then(|a| kernel.layer.read_u64(a).ok())
+            .filter(|&a| is_kvaddr(a))
+    };
+    let Some(fdt) = field_ptr(files_va, kernel.isf.field_offset("files_struct", "fdt")) else {
+        return FdOmissions::unknown_table("files_struct.fdt");
+    };
+    let max_offset = kernel.isf.field_offset("fdtable", "max_fds").unwrap_or(0);
+    let Some(size) = fdt
+        .checked_add(max_offset)
+        .and_then(|a| kernel.layer.read_u32(a).ok())
+    else {
+        return FdOmissions::unknown_table("fdtable.max_fds");
+    };
+    let read = |addr, len| kernel.layer.read(addr, len).ok();
+    let ptrs = field_ptr(
+        fdt,
+        Some(kernel.isf.field_offset("fdtable", "fd").unwrap_or(8)),
     );
-}
-
-pub(crate) fn collect_process_fds_capped(
-    kernel: &LinuxKernel,
-    process_key: &str,
-    host_pid: i64,
-    files_va: u64,
-    max_fds_cap: usize,
-    out: &mut Vec<KernelFdRecord>,
-) {
-    collect_process_fds_with_scope(
-        kernel,
-        process_key,
-        host_pid,
-        files_va,
-        max_fds_cap,
-        FdScanScope::All,
-        out,
+    let bitmap = field_ptr(fdt, kernel.isf.field_offset("fdtable", "open_fds"));
+    let (installed, omissions) = scan_fd_slots(size as usize, ptrs, bitmap, budget, read);
+    if installed.is_empty() {
+        return omissions;
+    }
+    let mut close_on_exec_bits = FdWords::new(
+        &read,
+        field_ptr(fdt, kernel.isf.field_offset("fdtable", "close_on_exec")),
+        (size as usize).min(FD_SLOT_LIMIT).div_ceil(64),
     );
-}
-
-fn collect_process_fds_with_scope(
-    kernel: &LinuxKernel,
-    process_key: &str,
-    host_pid: i64,
-    files_va: u64,
-    max_fds_cap: usize,
-    scope: FdScanScope,
-    out: &mut Vec<KernelFdRecord>,
-) {
-    let fdt_off = match kernel.isf.field_offset("files_struct", "fdt") {
-        Some(o) => o,
-        None => return,
-    };
-    let fdt_va = match kernel.layer.read_u64(files_va + fdt_off) {
-        Ok(v) if is_kvaddr(v) => v,
-        _ => return,
-    };
-    let max_fds_off = kernel.isf.field_offset("fdtable", "max_fds").unwrap_or(0);
-    let fd_arr_off = kernel.isf.field_offset("fdtable", "fd").unwrap_or(8);
-    let max_fds =
-        (kernel.layer.read_u32(fdt_va + max_fds_off).unwrap_or(0) as usize).min(max_fds_cap.max(1));
-    let fd_arr_va = match kernel.layer.read_u64(fdt_va + fd_arr_off) {
-        Ok(v) if is_kvaddr(v) => v,
-        _ => return,
-    };
-    let ptrs_bytes = match kernel.layer.read(fd_arr_va, max_fds * 8) {
-        Ok(b) => b,
-        Err(_) => return,
-    };
-    let open_fds = if scope == FdScanScope::Sockets {
-        kernel
-            .isf
-            .field_offset("fdtable", "open_fds")
-            .and_then(|off| kernel.layer.read_u64(fdt_va + off).ok())
-            .filter(|&addr| is_kvaddr(addr))
-            .and_then(|addr| kernel.layer.read(addr, max_fds.div_ceil(8)).ok())
-    } else {
-        None
-    };
-    let close_on_exec_bits = kernel
-        .isf
-        .field_offset("fdtable", "close_on_exec")
-        .and_then(|off| kernel.layer.read_u64(fdt_va + off).ok())
-        .filter(|&addr| is_kvaddr(addr))
-        .and_then(|addr| kernel.layer.read(addr, max_fds.div_ceil(8)).ok());
 
     let f_path_off = kernel.isf.field_offset("file", "f_path");
     let f_path_dentry_off = kernel.isf.nested_offset("file", "f_path.dentry");
@@ -1239,18 +1472,7 @@ fn collect_process_fds_with_scope(
 
     let mut dentry_cache: HashMap<(u64, Option<u64>), String> = HashMap::new();
 
-    for (fd, chunk) in ptrs_bytes.chunks_exact(8).enumerate() {
-        if open_fds
-            .as_ref()
-            .and_then(|bits| bits.get(fd / 8))
-            .is_some_and(|&bits| bits & (1 << (fd % 8)) == 0)
-        {
-            continue;
-        }
-        let file_va = u64::from_le_bytes(chunk.try_into().unwrap());
-        if !is_kvaddr(file_va) {
-            continue;
-        }
+    for (fd, file_va) in installed {
         let inode_va = f_inode_off
             .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
             .filter(|&v| is_kvaddr(v));
@@ -1259,9 +1481,6 @@ fn collect_process_fds_with_scope(
             .and_then(|(inode, off)| kernel.layer.read_u16(inode + off).ok());
         let socket_inode = inode_mode.map(|mode| (mode & 0o170000) == 0o140000);
         let pipe_inode = inode_mode.map(|mode| (mode & 0o170000) == 0o010000);
-        if scope == FdScanScope::Sockets && socket_inode == Some(false) {
-            continue;
-        }
         let (dentry_va, mnt_va) = resolve_file_dentry_and_mnt(
             kernel,
             file_va,
@@ -1301,9 +1520,6 @@ fn collect_process_fds_with_scope(
         } else {
             None
         };
-        if scope == FdScanScope::Sockets && sk_address.is_none() {
-            continue;
-        }
         let pipe_inode_addr = if is_pipe {
             f_priv_off
                 .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
@@ -1360,9 +1576,8 @@ fn collect_process_fds_with_scope(
             .filter(|&cv| is_kvaddr(cv))
             .and_then(|cv| cred_uid_off.and_then(|uo| kernel.layer.read_u32(cv + uo).ok()));
         let close_on_exec = close_on_exec_bits
-            .as_ref()
-            .and_then(|bits| bits.get(fd / 8))
-            .map(|&byte| (byte & (1 << (fd % 8))) != 0);
+            .get(fd / 64)
+            .map(|word| word & (1 << (fd % 64)) != 0);
 
         out.push(KernelFdRecord {
             process_key: process_key.to_string(),
@@ -1386,6 +1601,7 @@ fn collect_process_fds_with_scope(
             pipe_inode_addr,
         });
     }
+    omissions
 }
 
 pub fn resolve_dentry_path(
@@ -2773,5 +2989,230 @@ mod coverage_tests {
                 (observed as i64, skipped)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod fd_scan_tests {
+    use super::*;
+
+    // Both arrays start inside a page. A read crossing a page or the end of an
+    // allocation fails, just as a filtered capture would at a missing neighbor.
+    const POINTERS: u64 = 0xffff_8880_0000_0010;
+    const BITMAP: u64 = 0xffff_8880_0200_0018;
+    const FILE: u64 = 0xffff_8880_0300_0000;
+
+    struct Table {
+        pointers: Vec<u8>,
+        bitmap: Vec<u8>,
+        holes: Vec<u64>,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl Table {
+        fn new(slots: usize, installed: &[usize]) -> Self {
+            let mut table = Self {
+                pointers: vec![0; slots * 8],
+                bitmap: vec![0; slots.div_ceil(64) * 8],
+                holes: Vec::new(),
+                reads: Default::default(),
+            };
+            for &fd in installed {
+                table.pointers[fd * 8..fd * 8 + 8].copy_from_slice(&FILE.to_le_bytes());
+                table.bitmap[fd / 8] |= 1 << (fd % 8);
+            }
+            table
+        }
+
+        fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+            self.reads.set(self.reads.get() + 1);
+            assert_eq!(addr / 4096, (addr + len as u64 - 1) / 4096);
+            if self.holes.contains(&(addr & !4095)) {
+                return None;
+            }
+            let (base, bytes) = if addr >= BITMAP {
+                (BITMAP, &self.bitmap)
+            } else {
+                (POINTERS, &self.pointers)
+            };
+            let i = (addr - base) as usize;
+            Some(bytes.get(i..i + len)?.to_vec())
+        }
+
+        fn scan(
+            &self,
+            size: usize,
+            bitmap: Option<u64>,
+            per_process: usize,
+            remaining: usize,
+        ) -> (Vec<usize>, CoverageRecord) {
+            let (installed, omitted) = scan_fd_slots(
+                size,
+                Some(POINTERS),
+                bitmap,
+                FdBudget {
+                    per_process,
+                    remaining,
+                },
+                |a, n| self.read(a, n),
+            );
+            let mut coverage = LiveFdCoverage::default();
+            coverage.record(37, per_process, &omitted);
+            let row = coverage.finish(installed.len());
+            (
+                installed
+                    .into_iter()
+                    .map(|(fd, ptr)| {
+                        assert_eq!(ptr, FILE);
+                        fd
+                    })
+                    .collect(),
+                row,
+            )
+        }
+    }
+
+    #[test]
+    fn sparse_target_and_non_target_fds_cross_the_old_boundaries() {
+        let fds = [10, 511, 512, 4095, 4096, 8192, 65535];
+        for cap in [OTHER_FD_LIMIT, PROCESS_FD_LIMIT] {
+            let mut t = Table::new(65536, &fds);
+            t.bitmap[1] = 0; // clear bit while fd[10] still has the historical pointer
+            t.bitmap[2] = 1; // reserved but not installed
+            let (actual, row) = t.scan(65536, Some(BITMAP), cap, MAX_TOTAL_LIVE_FDS);
+            assert_eq!(actual, fds);
+            assert_eq!(
+                (row.skipped_count, row.status.as_str()),
+                (0, "complete_for_policy")
+            );
+            // The scanner checks each table page once, including those whose
+            // bitmap is clear, so a high pointer cannot silently disappear.
+            assert!(t.reads.get() <= 132);
+        }
+    }
+
+    #[test]
+    fn clear_bitmap_with_a_high_file_pointer_reports_the_conflicting_slot() {
+        for cap in [OTHER_FD_LIMIT, PROCESS_FD_LIMIT] {
+            let mut t = Table::new(cap + 2, &[cap - 1, cap, cap + 1]);
+            t.bitmap[cap / 8] &= !1;
+            let (actual, row) = t.scan(cap + 2, Some(BITMAP), cap, MAX_TOTAL_LIVE_FDS);
+            assert_eq!(actual, [cap - 1, cap + 1]);
+            assert_eq!((row.skipped_count, row.status.as_str()), (1, "capped"));
+            assert!(row.reason.contains(&format!(
+                "PID 37: 1 FD slots [{cap}] with a file pointer but a clear open_fds bit"
+            )));
+        }
+    }
+
+    #[test]
+    fn missing_null_and_partly_unreadable_bitmaps_fall_back_to_pointer_pages() {
+        let fds = [10, 512, 4096, 32768, 65535];
+        let mut t = Table::new(65536, &fds);
+        t.holes.push((BITMAP & !4095) + 4096);
+        // Prove fallback for just the missing bitmap page by clearing a high bit
+        // there; the following readable bitmap page must also still be used.
+        t.bitmap[32768 / 8] = 0;
+        for bitmap in [None, Some(0), Some(BITMAP)] {
+            let (actual, row) = t.scan(65536, bitmap, OTHER_FD_LIMIT, MAX_TOTAL_LIVE_FDS);
+            assert_eq!(actual, fds);
+            assert_eq!(row.skipped_count, 0);
+        }
+    }
+
+    #[test]
+    fn a_missing_pointer_page_preserves_both_neighbors_and_reports_exact_slots() {
+        let mut t = Table::new(8193, &[509, 510, 513, 1022, 8192]);
+        t.holes.push((POINTERS & !4095) + 4096); // FD 510..=1021
+        for (bitmap, count, details) in [
+            (Some(BITMAP), 2, "2 marked open"),
+            (None, 512, "512 without a readable open_fds bitmap"),
+        ] {
+            let (actual, row) = t.scan(8193, bitmap, OTHER_FD_LIMIT, MAX_TOTAL_LIVE_FDS);
+            assert_eq!(actual, [509, 1022, 8192]);
+            assert_eq!(row.status, "capped");
+            assert_eq!(row.skipped_count, count);
+            assert!(row.reason.contains(details) && row.reason.contains("PID 37"));
+            assert!(row.reason.contains(if bitmap.is_some() {
+                "[510, 513]"
+            } else {
+                "[510-1021]"
+            }));
+        }
+    }
+
+    #[test]
+    fn process_budgets_count_installed_files_and_only_warn_on_overflow() {
+        for (cap, count) in [(OTHER_FD_LIMIT, 600), (PROCESS_FD_LIMIT, 4100)] {
+            let fds: Vec<_> = (0..count).map(|i| i * 2).collect();
+            let t = Table::new(count * 2, &fds);
+            let (actual, row) = t.scan(count * 2, Some(BITMAP), cap, MAX_TOTAL_LIVE_FDS);
+            assert_eq!(actual, fds[..cap]);
+            assert_eq!(row.status, "capped");
+            assert_eq!(row.skipped_count, (count - cap) as i64);
+            assert!(row.reason.contains("per-process budget"));
+            let (_, exact) = t.scan(cap * 2, Some(BITMAP), cap, cap);
+            assert_eq!(exact.skipped_count, 0);
+        }
+    }
+
+    #[test]
+    fn corrupt_table_size_is_bounded_and_reports_uninspected_slots_separately() {
+        let t = Table::new(FD_SLOT_LIMIT, &[0, FD_SLOT_LIMIT - 1]);
+        let (actual, row) = t.scan(
+            u32::MAX as usize,
+            Some(BITMAP),
+            OTHER_FD_LIMIT,
+            MAX_TOTAL_LIVE_FDS,
+        );
+        assert_eq!(actual, [0, FD_SLOT_LIMIT - 1]);
+        assert_eq!(
+            row.skipped_count,
+            i64::from(u32::MAX) - FD_SLOT_LIMIT as i64
+        );
+        assert_eq!(row.status, "capped");
+        assert!(row
+            .reason
+            .contains("uninspected slots starting at FD 1048576"));
+        assert!(t.reads.get() <= 2082);
+    }
+
+    #[test]
+    fn exhausted_budgets_bound_large_sparse_table_reads_and_report_uninspected_slots() {
+        let t = Table::new(FD_SLOT_LIMIT, &[0, 1, FD_SLOT_LIMIT - 1]);
+        for (bitmap, per_process, remaining, first_uninspected) in [
+            (Some(BITMAP), OTHER_FD_LIMIT, 0, 0),
+            (None, OTHER_FD_LIMIT, 1, 64),
+            (Some(BITMAP), 1, MAX_TOTAL_LIVE_FDS, 64),
+        ] {
+            let before = t.reads.get();
+            let (actual, row) = t.scan(FD_SLOT_LIMIT, bitmap, per_process, remaining);
+            assert_eq!(actual, [0][..remaining.min(1)]);
+            assert_eq!(
+                row.skipped_count,
+                (FD_SLOT_LIMIT - first_uninspected) as i64 + i64::from(first_uninspected != 0)
+            );
+            assert!(row.reason.contains(&format!(
+                "uninspected slots starting at FD {first_uninspected} (budget exhausted)"
+            )));
+            assert!(t.reads.get() - before <= 2);
+        }
+    }
+
+    #[test]
+    fn global_budget_mid_process_and_whole_process_count_only_installed_fds() {
+        let t = Table::new(100, &[0, 2, 95]);
+        for (remaining, count) in [(2, 1), (0, 3)] {
+            let (actual, row) = t.scan(100, Some(BITMAP), OTHER_FD_LIMIT, remaining);
+            assert_eq!(actual.len(), remaining);
+            assert_eq!(
+                (row.observed_count, row.skipped_count),
+                (remaining as i64, count)
+            );
+            assert_eq!(row.status, "capped");
+            assert!(row.reason.contains("open FDs over the node budget"));
+        }
+        let (_, empty) = Table::new(100, &[]).scan(100, Some(BITMAP), OTHER_FD_LIMIT, 0);
+        assert_eq!(empty.skipped_count, 0);
     }
 }

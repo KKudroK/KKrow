@@ -2120,6 +2120,19 @@ pub(crate) fn ingest_node_into_v13(
             "INSERT INTO diagnostics(node_id, stage, severity, code, target_id, message, detail_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
         )?;
+        for cov in &p.kernel_report.coverage {
+            if cov.scope == "kernel_fds" && cov.skipped_count > 0 {
+                warning_count += 1;
+                stmt_diag.execute(params![
+                    node_id,
+                    "kernel",
+                    "warning",
+                    "fd_scan_incomplete",
+                    Option::<String>::None,
+                    cov.reason,
+                ])?;
+            }
+        }
         for msg in &manifest_warnings {
             stmt_diag.execute(params![
                 node_id,

@@ -920,6 +920,13 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                 render::emit_item_json("summary/v1", &item)?;
             } else {
                 render::render_summary(&item, col);
+                let capped = reader.coverage(&QueryFilter::default(), Some("kernel_fds"), true)?;
+                if capped.total > 0 {
+                    crate::terminal::line(format_args!(
+                        "  FD scan incomplete on {} node(s). See 'show coverage --subsystem kernel_fds --capped-only' for affected PIDs and reasons.",
+                        capped.total
+                    ));
+                }
             }
         }
         ShowView::Nodes => {

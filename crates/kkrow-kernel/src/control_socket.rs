@@ -573,6 +573,7 @@ pub fn all_control_fds(
     processes: &[ProcessRecord],
     existing: &[KernelFdRecord],
 ) -> Vec<KernelFdRecord> {
+    use crate::processes::{FdBudget, MAX_TOTAL_LIVE_FDS, PROCESS_FD_LIMIT};
     let mut fds = existing.to_vec();
     let known: BTreeSet<_> = existing.iter().map(|f| f.process_key.as_str()).collect();
     let Some(offset) = kernel.isf.field_offset("task_struct", "files") else {
@@ -582,6 +583,9 @@ pub fn all_control_fds(
         .iter()
         .filter(|p| !known.contains(p.process_key.as_str()))
     {
+        if fds.len() >= MAX_TOTAL_LIVE_FDS {
+            break;
+        }
         let Some(task) = address(&p.task_address) else {
             continue;
         };
@@ -595,6 +599,10 @@ pub fn all_control_fds(
                 &p.process_key,
                 p.host_pid,
                 files,
+                FdBudget {
+                    per_process: PROCESS_FD_LIMIT,
+                    remaining: MAX_TOTAL_LIVE_FDS - fds.len(),
+                },
                 &mut fds,
             );
         }

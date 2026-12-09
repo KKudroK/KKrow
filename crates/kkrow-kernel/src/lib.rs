@@ -187,15 +187,16 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     )?;
     stage.finish("complete");
     let stage = progress.start("kernel", "runtime control sockets");
-    let control_fds = control_socket::all_control_fds(&kernel, &proc_res.processes, &proc_res.fds);
+    // The live FD inventory already includes host daemons and kernel tasks.
+    let control_fds = &proc_res.fds;
     let endpoints = control_socket::scan_control_endpoints(
         &kernel,
         &proc_res.processes,
-        &control_fds,
+        control_fds,
         &network_res.sockets,
         options,
     );
-    let holders = control_socket::socket_holders(&proc_res.processes, &control_fds);
+    let holders = control_socket::socket_holders(&proc_res.processes, control_fds);
     let connections =
         control_socket::build_control_connections(scope, &endpoints, &holders, options);
     let evidence = control_socket::scan_control_queue_evidence(&kernel, &connections, options);

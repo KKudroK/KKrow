@@ -215,6 +215,149 @@ fn collector_coverage_survives_the_writer_for_empty_and_incomplete_pipe_scans() 
     }
 }
 
+const FD_TEST_BASE: u64 = 0xffff_8880_0000_0000;
+
+fn fd_test_kernel(dir: &TempDir, ram: &[u8]) -> (PathBuf, Arc<LinuxKernel>) {
+    const BASE: u64 = FD_TEST_BASE;
+    let (_, isf_path, mut kernel) = build_synthetic_kernel(&dir.path, ram);
+    let isf = json!({"symbols":{"init_task":{"address":BASE}}, "user_types":{
+        "task_struct":{"fields":{"tasks":{},"pid":{"offset":8},"tgid":{"offset":12},
+                                 "comm":{"offset":16},"files":{"offset":32},"mm":{"offset":40}}},
+        "files_struct":{"fields":{"fdt":{}}},
+        "fdtable":{"fields":{"max_fds":{},"fd":{"offset":8},"open_fds":{"offset":16},
+                              "close_on_exec":{"offset":24}}}
+    }});
+    fs::write(&isf_path, isf.to_string()).unwrap();
+    let k = Arc::get_mut(&mut kernel).unwrap();
+    k.isf = Arc::new(Isf::load(&isf_path).unwrap());
+    k.layer = PageTable::from_observations(
+        Arc::clone(&k.case),
+        0,
+        (0..ram.len() as u64)
+            .step_by(4096)
+            .map(|p| (BASE + p, p))
+            .collect(),
+    );
+    (isf_path, kernel)
+}
+
+#[test]
+fn late_target_gets_fds_before_full_and_partially_skipped_non_targets() {
+    const BASE: u64 = FD_TEST_BASE;
+    const TARGET: usize = 130;
+    let dir = TempDir::new("fd_global_priority");
+    // The first 129 processes each have 512 installed files. The last process
+    // holds only FD 4096. All tables/pointers fit in this small capture.
+    let mut ram = vec![0u8; 16 * 4096];
+    for i in 0..TARGET {
+        let task = i * 64;
+        let pid = (i + 1) as i32;
+        let next = ((i + 1) % TARGET) * 64;
+        ram[task..task + 8].copy_from_slice(&(BASE + next as u64).to_le_bytes());
+        ram[task + 8..task + 12].copy_from_slice(&pid.to_le_bytes());
+        ram[task + 12..task + 16].copy_from_slice(&pid.to_le_bytes());
+        let files = if i + 1 == TARGET { 9016 } else { 9000 };
+        ram[task + 32..task + 40].copy_from_slice(&(BASE + files).to_le_bytes());
+        ram[task + 40..task + 48].copy_from_slice(&(BASE + 8600).to_le_bytes());
+    }
+    for (files, table, size, array) in [(9000, 9104, 512u32, 12288), (9016, 9168, 4097, 20480)] {
+        ram[files..files + 8].copy_from_slice(&(BASE + table as u64).to_le_bytes());
+        ram[table..table + 4].copy_from_slice(&size.to_le_bytes());
+        ram[table + 8..table + 16].copy_from_slice(&(BASE + array).to_le_bytes());
+    }
+    let file = (BASE + 8704).to_le_bytes();
+    for slot in ram[12288..16384].chunks_exact_mut(8) {
+        slot.copy_from_slice(&file);
+    }
+    ram[20480 + 4096 * 8..20480 + 4097 * 8].copy_from_slice(&file);
+    let (_, kernel) = fd_test_kernel(&dir, &ram);
+    let scan = kkrow_kernel::processes::scan_processes(&kernel, &[TARGET as i64].into()).unwrap();
+    assert_eq!(scan.fds.len(), 65_536);
+    assert!(scan.fds.iter().any(|f| f.host_pid == 130 && f.fd == 4096));
+    let row = scan
+        .coverage
+        .iter()
+        .find(|r| r.scope == "kernel_fds")
+        .unwrap();
+    assert_eq!(row.skipped_count, 513);
+    assert_eq!(row.status, "capped");
+    assert!(row.reason.contains("PID 128: 1 open FD"));
+    assert!(row.reason.contains("PID 129: 512 open FDs"));
+}
+
+#[test]
+fn sparse_fds_and_unavailable_tables_survive_the_writer_and_summary() {
+    const BASE: u64 = FD_TEST_BASE;
+    let dir = TempDir::new("fd_coverage");
+    let mut ram = vec![0u8; 11 * 4096];
+    let mut pointer = |offset: usize, target: usize| {
+        ram[offset..offset + 8].copy_from_slice(&(BASE + target as u64).to_le_bytes());
+    };
+    // Two leaders are linked in task-list order. PID 37's resident table
+    // contains FD 4096. PID 42 points to a page outside the capture.
+    pointer(0, 64);
+    pointer(64, 0);
+    pointer(32, 128);
+    pointer(96, 12 * 4096);
+    pointer(128, 256);
+    pointer(264, 4096);
+    pointer(272, 512);
+    pointer(280, 1536);
+    pointer(4096 + 4096 * 8, 1024);
+    ram[8..12].copy_from_slice(&37i32.to_le_bytes());
+    ram[12..16].copy_from_slice(&37i32.to_le_bytes());
+    ram[72..76].copy_from_slice(&42i32.to_le_bytes());
+    ram[76..80].copy_from_slice(&42i32.to_le_bytes());
+    ram[256..260].copy_from_slice(&4097u32.to_le_bytes());
+    ram[512 + 4096 / 8] = 1;
+    ram[1536 + 4096 / 8] = 1;
+    let (isf_path, kernel) = fd_test_kernel(&dir, &ram);
+    let scan = kkrow_kernel::processes::scan_processes(&kernel, &Default::default()).unwrap();
+    let mut report = empty_report(kernel);
+    report.processes = scan.processes;
+    report.fds = scan.fds;
+    report.coverage = scan.coverage;
+    let output = dir.path.join("output");
+    write_analysis_outputs(&WriteParams {
+        out_dir: &output,
+        run_id: "fd-coverage",
+        kernel_report: &report,
+        isf_path: &isf_path,
+        pod_manifests: &[],
+        pod_targets: &[],
+        pod_core_dirs: &[],
+        runtime_results: &[],
+        verify_hashes: false,
+        started_at: "2026-11-17T00:00:00Z",
+        finished_at: "2026-11-17T00:00:01Z",
+    })
+    .unwrap();
+    let reader = AnalysisReader::open(&output).unwrap();
+    let filter = QueryFilter::default();
+    let files = reader.open_files(&filter, None, None, None, false).unwrap();
+    assert_eq!(files.total, 1);
+    assert_eq!(files.items[0].fd, 4096);
+    assert_eq!(files.items[0].close_on_exec, Some(true));
+    let coverage = reader.coverage(&filter, Some("kernel_fds"), true).unwrap();
+    let row = &coverage.items[0];
+    assert_eq!(
+        (row.item_count, row.omitted_count, row.status.as_str()),
+        (1, 1, "capped")
+    );
+    assert!(row.note.as_deref().unwrap().contains("PID 42"));
+    let warnings = reader
+        .diagnostics(
+            &filter,
+            Some("warning"),
+            Some("kernel"),
+            Some("fd_scan_incomplete"),
+        )
+        .unwrap();
+    assert_eq!(warnings.total, 1);
+    assert_eq!(Some(&warnings.items[0].message), row.note.as_ref());
+    assert_eq!(reader.summary().unwrap().diagnostic_counts.warning, 1);
+}
+
 #[test]
 fn interface_and_address_traversal_caps_reach_kernel_structure_coverage() {
     const BASE: u64 = 0xffff_8880_0000_0000;
