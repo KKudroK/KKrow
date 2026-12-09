@@ -5,10 +5,10 @@ from ipaddress import IPv4Address, AddressValueError
 import json
 import re
 
-from mcp_server.rrudrok_cli import (COMMANDS, GLOBAL_FILTERS, INTERNAL_OPTIONS, IP_SCOPES, OPTIONS, OPTION_LIMIT,
+from mcp_server.rrudrok_cli import (COMMANDS, EXEC_LAYERS, GLOBAL_FILTERS, INTERNAL_OPTIONS, IP_SCOPES, OPTIONS, OPTION_LIMIT,
                                    TYPED_QUERY_FILTERS, VALUE_MATCHES, option_arguments)
 
-from ..manual import (KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OLD_VERBS, OPTION_STEMS, OPTION_WORDS,
+from ..manual import (CONTAINER_DRIFT_KINDS, KIND_WORDS, KINDS, MAX_SCREENS, NEEDS, OLD_VERBS, OPTION_STEMS, OPTION_WORDS,
                       POD_SECTIONS, QUERY_VIEWS, RELATED_QUERIES, REMOVED_SCREENS, SELECTORS, VIEW_WORDS,
                       VIEWS)
 from ..router import NO_VIEW, RouteDecision
@@ -98,7 +98,9 @@ def schema(*, combined=True, has_code=True, recover=False) -> dict:
         else:
             selectors["k8s_scope"] = {**scope, "properties": {**scope["properties"], "kind": {"const": "pod"}}}
         scoped_screens.append({**screen, "required": required, "properties": selectors})
-    unscoped_views = [view for view in VIEWS if view not in (*_IP_SCOPE_FIELD, "pods", "pod")]
+    scoped_screens.append({**screen, "properties": {**unscoped, "view": {"const": "processes"},
+                                                    "exec_layer": {"type": "string", "enum": list(EXEC_LAYERS)}}})
+    unscoped_views = [view for view in VIEWS if view not in (*_IP_SCOPE_FIELD, "pods", "pod", "processes")]
     scoped_screens.append({**screen, "properties": {**unscoped, "view": {"enum": unscoped_views}}})
     screen = {"oneOf": scoped_screens}
     properties = {}
@@ -378,6 +380,9 @@ def _word_in(word: str, text: str) -> bool:
 def _names(text: str, kind: str) -> bool:
     """The question names this kind: one of its words, or its own name as a
     whole word ("http" is not in "httpd"; names of one or two letters only by word)."""
+    if kind in CONTAINER_DRIFT_KINDS:
+        # A path search (e.g. /dev/shm) can include several kinds, even on older DBs.
+        text = _PATH_LITERAL.sub(" ", text)
     if kind in {"live", "exited_slab"}:
         selectors = process_selectors(text)
         if selectors is not None:

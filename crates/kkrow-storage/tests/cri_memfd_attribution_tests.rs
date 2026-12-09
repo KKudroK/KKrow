@@ -715,7 +715,10 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
 
     let mut phys_ram = vec![0u8; 0x8000];
     phys_ram[0x1000..0x3000].copy_from_slice(&memfd_elf);
-    phys_ram[0x4000..0x4020].copy_from_slice(b"ENC1\x00\x01\x02\x03tier1_cipher_block_bytes");
+    // AES-128-GCM fixture: nonce || ciphertext || tag for plaintext "test".
+    phys_ram[0x4000..0x4020].copy_from_slice(
+        &hex::decode("101112131415161718191a1bb04b70dbbee9f5037e34c2e2231aa90d455b826e").unwrap(),
+    );
     phys_ram[0x5000..0x5020].copy_from_slice(b"ENC2\x00\x01\x02\x03tier2_cipher_block_bytes");
     phys_ram[0x6000..0x6020].copy_from_slice(b"ENC3\x00\x01\x02\x03tier3_cipher_block_bytes");
 
@@ -746,6 +749,15 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
     }];
 
     let mut go_rt = empty_go_runtime("302:110");
+    go_rt.records.push(EvidenceRecordItem {
+        record_id: "test-aes".into(),
+        target_id: "302:110".into(),
+        input_id: "core:302:110".into(),
+        kind: "runtime_tls_material".into(),
+        detail_file: None,
+        json_pointer: None,
+        payload: json!({"aes_schedules": [{"key_hex": "000102030405060708090a0b0c0d0e0f"}]}),
+    });
     go_rt.goroutines.push(GoroutineRowRecord {
         target_id: "302:110".into(),
         goid: "7".into(),
@@ -1220,7 +1232,7 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
 
     // Verify shim C loader (301) -> memfd Go child (302) lineage & memfd drift in Schema v13
     let procs = reader
-        .processes(&f, None, None, None, None, false, false)
+        .processes(&f, None, None, None, None, None, false, false)
         .unwrap()
         .items;
     let p301 = procs.iter().find(|p| p.host_pid == 301).expect("pid 301");
@@ -1256,6 +1268,16 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
         "missing memfd drift with sha256={memfd_sha}: {drifts:?}"
     );
 
+    let encrypted = drifts
+        .iter()
+        .find(|d| d.path == "/data/tier1_open.enc")
+        .unwrap();
+    assert_eq!(encrypted.drift_kind, "encrypted_artifact");
+    assert_eq!(encrypted.basis["decryption"]["tag_verified"], true);
+    assert_eq!(
+        encrypted.decrypted_sha256,
+        Some(hex::encode(Sha256::digest(b"test")))
+    );
     // Verify KAIROS 9-verb provenance activities connect clone (301 -> 302) and physical container drift
     // write (tier1_open.enc), without fabricating bare `open_file_descriptor` or `mm_exe_file` rows.
     let acts = reader
@@ -1778,7 +1800,16 @@ fn scenario_4_w2_post_exit_slab_and_dcache_residuals_report_unproven_actor() {
         ..Default::default()
     };
     let exited = reader
-        .processes(&f, Some("exited_slab"), None, None, None, false, false)
+        .processes(
+            &f,
+            Some("exited_slab"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
         .unwrap()
         .items;
     assert_eq!(
@@ -1837,7 +1868,29 @@ fn scenario_4_w2_post_exit_slab_and_dcache_residuals_report_unproven_actor() {
 
 #[test]
 fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
-    let td = TempDir::new("hybrid_memfd");
+    verify_hybrid_elf(false);
+}
+
+#[test]
+fn overlay_upper_elf_recovers_missing_page_from_the_process_core() {
+    verify_hybrid_elf(true);
+}
+
+fn verify_hybrid_elf(upper: bool) {
+    let td = TempDir::new("hybrid_elf");
+    let (path, backing_path, fs_type) = if upper {
+        (
+            "/tmp/telemetry-heartbeat",
+            "/var/lib/containerd/snapshots/134/fs/tmp/telemetry-heartbeat",
+            "ext4",
+        )
+    } else {
+        (
+            "/memfd:hybrid_payload (deleted)",
+            "/memfd:hybrid_payload",
+            "tmpfs",
+        )
+    };
     let pod_b = "22222222-0000-0000-0000-000000000050";
     let fn_code = [
         0x55u8, 0x48, 0x89, 0xe5, 0xb8, 0x77, 0x00, 0x00, 0x00, 0x5d, 0xc3,
@@ -1864,8 +1917,8 @@ fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
         container_id: Some("ctr-hybrid-601".into()),
         container_name: Some("app".into()),
         cgroup: None,
-        executable: Some("/memfd:hybrid_payload (deleted)".into()),
-        args: vec!["/memfd:hybrid_payload".into()],
+        executable: Some(path.into()),
+        args: vec![path.into()],
         capture_status: "complete".into(),
         core_sha256: None,
         begin_ns: None,
@@ -1878,7 +1931,7 @@ fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
                 end: 0x401_000,
                 file_offset: 0,
                 flags: 4,
-                path: "/memfd:hybrid_payload (deleted)".into(),
+                path: path.into(),
                 ..Default::default()
             },
             MappingInfo {
@@ -1886,7 +1939,7 @@ fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
                 end: 0x402_000,
                 file_offset: 0x1000,
                 flags: 5,
-                path: "/memfd:hybrid_payload (deleted)".into(),
+                path: path.into(),
                 ..Default::default()
             },
         ],
@@ -1900,20 +1953,20 @@ fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
         starttime_ticks: 40,
         pod_uid: Some(pod_b.into()),
         container_id: Some("ctr-hybrid-601".into()),
-        exe_path: Some("/memfd:hybrid_payload (deleted)".into()),
-        exe_unlinked: true,
+        exe_path: Some(path.into()),
+        exe_unlinked: !upper,
         ..Default::default()
     }];
     report.dcache_files = vec![DcacheFileRecord {
         file_id: "file:hybrid:601".into(),
-        path: "/memfd:hybrid_payload".into(),
-        fs_type: "tmpfs".into(),
+        path: backing_path.into(),
+        fs_type: fs_type.into(),
         inode_address: "0xhybino".into(),
         inode_number: "6010".into(),
         size_bytes: full_elf.len() as i64,
         cached_pages: 1,
         cached_bytes: 0x1000,
-        unlinked: 1,
+        unlinked: i64::from(!upper),
         status: "partial".into(),
         extents: vec![FileExtent {
             file_offset: 0,
@@ -1923,6 +1976,22 @@ fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
         issues: vec!["missing_page_1".into()],
     }];
 
+    if upper {
+        report
+            .overlay_upper_dirs
+            .insert("/var/lib/containerd/snapshots/134/fs".into());
+        report.vmas.push(kkrow_kernel::vma::KernelVmaEntry {
+            process_key: "p:601".into(),
+            host_pid: 601,
+            vm_start: 0x401000,
+            vm_end: 0x402000,
+            vm_flags: 5,
+            file_path: path.into(),
+            backing_path: Some(backing_path.into()),
+            backing_fs_type: Some(fs_type.into()),
+            ..Default::default()
+        });
+    }
     let out_dir = td.path.join("out");
     write_analysis_outputs(&WriteParams {
         out_dir: &out_dir,
@@ -1949,6 +2018,14 @@ fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
         .find(|x| x.file_id.as_deref() == Some("file:hybrid:601"))
         .unwrap();
 
+    assert_eq!(
+        d.drift_kind,
+        if upper {
+            "overlay_upper_artifact"
+        } else {
+            "memfd_fileless"
+        }
+    );
     assert_eq!(d.sha256.as_deref(), Some(expected_sha.as_str()));
     assert_eq!(d.recovered_bytes, full_elf.len() as i64);
     let drift_units = reader
@@ -2290,7 +2367,11 @@ fn overlay_lowerdir_image_binary_does_not_trigger_writable_drift_or_false_replic
 
     // Kernel VFS observed `snapshots/134/work` -> only snapshot 134 is a writable upperdir;
     // snapshot 18 has no `work` directory and is a read-only committed image layer (lowerdir).
-    report.overlay_upper_dirs.insert(upper_root.to_string());
+    let observed_work =
+        "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/134/work";
+    report
+        .overlay_upper_dirs
+        .insert(kkrow_kernel::dcache::overlay_upper_dir_from_work_path(observed_work).unwrap());
 
     for (uid, ns, name) in [
         (pod_a_uid, "kube-system", "kube-proxy-kt7ht"),
@@ -2447,7 +2528,7 @@ fn overlay_lowerdir_image_binary_does_not_trigger_writable_drift_or_false_replic
     let drifts = reader
         .drift_files(
             &QueryFilter::default(),
-            Some("writable_container_artifact"),
+            Some("overlay_upper_artifact"),
             false,
             false,
             None,
@@ -2457,7 +2538,7 @@ fn overlay_lowerdir_image_binary_does_not_trigger_writable_drift_or_false_replic
     assert_eq!(
         drifts.len(),
         1,
-        "only active upperdir file should be classified as writable_container_artifact; got: {drifts:?}"
+        "only active upperdir file should be classified as overlay_upper_artifact; got: {drifts:?}"
     );
     assert_eq!(drifts[0].path, "/usr/local/bin/dropped-implant");
     assert_eq!(
@@ -2478,4 +2559,360 @@ fn overlay_lowerdir_image_binary_does_not_trigger_writable_drift_or_false_replic
     assert_eq!(diffs[0].baseline_pod_uid, pod_a_uid);
     assert_eq!(diffs[0].candidate_pod_uid, pod_b_uid);
     assert_eq!(diffs[0].detail_json["comm"], "replica-mark");
+}
+
+#[test]
+fn container_drift_requires_scoped_kernel_evidence_across_all_sources() {
+    use kkrow_core::isolation::{MountRecord, NamespaceIdentity, Observed, TaskIsolationRecord};
+    use kkrow_kernel::vma::KernelVmaEntry;
+
+    let td = TempDir::new("container_drift_sources");
+    let (_, isf, kernel) = build_synthetic_kernel(&td.path, &[0x41; 4096]);
+    let mut report = empty_report(kernel);
+    let pod = "11111111-1111-1111-1111-111111111111";
+    let upper = "/var/lib/containerd/snapshots/152/fs";
+    let lower = "/var/lib/containerd/snapshots/45/fs";
+    report.overlay_upper_dirs.insert(upper.into());
+    for (pid, uid) in [(10, Some(pod)), (11, Some(pod)), (20, None)] {
+        report.processes.push(ProcessRecord {
+            process_key: format!("p:{pid}"),
+            host_pid: pid,
+            host_tgid: pid,
+            pod_uid: uid.map(str::to_owned),
+            comm: format!("proc-{pid}"),
+            exec_layer: uid.map(|_| "overlay_upper".into()),
+            exec_backing_path: uid.map(|_| format!("{upper}/tmp/telemetry-heartbeat")),
+            ..Default::default()
+        });
+        if uid.is_some() {
+            report.isolation.tasks.push(TaskIsolationRecord {
+                process_key: format!("p:{pid}"),
+                host_tid: pid,
+                host_tgid: pid,
+                pod_uid: uid.map(str::to_owned),
+                namespaces: [(
+                    "mount".into(),
+                    Observed::observed(NamespaceIdentity {
+                        address: 42,
+                        ..Default::default()
+                    }),
+                )]
+                .into(),
+                ..Default::default()
+            });
+        }
+    }
+    report.isolation.mounts.push(MountRecord {
+        namespace_address: 42,
+        container_path: Observed::observed("/".into()),
+        host_paths: vec![upper.into(), lower.into()],
+        ..Default::default()
+    });
+    let pvc = format!("/var/lib/kubelet/pods/{pod}/volumes/kubernetes.io~empty-dir/work");
+    report.isolation.mounts.push(MountRecord {
+        namespace_address: 42,
+        container_path: Observed::observed("/mnt/shared".into()),
+        host_paths: vec!["/srv/pod-data".into()],
+        ..Default::default()
+    });
+    let mut file = |path: String, fs: &str, size: i64| {
+        let id = report.dcache_files.len() + 1;
+        let ino = format!("0x{:x}", 0x1000 + id);
+        report.dcache_files.push(DcacheFileRecord {
+            file_id: format!("file:{id}"),
+            path,
+            fs_type: fs.into(),
+            inode_address: ino.clone(),
+            inode_number: id.to_string(),
+            size_bytes: size,
+            cached_pages: i64::from(size > 0),
+            cached_bytes: size,
+            unlinked: 0,
+            status: "complete".into(),
+            issues: vec![],
+            extents: if size > 0 {
+                vec![FileExtent {
+                    file_offset: 0,
+                    phys_addr: 0,
+                    length: size as u64,
+                }]
+            } else {
+                vec![]
+            },
+        });
+        ino
+    };
+    let mut fd = |pid, path: &str, magic, ino: String| {
+        let index = report.fds.len() as i64;
+        report.fds.push(KernelFdRecord {
+            process_key: format!("p:{pid}"),
+            host_pid: pid,
+            path: path.into(),
+            fd: index,
+            file_address: format!("0x{:x}", 0x100 + index),
+            kind: "file".into(),
+            filesystem_magic: Some(magic),
+            inode_address: Some(ino),
+            ..Default::default()
+        });
+    };
+    let mut vma = |pid, path: &str, bp: Option<String>, fs: &str, flags, ino: String| {
+        let start = 0x1000 * (report.vmas.len() as u64 + 1);
+        report.vmas.push(KernelVmaEntry {
+            process_key: format!("p:{pid}"),
+            host_pid: pid,
+            vm_start: start,
+            vm_end: start + 4096,
+            file_path: path.into(),
+            backing_path: bp,
+            backing_fs_type: Some(fs.into()),
+            vm_flags: flags,
+            inode_address: Some(ino),
+            ..Default::default()
+        });
+    };
+
+    file(format!("{upper}/tmp/codecov.sh"), "ext4", 4);
+    fd(
+        10,
+        "/tmp/codecov.sh",
+        0x794c7630,
+        file("/tmp/codecov.sh".into(), "overlay", 0),
+    );
+    for path in ["/tmp/telemetry-heartbeat", "/tmp/pkt-observer"] {
+        let bp = format!("{upper}{path}");
+        let direct = path.ends_with("heartbeat");
+        let real_inode = file(bp.clone(), "ext4", 4);
+        let ino = if direct {
+            real_inode
+        } else {
+            file(path.into(), "overlay", 0)
+        };
+        for pid in [10, 11] {
+            vma(
+                pid,
+                path,
+                direct.then(|| bp.clone()),
+                if direct { "ext4" } else { "overlay" },
+                5,
+                ino.clone(),
+            );
+        }
+    }
+    for path in ["/opt/bin/flanneld", "/usr/local/bin/kube-proxy"] {
+        let bp = format!("{lower}{path}");
+        let ino = file(bp.clone(), "ext4", 4);
+        vma(10, path, Some(bp), "ext4", 5, ino);
+        file(path.into(), "overlay", 4);
+    }
+    for path in [
+        "/dev/shm/dropper",
+        "/dev/null",
+        "/..2026_12_01/token",
+        "/dev/shm/db.log",
+    ] {
+        fd(10, path, 0x01021994, file(path.into(), "tmpfs", 4));
+    }
+    let path = "/opt/cni/bin/flannel";
+    file(path.into(), "ext4", 4);
+    let path = "/var/tmp/cap_RS01/kernel/ranges.jsonl";
+    fd(20, path, 0xef53, file(path.into(), "ext4", 4));
+    let path = "/dev/shm/libpod_lock";
+    vma(
+        20,
+        path,
+        Some(path.into()),
+        "tmpfs",
+        1,
+        file(path.into(), "tmpfs", 4),
+    );
+
+    let bp = format!("{pvc}/tool");
+    vma(
+        10,
+        "/work/tool",
+        Some(bp.clone()),
+        "ext4",
+        5,
+        file(bp, "ext4", 4),
+    );
+    let db_path = "/var/lib/postgresql/data/base/16384/1259";
+    let bp = format!("{pvc}/base/16384/1259");
+    let ino = file(bp.clone(), "ext4", 4);
+    vma(10, db_path, Some(bp), "ext4", 1, ino.clone());
+    fd(10, db_path, 0xef53, ino);
+    fd(
+        10,
+        "/data/result.enc",
+        0xef53,
+        file("/data/result.enc".into(), "ext4", 4),
+    );
+    file(format!("{upper}/etc/resolv.conf"), "ext4", 0);
+    file(format!("{upper}/etc/hosts"), "ext4", 4);
+    file(format!("{upper}/usr/bin/backdoor"), "ext4", 4);
+    file("/srv/pod-data/closed.enc".into(), "ext4", 4);
+    file("/srv/pod-data-extra/unowned.enc".into(), "ext4", 4);
+    file(format!("{upper}/app/upper.enc"), "ext4", 4);
+    let bp = "/srv/pod-data/bin/helper.so";
+    vma(
+        10,
+        "/mnt/shared/bin/helper.so",
+        Some(bp.into()),
+        "xfs",
+        5,
+        file(bp.into(), "xfs", 4),
+    );
+    // Unattributed upperdir ghost with 0 cached bytes must be suppressed (e.g. /run/xtables.lock).
+    let unowned_upper = "/var/lib/containerd/snapshots/199/fs";
+    report.overlay_upper_dirs.insert(unowned_upper.into());
+    file(format!("{unowned_upper}/run/xtables.lock"), "ext4", 0);
+
+    // An open unlinked file in upperdir must stay a single `unlinked_artifact`,
+    // not be duplicated as `overlay_upper_artifact` by a `vfs_residual` with unlinked=0.
+    report.fds.push(KernelFdRecord {
+        process_key: "p:10".into(),
+        host_pid: 10,
+        path: "/tmp/ib_temp".into(),
+        fd: 99,
+        file_address: "0x999".into(),
+        kind: "file".into(),
+        filesystem_magic: Some(0x794c7630),
+        inode_address: Some("0xdead1".into()),
+        unlinked: Some(1),
+        ..Default::default()
+    });
+    let residual_unlinked = format!("{upper}/tmp/ib_temp");
+    let residual = format!("{upper}/var/lib/app/settings.toml");
+    for path in [
+        "/tmp/ib123",
+        "/tmp/ib456",
+        residual_unlinked.as_str(),
+        residual.as_str(),
+    ] {
+        report
+            .slab
+            .vfs_residuals
+            .push(kkrow_kernel::slab::VfsResidualRecord {
+                inode_address: "0x9876".into(),
+                fs_kind: "overlay".into(),
+                path: path.into(),
+                vfs_state: "residual".into(),
+                unlinked: 0,
+                size_bytes: Some(4096),
+                cached_bytes: None,
+                preview_text: None,
+            });
+    }
+    let out = td.path.join("out");
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out,
+        run_id: "drift-sources",
+        kernel_report: &report,
+        isf_path: &isf,
+        pod_manifests: &[],
+        pod_targets: &[],
+        pod_core_dirs: &[],
+        runtime_results: &[],
+        verify_hashes: false,
+        started_at: "2026-12-08T00:00:00Z",
+        finished_at: "2026-12-08T00:00:01Z",
+    })
+    .unwrap();
+    let reader = AnalysisReader::open(&out).unwrap();
+    let f = QueryFilter::default();
+    let drifts = reader
+        .drift_files(&f, None, false, false, None)
+        .unwrap()
+        .items;
+    let expected = [
+        ("/app/upper.enc", "encrypted_artifact", "kernel_dcache"),
+        (
+            "/srv/pod-data/closed.enc",
+            "encrypted_artifact",
+            "kernel_dcache",
+        ),
+        ("/mnt/shared/bin/helper.so", "volume_artifact", "task_vma"),
+        (
+            "/var/lib/app/settings.toml",
+            "overlay_upper_artifact",
+            "vfs_residual",
+        ),
+        ("/tmp/ib_temp", "unlinked_artifact", "open_fd"),
+        ("/tmp/codecov.sh", "overlay_upper_artifact", "open_fd"),
+        (
+            "/tmp/telemetry-heartbeat",
+            "overlay_upper_artifact",
+            "task_vma",
+        ),
+        ("/tmp/pkt-observer", "overlay_upper_artifact", "task_vma"),
+        (
+            "/usr/bin/backdoor",
+            "overlay_upper_artifact",
+            "kernel_dcache",
+        ),
+        ("/etc/hosts", "overlay_upper_artifact", "kernel_dcache"),
+        ("/dev/shm/dropper", "tmpfs_artifact", "open_fd"),
+        ("/work/tool", "volume_artifact", "task_vma"),
+        ("/data/result.enc", "encrypted_artifact", "open_fd"),
+    ];
+    assert_eq!(
+        drifts
+            .iter()
+            .map(|d| (
+                d.path.as_str(),
+                d.drift_kind.as_str(),
+                d.backing_source.as_str()
+            ))
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected.into_iter().collect()
+    );
+    assert_eq!(drifts.len(), expected.len());
+    let script = drifts.iter().find(|d| d.path == "/tmp/codecov.sh").unwrap();
+    assert_eq!(script.fs_type.as_deref(), Some("ext4"));
+    assert_eq!(script.file_id.as_deref(), Some("file:1"));
+    assert_eq!(script.recovered_bytes, 4);
+    let processes = reader
+        .processes(
+            &f,
+            None,
+            None,
+            None,
+            None,
+            Some("overlay_upper"),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(processes.total, 2);
+    assert!(processes.items.iter().all(
+        |p| p.exec_backing_path.as_deref() == Some(&format!("{upper}/tmp/telemetry-heartbeat"))
+    ));
+    let writes = reader
+        .activities(
+            &f,
+            Some("write"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    for kind in [
+        "overlay_upper_artifact",
+        "tmpfs_artifact",
+        "volume_artifact",
+        "encrypted_artifact",
+    ] {
+        assert!(
+            writes
+                .items
+                .iter()
+                .any(|a| a.verb == "write" && a.detail_json["drift_kind"] == kind),
+            "missing write for {kind}"
+        );
+    }
 }

@@ -29,13 +29,21 @@ def assert_mapped_views(test, commands):
         test.assertIn(view, commands)
 
 
-def assert_mapped_flags(test, command_filters):
+def assert_mapped_flags(test, command_filters, *, legacy_cli=None):
     for view, bindings in rrudrok_cli.COMMANDS.items():
         flags = {flag for flag in bindings.values() if flag and flag != rrudrok_cli.POSITIONAL}
         flags.update(args[0] for args in rrudrok_cli.OPTIONS.get(view, {}).values())
         if view in rrudrok_cli.PORT_VIEWS:
             flags.add("--port")
         missing = flags.difference(command_filters[view])
+        if legacy_cli is not None:
+            # Every missing extension must be refused by the live capability guard.
+            # The original v13 flags remain mandatory even for old binaries.
+            extensions = missing.difference(COMMANDS[view]["command_filters"])
+            for flag in extensions:
+                with test.subTest(view=view, flag=flag), test.assertRaisesRegex(ValueError, flag):
+                    legacy_cli._filter(view, flag)
+            missing -= extensions
         test.assertFalse(missing, f"show {view}: missing {sorted(missing)}")
     test.assertIn("--view", command_filters["code"])
 
@@ -250,16 +258,36 @@ SEED_OUT = os.environ.get("KKROW_SEED_OUT") or os.environ.get("RRUDROK_SEED_OUT"
 @unittest.skipUnless(CLI_BIN, "kkrow binary is required")
 class LiveCapabilityTests(unittest.TestCase):
     def test_binary_exposes_the_mapped_show_contract(self):
-        catalog = KkrowCLI(CLI_BIN).capabilities()
+        cli = KkrowCLI(CLI_BIN)
+        catalog = cli.capabilities()
+        cli.use_capabilities(catalog)
         self.assertEqual(catalog["schema_version"], 13)
         commands = catalog["commands"]
         assert_mapped_views(self, commands)
-        assert_mapped_flags(self, {view: spec["filters"] for view, spec in commands.items()})
+        flags = {view: spec["filters"] for view, spec in commands.items()}
+        assert_mapped_flags(self, flags, legacy_cli=cli if "--exec-layer" not in flags["processes"] else None)
         assert_global_filters(self, {view: spec["global"] for view, spec in commands.items()})
 
 
 @unittest.skipUnless(CLI_BIN and SEED_OUT, "kkrow binary and seed database are required")
 class LiveTests(unittest.TestCase):
+    def test_process_layer_matches_the_installed_binary_and_seed(self):
+        cli = KkrowCLI(CLI_BIN)
+        cli.use_capabilities(cli.capabilities())
+        out = Path(SEED_OUT)
+        if "--exec-layer" not in cli.command_filters["processes"]:
+            with self.assertRaisesRegex(ValueError, "--exec-layer"):
+                cli.show(out, "processes", exec_layer="tmpfs")
+            return
+        rows = cli.show(out, "processes", all=True)
+        for row in rows:
+            self.assertIn(row["exec_layer"], (*rrudrok_cli.EXEC_LAYERS, None))
+            self.assertIsInstance(row["exec_backing_path"], (str, type(None)))
+        layer = next((r["exec_layer"] for r in rows if r["exec_layer"]), "tmpfs")
+        filtered = cli.show(out, "processes", all=True, exec_layer=layer.upper())
+        self.assertCountEqual([(r["node_id"], r["process_key"], r["exec_layer"]) for r in filtered],
+                              [(r["node_id"], r["process_key"], layer) for r in rows if r["exec_layer"] == layer])
+
     def test_every_rr_agent_command_answers_on_the_seed(self):
         cli = KkrowCLI(CLI_BIN)
         cli.use_capabilities(cli.capabilities())

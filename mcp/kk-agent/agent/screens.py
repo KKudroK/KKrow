@@ -41,7 +41,7 @@ LIST_NAMES = {"processes": "프로세스", "peer_relations": "통신 관계", "s
               "replica_differences": "레플리카 차이"}
 GROUP_NAMES = {"state": "상태", "drift_kind": "종류", "secret_kind": "종류", "protocol": "프로토콜",
                "source_kind": "출처", "kind": "종류", "relation_kind": "종류", "flow_category": "흐름",
-               "status": "상태", "lifecycle": "상태", "temporal_state": "시점", "entry_kind": "종류", "verb": "동사",
+               "status": "상태", "lifecycle": "상태", "exec_layer": "실행 파일 출처", "temporal_state": "시점", "entry_kind": "종류", "verb": "동사",
                "indicator_kind": "종류", "source_table": "나온 곳", "ip_scope": "IP 범위", "access_kind": "종류", "severity": "심각도",
                "diff_category": "종류", "dialect": "언어", "level": "수준", "entity_kind": "대상",
                "anomaly_kind": "종류", "status_label": "상태", "stage": "단계",
@@ -322,7 +322,10 @@ def line(view: str, row, kind: str | None = None) -> str:
     if key == "processes":
         proc = row.get("process") if isinstance(row.get("process"), dict) else row
         parent = _join(_pid(proc.get("ppid")), v(proc.get("parent_comm"), 24), sep=" ")
+        layer = v(proc.get("exec_layer"), 30)
+        backing = v(proc.get("exec_backing_path"), 90)
         return _join(_join(_pid(proc.get("host_pid")), v(proc.get("comm"), 24), sep=" "), v(proc.get("exe_path"), 70),
+                     f"실행 파일 출처 {layer}" if layer else None, f"근거 경로 {backing}" if backing else None,
                      f"부모 {parent}" if parent else None,
                      ", ".join(process_flags(proc)) or None,
                      LIFECYCLES.get(str(proc.get("lifecycle"))) or v(proc.get("lifecycle"), 16))
@@ -563,6 +566,7 @@ def digest_lines(view: str, table: dict, rows=()) -> list[str]:
         if flagged:
             lines.append("눈에 띄는 프로세스: " + ", ".join(flagged))
         for text in (_top("통신 상대", table.get("peers")), _top("프로세스 이름", table.get("comms")),
+                     _top("실행 파일 출처", table.get("exec_layers")),
                      _top("변조 종류", table.get("drift_files_kinds")), _top("행위 동사", table.get("activities_kinds")),
                      _top("비밀정보 종류", table.get("secrets_kinds")), _top("세션 프로토콜", table.get("sessions_kinds")),
                      _top("호스트 접근 종류", table.get("host_accesses_kinds"))):
@@ -731,7 +735,7 @@ def render_screen(envelope: dict, start: int = 1) -> tuple[str, int]:
     table = envelope.get("digest") if isinstance(envelope.get("digest"), dict) else {}
     selector = envelope.get("selector") if isinstance(envelope.get("selector"), dict) else {}
     conditions = [f"{key}={v(selector[key], 40)}" for key in
-                  ("kind", "query", "value_match", "section", "node", "pid", "comm",
+                  ("kind", "query", "value_match", "section", "node", "pid", "comm", "exec_layer",
                    "scope", "destination_scope", "destination_ip", "destination_match", "distinct", "target_only") if selector.get(key)]
     excluded = selector.get("exclude_namespace")
     if excluded:

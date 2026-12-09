@@ -92,6 +92,19 @@ class ScenarioCLIOptions(unittest.TestCase):
         self.assertEqual(self.args("bindings", query="obj:42", comm="worker")[-5:],
                          ["bindings", "--object", "obj:42", "--comm", "worker"])
 
+    def test_process_layer_is_an_exact_case_insensitive_selector(self):
+        for layer in ("overlay_lower", "OVERLAY_UPPER", "TmPfS", "memfd", "volume", "unlinked", "unknown"):
+            with self.subTest(layer=layer):
+                args = self.args("processes", kind="live", query="worker", exec_layer=layer, offset=5)
+                self.assertEqual(args[args.index("processes"):],
+                                 ["processes", "--comm", "worker", "--lifecycle", "live", "--exec-layer", layer])
+        self.assertNotIn("--exec-layer", self.args("processes", exec_layer=None))
+        for value in ("upper", "tmpfs ", "", 3, ["volume"]):
+            with self.subTest(layer=value), self.assertRaisesRegex(ValueError, "exec_layer"):
+                self.args("processes", exec_layer=value)
+        with self.assertRaisesRegex(ValueError, "exec_layer"):
+            self.args("drift", exec_layer="tmpfs")
+
     def test_named_filters_reject_wrong_views_types_and_conflicts(self):
         cases = [("sockets", {"scope": "public"}), ("files", {"comm": "worker"}), ("bindings", {"target_only": True}),
                  ("pods", {"exclude_namespace": "app"}), ("indicators", {"scope": "invalid"}),
@@ -112,6 +125,7 @@ class ScenarioCLIOptions(unittest.TestCase):
                                     ("conntrack", {"destination_scope": "public"}, "--destination-scope"),
                                     ("timeline", {"option": ["target_only"]}, "--target-only"),
                                     ("files", {"exclude_namespace": "app"}, "--exclude-namespace"),
+                                    ("processes", {"exec_layer": "volume"}, "--exec-layer"),
                                     ("bindings", {"comm": "worker"}, "--comm")):
             cli.use_capabilities({"commands": {view: {"filters": COMMANDS[view]["command_filters"]}}})
             with self.subTest(view=view, flag=flag), patch.object(cli, "run_json") as run:
@@ -268,6 +282,8 @@ class ScenarioServiceOptions(unittest.TestCase):
         for view, row, filters in (
                 ("indicators", {"ip_scope": "public", "occurrence_count": 5, "source_tables": ["sockets", "sessions"]},
                  {"scope": "public", "distinct": True}),
+                ("processes", {"exec_layer": "volume", "exec_backing_path": "/mnt/data/check"},
+                 {"exec_layer": "volume"}),
                 ("sockets", {"attributed_pod_uid": "pod-a", "attribution_basis": "timewait_netns"},
                  {"option": ["timewait"]})):
             service = self.service([row])

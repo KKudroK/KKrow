@@ -69,6 +69,7 @@ def integrated_capabilities():
     additions = json.loads(CAPABILITIES.with_name("kkrow_wave7_command_filters.json").read_text(encoding="utf-8"))
     for view, flags in additions.items():
         commands[view]["command_filters"].extend(flags)
+    commands["processes"]["command_filters"].append("--exec-layer")
     return {**catalog, "commands": list(commands.values())}
 
 

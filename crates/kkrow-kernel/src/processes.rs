@@ -1,5 +1,6 @@
 use crate::vma::{
-    inspect_exec_vmas, vma_containing, walk_mm_vmas, KernelCodeAnomalyRecord, KernelVmaEntry,
+    inspect_exec_vmas, resolve_process_exec_backing, vma_containing, walk_mm_vmas,
+    KernelCodeAnomalyRecord, KernelVmaEntry,
 };
 use anyhow::Result;
 use kkrow_core::elf_core::extract_pod_uid_from_cgroup;
@@ -7,7 +8,7 @@ use kkrow_core::linux::LinuxKernel;
 use kkrow_core::paging::PageTable;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,6 +94,14 @@ pub struct ProcessRecord {
     pub exe_path: Option<String>,
     pub exe_inode_addr: Option<String>,
     pub exe_unlinked: bool,
+    #[serde(default)]
+    pub exec_layer: Option<String>,
+    #[serde(default)]
+    pub exec_backing_path: Option<String>,
+    #[serde(default)]
+    pub exec_backing_fs_type: Option<String>,
+    #[serde(default)]
+    pub exec_backing_magic: Option<u64>,
     pub spoofed_comm: bool,
     pub argv: Vec<String>,
     pub environ: Vec<String>,
@@ -603,7 +612,7 @@ pub fn scan_processes(
                                 }
                             }
                             if let Some(ref ep) = exe_path {
-                                if ep.contains("memfd:") || ep.contains("(deleted)") {
+                                if is_memfd_path(ep) || ep.ends_with(" (deleted)") {
                                     exe_unlinked = true;
                                 }
                             }
@@ -674,6 +683,10 @@ pub fn scan_processes(
                 exe_path,
                 exe_inode_addr,
                 exe_unlinked,
+                exec_layer: None,
+                exec_backing_path: None,
+                exec_backing_fs_type: None,
+                exec_backing_magic: None,
                 spoofed_comm,
                 argv,
                 environ,
@@ -738,9 +751,34 @@ pub fn scan_processes(
             continue;
         }
         let proc_vmas = if is_target && is_userspace {
-            let vmas = walk_mm_vmas(kernel, &p.process_key, pid, p.mm_address);
-            let mut anomalies =
-                inspect_exec_vmas(kernel, &p.process_key, pid, &p.comm, p.mm_pgd_phys, &vmas);
+            walk_mm_vmas(kernel, &p.process_key, pid, p.mm_address)
+        } else {
+            Vec::new()
+        };
+        if p.pod_uid.is_some() && is_userspace {
+            let exe_file =
+                mm_exe_file_off.and_then(|o| kernel.layer.read_u64(p.mm_address + o).ok());
+            let backing = resolve_process_exec_backing(
+                kernel,
+                p.mm_address,
+                p.exe_path.as_deref(),
+                exe_file,
+                &proc_vmas,
+            );
+            p.exec_backing_path = backing.backing_path;
+            p.exec_backing_fs_type = backing.backing_fs_type;
+            p.exec_backing_magic = backing.s_magic;
+            p.exe_unlinked |= backing.unlinked;
+        }
+        if is_target && is_userspace {
+            let mut anomalies = inspect_exec_vmas(
+                kernel,
+                &p.process_key,
+                pid,
+                &p.comm,
+                p.mm_pgd_phys,
+                &proc_vmas,
+            );
             if p.exe_unlinked
                 && !anomalies
                     .iter()
@@ -762,10 +800,7 @@ pub fn scan_processes(
                 });
             }
             code_anomalies.extend(anomalies);
-            vmas
-        } else {
-            Vec::new()
-        };
+        }
 
         if threads.len() < MAX_TOTAL_LIVE_THREADS {
             if let Some(tg_off) = thread_group_off {
@@ -1604,10 +1639,21 @@ pub(crate) fn collect_process_fds(
     omissions
 }
 
-pub fn resolve_dentry_path(
+pub fn resolve_dentry_path(kernel: &LinuxKernel, dentry_va: u64, mnt_va: Option<u64>) -> String {
+    walk_dentry_path(kernel, dentry_va, mnt_va, false)
+}
+
+/// A partial dentry suffix is useful for display, but cannot identify a host
+/// snapshot or bind mount. Walk to the underlying root without a vfsmount.
+pub(crate) fn underlying_dentry_path(kernel: &LinuxKernel, dentry_va: u64) -> String {
+    walk_dentry_path(kernel, dentry_va, None, true)
+}
+
+fn walk_dentry_path(
     kernel: &LinuxKernel,
     mut dentry_va: u64,
     mut mnt_va: Option<u64>,
+    require_root: bool,
 ) -> String {
     if let Some(special) = crate::file_path::special_dentry(kernel, dentry_va, mnt_va) {
         return special.unwrap_or_else(|e| format!("[special_path_unrendered: {e}]"));
@@ -1626,6 +1672,7 @@ pub fn resolve_dentry_path(
     let vfsmnt_root_off = kernel.isf.field_offset("vfsmount", "mnt_root");
 
     let mut parts = Vec::new();
+    let mut reached_root = false;
     let mut seen: HashSet<(u64, Option<u64>)> = HashSet::new();
     for _ in 0..96 {
         if !is_kvaddr(dentry_va) || !seen.insert((dentry_va, mnt_va)) {
@@ -1636,6 +1683,9 @@ pub fn resolve_dentry_path(
             .and_then(|(mv, off)| kernel.layer.read_u64(mv + off).ok())
             .filter(|&r| is_kvaddr(r));
         let parent = kernel.layer.read_u64(dentry_va + d_parent_off).unwrap_or(0);
+        if require_root && !is_kvaddr(parent) {
+            return String::new();
+        }
         let at_mount_root =
             mnt_root == Some(dentry_va) || parent == dentry_va || !is_kvaddr(parent);
 
@@ -1654,19 +1704,6 @@ pub fn resolve_dentry_path(
                     }
                 }
             }
-            let name_ptr = kernel
-                .layer
-                .read_u64(dentry_va + d_name_name_off)
-                .unwrap_or(0);
-            let name = if is_kvaddr(name_ptr) {
-                kernel.layer.read_cstring(name_ptr, 256).unwrap_or_default()
-            } else {
-                String::new()
-            };
-            if !name.is_empty() && name != "/" {
-                parts.push(name);
-            }
-            break;
         }
 
         let name_ptr = kernel
@@ -1678,10 +1715,20 @@ pub fn resolve_dentry_path(
         } else {
             String::new()
         };
+        if require_root && name.is_empty() {
+            return String::new();
+        }
         if !name.is_empty() && name != "/" {
             parts.push(name);
         }
+        if at_mount_root {
+            reached_root = true;
+            break;
+        }
         dentry_va = parent;
+    }
+    if require_root && !reached_root {
+        return String::new();
     }
     if parts.is_empty() {
         return "/".to_string();
@@ -2521,6 +2568,133 @@ fn is_shim_comm(comm: &str) -> bool {
         || lower.contains("docker-containerd")
 }
 
+pub(crate) fn is_memfd_path(path: &str) -> bool {
+    path.strip_prefix('/').unwrap_or(path).starts_with("memfd:")
+}
+
+fn path_at_or_below(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn is_host_volume_root(root: &str) -> bool {
+    root.starts_with('/')
+        && root != "/"
+        && !["/proc", "/sys", "/dev"]
+            .iter()
+            .any(|p| path_at_or_below(root, p))
+}
+
+fn process_exec_layer(
+    p: &ProcessRecord,
+    upper_dirs: &BTreeSet<String>,
+    dcache_scanned: bool,
+    mount_paths: Option<&HashSet<&str>>,
+) -> &'static str {
+    let bp = p.exec_backing_path.as_deref().unwrap_or_default();
+    if p.exe_path.as_deref().is_some_and(is_memfd_path) || is_memfd_path(bp) {
+        return "memfd";
+    }
+    let fs = p.exec_backing_fs_type.as_deref();
+    let overlay = crate::vma::is_virtual_overlay(fs, p.exec_backing_magic);
+    let snapshot = crate::dcache::extract_overlay_snapshot_path(bp);
+    if let Some((root, _)) = snapshot.filter(|_| !overlay) {
+        if upper_dirs.contains(root) {
+            return "overlay_upper";
+        }
+        if dcache_scanned {
+            return "overlay_lower";
+        }
+    }
+    if fs == Some("tmpfs") || p.exec_backing_magic == Some(crate::vma::TMPFS_MAGIC) {
+        return "tmpfs";
+    }
+    if !overlay
+        && snapshot.is_none()
+        && !matches!(
+            fs,
+            None | Some("" | "proc" | "sysfs" | "cgroup" | "cgroup2")
+        )
+        && is_host_volume_root(bp)
+        && (bp.starts_with("/var/lib/kubelet/pods/")
+            || mount_paths.is_some_and(|roots| roots.iter().any(|root| path_at_or_below(bp, root)))
+            || p.host_mounts.iter().any(|m| {
+                let root = m.source_path.trim_end_matches('/');
+                is_host_volume_root(root) && path_at_or_below(bp, root)
+            }))
+    {
+        return "volume";
+    }
+    if p.exe_unlinked {
+        "unlinked"
+    } else {
+        "unknown"
+    }
+}
+
+pub fn finalize_process_exec_layers(
+    processes: &mut [ProcessRecord],
+    overlay_upper_dirs: &BTreeSet<String>,
+    isolation: &kkrow_core::isolation::IsolationSnapshot,
+    dcache_scanned: bool,
+) {
+    let mut leader_ns = HashMap::new();
+    let mut ns_by_inum = HashMap::new();
+    for task in isolation
+        .tasks
+        .iter()
+        .filter(|t| t.scope == isolation.scope)
+    {
+        if let Some(ns) = task.namespaces.get("mount").and_then(|v| v.value.as_ref()) {
+            if task.host_tid == task.host_tgid {
+                leader_ns.insert(task.host_tid, ns.address);
+            }
+            if let Some(inum) = ns.inum {
+                ns_by_inum.insert(inum, ns.address);
+            }
+        }
+    }
+    // host_access emits mapped_mount for visible mounts after checking for
+    // overlay. MountRecord itself contains aliases but no filesystem type.
+    let mapped_mounts: HashSet<_> = isolation
+        .accesses
+        .iter()
+        .filter(|a| a.scope == isolation.scope && a.resource_kind == "mapped_mount")
+        .filter_map(|a| a.mount_address)
+        .collect();
+    let mut roots: HashMap<u64, HashSet<&str>> = HashMap::new();
+    for mount in isolation
+        .mounts
+        .iter()
+        .filter(|m| m.scope == isolation.scope && mapped_mounts.contains(&m.mount_address))
+    {
+        for root in &mount.host_paths {
+            let root = root.trim_end_matches('/');
+            if is_host_volume_root(root) {
+                roots
+                    .entry(mount.namespace_address)
+                    .or_default()
+                    .insert(root);
+            }
+        }
+    }
+    for p in processes.iter_mut().filter(|p| p.pod_uid.is_some()) {
+        let ns = leader_ns
+            .get(&p.host_pid)
+            .or_else(|| ns_by_inum.get(&u64::try_from(p.mntns_inum?).ok()?));
+        let layer = process_exec_layer(
+            p,
+            overlay_upper_dirs,
+            dcache_scanned,
+            ns.and_then(|ns| roots.get(ns)),
+        );
+        if layer == "memfd" && p.exec_backing_path.is_none() {
+            p.exec_backing_path.clone_from(&p.exe_path);
+        }
+        p.exec_layer = Some(layer.into());
+    }
+}
+
 pub fn finalize_process_lineage(processes: &mut [ProcessRecord]) {
     let pid_to_comm: HashMap<i64, String> = processes
         .iter()
@@ -2819,6 +2993,161 @@ pub fn classify_host_mount_exposure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pod_exec(path: Option<&str>, fs: Option<&str>) -> ProcessRecord {
+        ProcessRecord {
+            pod_uid: Some("pod".into()),
+            exe_path: Some("/usr/local/bin/tool".into()),
+            exec_backing_path: path.map(str::to_owned),
+            exec_backing_fs_type: fs.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn snapshot_layers_require_scan_or_positive_upper_evidence() {
+        let root = "/var/lib/containerd/snapshots/97/fs";
+        let path = format!("{root}/usr/local/bin/tool");
+        let mut p = pod_exec(Some(&path), Some("ext4"));
+        for (scanned, upper, deleted, fs, expected) in [
+            (true, false, false, "ext4", "overlay_lower"),
+            (false, false, false, "ext4", "unknown"),
+            (true, true, false, "ext4", "overlay_upper"),
+            (true, true, true, "ext4", "overlay_upper"),
+            (false, true, false, "ext4", "overlay_upper"),
+            (true, true, false, "overlay", "unknown"),
+        ] {
+            let dirs = if upper {
+                BTreeSet::from([root.to_string()])
+            } else {
+                BTreeSet::new()
+            };
+            p.exe_unlinked = deleted;
+            p.exec_backing_fs_type = Some(fs.into());
+            finalize_process_exec_layers(
+                std::slice::from_mut(&mut p),
+                &dirs,
+                &Default::default(),
+                scanned,
+            );
+            assert_eq!(p.exec_layer.as_deref(), Some(expected));
+            assert_eq!(p.exe_unlinked, deleted);
+        }
+    }
+
+    #[test]
+    fn tmpfs_memfd_volume_and_unlinked_keep_independent_deletion_state() {
+        let mut ps = [
+            pod_exec(Some("/dev/shm/tool"), Some("tmpfs")),
+            pod_exec(Some("/tool"), None),
+            pod_exec(None, Some("tmpfs")),
+            pod_exec(Some("/memfd:code (deleted)"), Some("tmpfs")),
+            pod_exec(
+                Some("/var/lib/kubelet/pods/p/volumes/kubernetes.io~empty-dir/v/bin"),
+                Some("ext4"),
+            ),
+            pod_exec(
+                Some("/var/lib/kubelet/pods/p/volumes/kubernetes.io~csi/pvc/mount/bin"),
+                Some("xfs"),
+            ),
+            pod_exec(None, None),
+            pod_exec(Some("/tmp/tool"), Some("overlay")),
+            pod_exec(Some("/tmp/tool"), Some("ext4")),
+            pod_exec(Some("/var/lib/kubelet/pods/p/bin"), None),
+            pod_exec(Some("/tmp/memfd:ordinary-file"), Some("ext4")),
+            ProcessRecord::default(),
+        ];
+        ps[0].exe_unlinked = true;
+        ps[1].exec_backing_magic = Some(crate::vma::TMPFS_MAGIC);
+        ps[2].exe_path = Some("memfd:code (deleted)".into());
+        ps[4].exe_unlinked = true;
+        ps[6].exe_unlinked = true;
+        finalize_process_exec_layers(&mut ps, &Default::default(), &Default::default(), true);
+        assert_eq!(
+            ps.each_ref().map(|p| p.exec_layer.as_deref()),
+            [
+                Some("tmpfs"),
+                Some("tmpfs"),
+                Some("memfd"),
+                Some("memfd"),
+                Some("volume"),
+                Some("volume"),
+                Some("unlinked"),
+                Some("unknown"),
+                Some("unknown"),
+                Some("unknown"),
+                Some("unknown"),
+                None,
+            ]
+        );
+        assert_eq!(ps[2].exec_backing_path, ps[2].exe_path);
+        assert!(ps[0].exe_unlinked && ps[4].exe_unlinked);
+    }
+
+    #[test]
+    fn bind_mount_evidence_is_scoped_to_namespace_and_whole_path_components() {
+        use kkrow_core::isolation::{
+            HostAccessRecord, IsolationSnapshot, MountRecord, NamespaceIdentity, Observed,
+            TaskIsolationRecord,
+        };
+        let mut isolation = IsolationSnapshot::default();
+        isolation.tasks.push(TaskIsolationRecord {
+            host_tid: 10,
+            host_tgid: 10,
+            namespaces: [(
+                "mount".into(),
+                Observed::observed(NamespaceIdentity {
+                    address: 42,
+                    inum: Some(82),
+                    ..Default::default()
+                }),
+            )]
+            .into(),
+            ..Default::default()
+        });
+        isolation.mounts.push(MountRecord {
+            namespace_address: 42,
+            mount_address: 64,
+            host_paths: vec!["/data/bind/".into(), "/".into(), "/dev".into()],
+            ..Default::default()
+        });
+        isolation.accesses.push(HostAccessRecord {
+            resource_kind: "mapped_mount".into(),
+            mount_address: Some(64),
+            ..Default::default()
+        });
+        let mut ps = [
+            (10, "/data/bind/tool", "xfs"),
+            (11, "/data/bind/tool", "ext4"),
+            (12, "/data/bind", "ext4"),
+            (10, "/data/bind-other/tool", "ext4"),
+            (10, "/host/bin/tool", "ext4"),
+            (10, "/proc/self/exe", "ext4"),
+            (10, "/dev/tool", "ext4"),
+            (10, "/sys/tool", "ext4"),
+            (10, "/unrelated", "ext4"),
+            (10, "/data/bind/tool", "overlay"),
+        ]
+        .map(|(pid, path, fs)| ProcessRecord {
+            host_pid: pid,
+            host_mounts: ["/host/bin", "/", "/proc", "/sys"]
+                .map(|p| HostMountExposure {
+                    source_path: p.into(),
+                    ..Default::default()
+                })
+                .into(),
+            ..pod_exec(Some(path), Some(fs))
+        });
+        ps[2].mntns_inum = Some(82);
+        finalize_process_exec_layers(&mut ps, &Default::default(), &isolation, true);
+        assert_eq!(
+            ps.each_ref().map(|p| p.exec_layer.as_deref().unwrap()),
+            [
+                "volume", "unknown", "volume", "unknown", "volume", "unknown", "unknown",
+                "unknown", "unknown", "unknown",
+            ]
+        );
+    }
 
     #[test]
     fn finalize_lineage_flags_only_subsequent_shim_children_in_container() {

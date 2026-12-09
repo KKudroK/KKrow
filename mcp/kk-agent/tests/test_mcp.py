@@ -81,6 +81,7 @@ class MCPServerTests(unittest.TestCase):
     def test_show_filters_reach_both_public_mcp_tools(self):
         for tool in ("get_result", "find_rows"):
             for view, filters in (("indicators", {"scope": "private", "distinct": True}),
+                                  ("processes", {"exec_layer": "overlay_upper"}),
                                   ("activities", {"target_only": True, "exclude_namespace": ["infra", "ops"]}),
                                   ("bindings", {"query": "obj:1", "comm": "worker"})):
                 with self.subTest(tool=tool, view=view):

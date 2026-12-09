@@ -45,6 +45,7 @@ pub struct AnalysisReader {
     pub(crate) conn: Connection,
     pub(crate) db_path: PathBuf,
     pub(crate) root_dir: PathBuf,
+    has_process_exec_layer: bool,
 }
 
 pub(crate) fn catalog_paths(dir_or_db: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -98,6 +99,15 @@ pub(crate) fn validate_completed_catalog(conn: &Connection, db_path: &Path) -> R
     Ok(())
 }
 
+pub(crate) fn has_process_exec_layer(conn: &Connection, schema: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT count(*) = 2 FROM pragma_table_info('processes', ?1)
+         WHERE name IN ('exec_layer', 'exec_backing_path')",
+        [schema],
+        |r| r.get(0),
+    )
+}
+
 impl AnalysisReader {
     /// Open a Schema v13 analysis directory (containing `analysis.db`) or a direct `.db` file path.
     pub fn open(dir_or_db: &Path) -> Result<Self> {
@@ -132,6 +142,7 @@ impl AnalysisReader {
                 .and_then(|p| p.pod_uid))
         })?;
         Ok(Self {
+            has_process_exec_layer: has_process_exec_layer(&conn, "main")?,
             conn,
             db_path,
             root_dir,

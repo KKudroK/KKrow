@@ -665,13 +665,13 @@ pub(crate) fn ingest_node_into_v13(
             uts_nodename, netns_inum, mntns_inum, userns_inum, pidns_inum, ipcns_inum,
             utsns_inum, cgroupns_inum, runtime_family, runtime_version, match_status,
             attribution_skew_state, attribution_skew_ns, is_shim_exec_child,
-            delta_ticks_after_sandbox, argv_json, environ_json, host_mounts_json
+            delta_ticks_after_sandbox, argv_json, environ_json, host_mounts_json, exec_layer, exec_backing_path
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
             ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
             ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43,
             ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57,
-            ?58, ?59, ?60, ?61, ?62, ?63, ?64, ?65, ?66, ?67
+            ?58, ?59, ?60, ?61, ?62, ?63, ?64, ?65, ?66, ?67, ?68, ?69
          )",
     )?;
     let mut stmt_cand = db.prepare_cached(
@@ -936,6 +936,8 @@ pub(crate) fn ingest_node_into_v13(
             serde_json::to_string(&kp.argv)?,
             serde_json::to_string(&kp.environ)?,
             serde_json::to_string(&kp.host_mounts)?,
+            kp.exec_layer,
+            kp.exec_backing_path,
         ])?;
 
         if let Some(ref puid) = pod_uid {
@@ -1034,6 +1036,8 @@ pub(crate) fn ingest_node_into_v13(
             "[]",
             "[]",
             "[]",
+            None::<&str>,
+            None::<&str>,
         ])?;
         inserted_process_keys.insert(pkey);
     }
@@ -1145,6 +1149,8 @@ pub(crate) fn ingest_node_into_v13(
             serde_json::to_string(&t.args)?,
             "[]",
             "[]",
+            None::<&str>,
+            None::<&str>,
         ])?;
         live_pid_start_seen.insert((t.host_pid, t.starttime_ticks));
         inserted_process_keys.insert(pkey.clone());
@@ -1244,6 +1250,8 @@ pub(crate) fn ingest_node_into_v13(
                 serde_json::to_string(&cp.args)?,
                 "[]",
                 "[]",
+                None::<&str>,
+                None::<&str>,
             ])?;
         }
     }

@@ -8,6 +8,7 @@ from agent.cells.query import describe, ground, parse_plan, schema
 from agent.cells.query_fixed import run
 from agent.router import RouteDecision
 from mcp_server import rrudrok_cli
+from scripts.scenario_plan import _check, integrated_capabilities
 
 
 class ManualTests(unittest.TestCase):
@@ -64,6 +65,35 @@ class ManualTests(unittest.TestCase):
         self.assertEqual(manual.NEEDS, ("show", "investigate"))
         self.assertNotIn("결과 분석", _SYSTEM)
         self.assertNotIn("분석", request({"run_id": "r1", "focus": {}}))
+
+    def test_container_drift_words_select_the_specific_kind(self):
+        plan = {"need": "show", "mode": "fixed", "screens": [{"view": "summary"}]}
+        for kind, word in (("overlay_upper_artifact", "쓰기 레이어"), ("tmpfs_artifact", "tmpfs"),
+                           ("volume_artifact", "볼륨 실행"), ("encrypted_artifact", "랜섬")):
+            for phrase in (word, kind):
+                with self.subTest(phrase=phrase):
+                    self.assertEqual(ground(plan, f"{phrase} 흔적 보여 줘")["screens"],
+                                     [{"view": "drift", "kind": kind}])
+
+    def test_process_layer_is_a_process_selector_separate_from_lifecycle(self):
+        variants = schema(combined=False)["properties"]["screens"]["items"]["oneOf"]
+        layer_schemas = [branch["properties"] for branch in variants if "exec_layer" in branch["properties"]]
+        self.assertEqual(len(layer_schemas), 1)
+        self.assertEqual(layer_schemas[0]["view"], {"const": "processes"})
+        self.assertEqual(set(layer_schemas[0]["exec_layer"]["enum"]), set(rrudrok_cli.EXEC_LAYERS))
+        for guide in (manual.PLAN_SCREENS, manual.VIEW_MANUAL):
+            for name in ("--exec-layer", "exec_layer", "exec_backing_path", *rrudrok_cli.EXEC_LAYERS):
+                self.assertIn(name, guide)
+        screen = {"view": "processes", "exec_layer": "tmpfs", "kind": "live"}
+        plan = parse_plan(json.dumps({"need": "show", "screens": [screen]}))
+        self.assertEqual(ground(plan, "tmpfs에서 실행 중인 프로세스")["screens"], [screen])
+        result = _check({"question": "tmpfs에서 실행 중인 프로세스", "model": screen,
+                         "expect": [["processes", "--lifecycle", "live", "--exec-layer", "tmpfs"]]},
+                        integrated_capabilities())
+        self.assertTrue(result["passed"], result)
+        for wrong in (dict(screen, view="drift"), dict(screen, exec_layer="tmp")):
+            with self.subTest(screen=wrong), self.assertRaises(ValueError):
+                parse_plan(json.dumps({"need": "show", "screens": [wrong]}))
 
     def test_commands_are_chosen_before_the_need(self):
         # Who the question is about, then the screens, then the need (12-08).

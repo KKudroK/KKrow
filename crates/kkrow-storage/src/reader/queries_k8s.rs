@@ -225,7 +225,7 @@ impl AnalysisReader {
             ..Default::default()
         };
         let processes = self
-            .processes(&pod_scope, None, None, None, None, false, false)?
+            .processes(&pod_scope, None, None, None, None, None, false, false)?
             .items;
         let sockets = self
             .sockets(&pod_scope, None, None, None, None, false, false, true)?

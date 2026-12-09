@@ -22,10 +22,48 @@ pub struct DcacheFileRecord {
     pub issues: Vec<String>,
 }
 
+#[derive(Default)]
 pub struct DcacheScanResult {
     pub files: Vec<DcacheFileRecord>,
     pub residuals: Vec<VfsResidualRecord>,
     pub overlay_upper_dirs: BTreeSet<String>,
+    pub dcache_scanned: bool,
+}
+
+// Split at the first snapshot ID. A nested snapshot-shaped path inside a
+// container file is still part of that first snapshot.
+fn overlay_layer_layout(path: &str) -> Option<(&str, &str)> {
+    if path.starts_with("/var/lib/containerd/")
+        || path.starts_with("/var/lib/rancher/k3s/agent/containerd/")
+    {
+        Some((path.split_once("/snapshots/")?.1, "fs"))
+    } else {
+        Some((
+            path.strip_prefix("/var/lib/docker/overlay2/")
+                .or_else(|| path.strip_prefix("/var/lib/containers/storage/overlay/"))?,
+            "diff",
+        ))
+    }
+}
+
+fn split_overlay_root(path: &str) -> Option<(&str, &str)> {
+    let (layer, root_dir) = overlay_layer_layout(path)?;
+    let (id, contents) = layer.split_once('/')?;
+    let relative = contents.strip_prefix(root_dir)?;
+    if matches!(id, "" | "." | "..") || !(relative.is_empty() || relative.starts_with('/')) {
+        return None;
+    }
+    Some((&path[..path.len() - relative.len()], relative))
+}
+
+/// Whether this host directory is exactly a supported runtime's snapshot root.
+pub fn is_overlay_snapshot_dir(dir: &str) -> bool {
+    matches!(split_overlay_root(dir.trim_end_matches('/')), Some((_, "")))
+}
+
+/// Split a host file path into its snapshot root and slash-prefixed path inside the container.
+pub fn extract_overlay_snapshot_path(path: &str) -> Option<(&str, &str)> {
+    split_overlay_root(path).filter(|(_, relative)| !relative.is_empty())
 }
 
 /// Map an OverlayFS `work` directory path observed in kernel VFS inodes to its
@@ -38,25 +76,13 @@ pub struct DcacheScanResult {
 /// - Docker `overlay2`: `.../overlay2/<id>/work[/work]` -> `.../overlay2/<id>/diff`
 /// - CRI-O / Podman: `.../overlay/<id>/work[/work]` -> `.../overlay/<id>/diff`
 pub fn overlay_upper_dir_from_work_path(work_path: &str) -> Option<String> {
-    let trimmed = work_path.trim().trim_end_matches('/');
-    let parent = trimmed
-        .strip_suffix("/work/work")
-        .or_else(|| trimmed.strip_suffix("/work"))?;
-    if let Some(pos) = parent.rfind("/snapshots/") {
-        let snap_id = &parent[pos + "/snapshots/".len()..];
-        if !snap_id.is_empty() && !snap_id.contains('/') {
-            return Some(format!("{parent}/fs"));
-        }
-    }
-    for marker in ["/overlay2/", "/overlay/"] {
-        if let Some(pos) = parent.rfind(marker) {
-            let layer_id = &parent[pos + marker.len()..];
-            if !layer_id.is_empty() && !layer_id.contains('/') {
-                return Some(format!("{parent}/diff"));
-            }
-        }
-    }
-    None
+    let trimmed = work_path.trim_end_matches('/');
+    ["/work/work", "/work"].into_iter().find_map(|suffix| {
+        let parent = trimmed.strip_suffix(suffix)?;
+        let (id, root_dir) = overlay_layer_layout(parent)?;
+        (!matches!(id, "" | "." | "..") && !id.contains('/'))
+            .then(|| format!("{parent}/{root_dir}"))
+    })
 }
 
 // A sparse capture can interrupt the superblock inode list while a live FD still
@@ -148,48 +174,43 @@ pub(crate) fn add_open_tmpfs(
 pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
     let sb_head_va = match kernel.symbol_va("super_blocks") {
         Some(va) => va,
-        None => {
-            return Ok(DcacheScanResult {
-                files: Vec::new(),
-                residuals: Vec::new(),
-                overlay_upper_dirs: BTreeSet::new(),
-            })
-        }
+        None => return Ok(DcacheScanResult::default()),
     };
 
-    let s_list_off = kernel
-        .isf
-        .field_offset("super_block", "s_list")
-        .context("Missing ISF offset super_block.s_list")?;
-    let s_inodes_off = kernel
-        .isf
-        .field_offset("super_block", "s_inodes")
-        .context("Missing ISF offset super_block.s_inodes")?;
+    let field = |ty, name| kernel.isf.field_offset(ty, name);
+    let (Some(s_list_off), Some(s_inodes_off), Some(i_sb_list_off), Some(i_dentry_off)) = (
+        field("super_block", "s_list"),
+        field("super_block", "s_inodes"),
+        field("inode", "i_sb_list"),
+        field("inode", "i_dentry"),
+    ) else {
+        return Ok(DcacheScanResult::default());
+    };
     let s_type_off = kernel.isf.field_offset("super_block", "s_type");
-    let fst_name_off = kernel
-        .isf
-        .field_offset("file_system_type", "name")
-        .unwrap_or(0);
+    let fst_name_off = kernel.isf.field_offset("file_system_type", "name");
 
-    let i_sb_list_off = kernel
-        .isf
-        .field_offset("inode", "i_sb_list")
-        .context("Missing ISF offset inode.i_sb_list")?;
     let i_ino_off = kernel.isf.field_offset("inode", "i_ino").unwrap_or(0);
     let i_mode_off = kernel.isf.field_offset("inode", "i_mode");
     let i_nlink_off = kernel.isf.field_offset("inode", "i_nlink");
     let i_size_off = kernel.isf.field_offset("inode", "i_size").unwrap_or(0);
     let i_mapping_off = kernel.isf.field_offset("inode", "i_mapping").unwrap_or(0);
-    let i_dentry_off = kernel
-        .isf
-        .field_offset("inode", "i_dentry")
-        .context("Missing ISF offset inode.i_dentry")?;
     let d_alias_off = kernel
         .isf
         .nested_offset("dentry", "d_u.d_alias")
-        .or_else(|| kernel.isf.field_offset("dentry", "d_alias"))
-        .unwrap_or(0);
+        .or_else(|| kernel.isf.field_offset("dentry", "d_alias"));
     let d_name_name_off = kernel.isf.nested_offset("dentry", "d_name.name");
+    // Retain recoverable regular files even if this layout cannot identify
+    // upper directories. In that case absence of a work directory proves nothing.
+    let work_layout = [
+        i_mode_off,
+        d_alias_off,
+        d_name_name_off,
+        kernel.isf.field_offset("dentry", "d_parent"),
+        s_type_off,
+        fst_name_off,
+    ]
+    .iter()
+    .all(Option::is_some);
     let nrpages_off = kernel
         .isf
         .field_offset("address_space", "nrpages")
@@ -205,15 +226,12 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
 
     let mut cur_sb_list = match kernel.layer.read_u64(sb_head_va) {
         Ok(v) if is_kvaddr(v) => v,
-        _ => {
-            return Ok(DcacheScanResult {
-                files,
-                residuals,
-                overlay_upper_dirs,
-            })
-        }
+        _ => return Ok(DcacheScanResult::default()),
     };
 
+    // A readable empty list is also an observation. A missing list head
+    // (including all unreadable s_inodes heads) supplies no negative evidence.
+    let mut dcache_scanned = cur_sb_list == sb_head_va;
     for _ in 0..512 {
         if cur_sb_list == sb_head_va || !is_kvaddr(cur_sb_list) {
             break;
@@ -226,13 +244,14 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
         let fs_type = s_type_off
             .and_then(|o| kernel.layer.read_u64(sb_va + o).ok())
             .filter(|&v| is_kvaddr(v))
-            .and_then(|st| kernel.layer.read_u64(st + fst_name_off).ok())
+            .and_then(|st| kernel.layer.read_u64(st + fst_name_off?).ok())
             .filter(|&np| is_kvaddr(np))
             .and_then(|np| kernel.layer.read_cstring(np, 64).ok())
             .unwrap_or_default();
 
         let inodes_head = sb_va + s_inodes_off;
         if let Ok(mut cur_ino_list) = kernel.layer.read_u64(inodes_head) {
+            dcache_scanned |= is_kvaddr(cur_ino_list);
             for _ in 0..262_144 {
                 if cur_ino_list == inodes_head || !is_kvaddr(cur_ino_list) {
                     break;
@@ -246,22 +265,22 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
                     .and_then(|o| kernel.layer.read_u16(inode_va + o).ok())
                     .unwrap_or(0);
                 let file_type = i_mode & 0o170000;
-                if file_type == 0o040000 && fs_type != "overlay" {
+                if file_type == 0o040000
+                    && work_layout
+                    && !fs_type.is_empty()
+                    && fs_type != "overlay"
+                {
                     let dentry_first = kernel.layer.read_u64(inode_va + i_dentry_off).unwrap_or(0);
                     if is_kvaddr(dentry_first) {
-                        let dentry_va = dentry_first.wrapping_sub(d_alias_off);
-                        let is_work_leaf = match d_name_name_off {
-                            Some(off) => kernel
-                                .layer
-                                .read_u64(dentry_va + off)
-                                .ok()
-                                .filter(|&np| is_kvaddr(np))
-                                .and_then(|np| kernel.layer.read_cstring(np, 8).ok())
-                                .is_some_and(|leaf| leaf == "work"),
-                            None => true,
-                        };
+                        let dentry_va = dentry_first.wrapping_sub(d_alias_off.unwrap_or(0));
+                        let is_work_leaf = d_name_name_off
+                            .and_then(|o| kernel.layer.read_u64(dentry_va + o).ok())
+                            .filter(|&np| is_kvaddr(np))
+                            .and_then(|np| kernel.layer.read_cstring(np, 8).ok())
+                            .is_some_and(|leaf| leaf == "work");
                         if is_work_leaf {
-                            let dir_path = resolve_dentry_path(kernel, dentry_va, None);
+                            let dir_path =
+                                crate::processes::underlying_dentry_path(kernel, dentry_va);
                             if let Some(upper_dir) = overlay_upper_dir_from_work_path(&dir_path) {
                                 overlay_upper_dirs.insert(upper_dir);
                             }
@@ -297,7 +316,7 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
 
                 let dentry_first = kernel.layer.read_u64(inode_va + i_dentry_off).unwrap_or(0);
                 let mut path = if is_kvaddr(dentry_first) {
-                    let dentry_va = dentry_first.wrapping_sub(d_alias_off);
+                    let dentry_va = dentry_first.wrapping_sub(d_alias_off.unwrap_or(0));
                     resolve_dentry_path(kernel, dentry_va, None)
                 } else {
                     String::new()
@@ -421,6 +440,7 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
     }
 
     Ok(DcacheScanResult {
+        dcache_scanned: dcache_scanned && work_layout,
         files,
         residuals,
         overlay_upper_dirs,
@@ -429,7 +449,54 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
 
 #[cfg(test)]
 mod tests {
-    use super::overlay_upper_dir_from_work_path;
+    use super::*;
+
+    #[test]
+    fn splits_only_the_outer_runtime_snapshot_root() {
+        for root in [
+            "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/97/fs",
+            "/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/2/fs",
+            "/var/lib/docker/overlay2/abcdef/diff",
+            "/var/lib/containers/storage/overlay/abcdef/diff",
+        ] {
+            assert!(is_overlay_snapshot_dir(root));
+            assert!(is_overlay_snapshot_dir(&format!("{root}/")));
+            assert_eq!(extract_overlay_snapshot_path(root), None);
+            for relative in ["/usr/local/bin/tool", "/snapshots/4/fs/bin/tool", "/dir/a "] {
+                let path = format!("{root}{relative}");
+                assert_eq!(extract_overlay_snapshot_path(&path), Some((root, relative)));
+                assert!(!is_overlay_snapshot_dir(&path));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_roots_and_malformed_snapshot_ids() {
+        for dir in [
+            "/elsewhere/snapshots/1/fs",
+            "/var/lib/containerd/snapshots//fs",
+            "/var/lib/containerd/snapshots/id/nested/fs",
+            "/var/lib/containerd/snapshots/id/fs_extra",
+            "/var/lib/containerd/snapshots/id/work",
+            "/var/lib/docker/overlay2/id/nested/diff",
+            "/var/lib/docker/overlay2//diff",
+            "/var/lib/docker/overlay2/id/merged",
+            "/var/lib/containers/storage/overlay/../diff",
+            "/var/lib/containers/storage/overlay/id/diffx",
+        ] {
+            assert!(!is_overlay_snapshot_dir(dir), "{dir}");
+            assert_eq!(
+                extract_overlay_snapshot_path(&format!("{dir}/bin/app")),
+                None,
+                "{dir}"
+            );
+        }
+        assert!(overlay_upper_dir_from_work_path("/home/overlay/123/work").is_none());
+        assert!(overlay_upper_dir_from_work_path(
+            "/var/lib/containerd/snapshots/1/fs/snapshots/2/work"
+        )
+        .is_none());
+    }
 
     #[test]
     fn maps_overlayfs_work_dirs_to_writable_upper_roots() {

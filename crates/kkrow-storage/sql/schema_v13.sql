@@ -334,6 +334,10 @@ CREATE TABLE processes (
     argv_json TEXT NOT NULL DEFAULT '[]',
     environ_json TEXT NOT NULL DEFAULT '[]',
     host_mounts_json TEXT NOT NULL DEFAULT '[]',
+    exec_layer TEXT CHECK(exec_layer IS NULL OR exec_layer IN (
+        'overlay_lower', 'overlay_upper', 'tmpfs', 'memfd', 'volume', 'unlinked', 'unknown'
+    )),
+    exec_backing_path TEXT,
     PRIMARY KEY (node_id, process_key)
 ) STRICT;
 

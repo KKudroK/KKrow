@@ -1693,6 +1693,21 @@ mod tests {
         )
         .unwrap();
 
+        let kinds = [
+            "overlay_upper_artifact",
+            "tmpfs_artifact",
+            "volume_artifact",
+            "encrypted_artifact",
+        ];
+        for kind in kinds {
+            db.execute(
+                "INSERT INTO drift_files(drift_id,node_id,pod_uid,drift_kind,backing_source,path)
+                        VALUES (?1,'n1','uid-dirty',?1,'task_vma','/data/tool')",
+                [kind],
+            )
+            .unwrap();
+        }
+
         let owner = controller("api-rs", "api-7c9f8b7d6", "ReplicaSet");
         for (uid, name) in [
             ("uid-clean", "api-7c9f8b7d6-aaaa1"),
@@ -1713,6 +1728,12 @@ mod tests {
             .unwrap();
         assert!(cats.contains(&"process".to_string()));
         assert!(cats.contains(&"drift".to_string()));
+        for kind in kinds {
+            let count: i64 = db.query_row("SELECT count(*) FROM replica_differences
+                WHERE diff_category='drift' AND json_extract(detail_json, '$.drift_kind')=?1 AND candidate_pod_uid='uid-dirty'",
+                [kind], |r|r.get(0)).unwrap();
+            assert_eq!(count, 1, "{kind}");
+        }
     }
 
     #[test]

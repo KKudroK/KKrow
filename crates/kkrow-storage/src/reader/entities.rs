@@ -19,6 +19,27 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 impl AnalysisReader {
+    pub fn process(&self, node: Option<&str>, id: &str) -> Result<super::ProcessView> {
+        let clean_id = id.trim();
+        let mut sql = format!(
+            "{} FROM processes p WHERE (p.process_key = ? OR CAST(p.host_pid AS TEXT) = ?)",
+            self.process_select()
+        );
+        let mut p: Vec<SqlVal> = vec![
+            SqlVal::from(clean_id.to_string()),
+            SqlVal::from(clean_id.to_string()),
+        ];
+        if let Some(n) = node {
+            let nids = self.resolve_node_ids(n)?;
+            push_in_clause(&mut sql, &mut p, " AND p.node_id", &nids);
+        }
+        sql.push_str(" LIMIT 1");
+        self.conn
+            .query_row(&sql, params_from_iter(p), row_to_process_view)
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Process '{clean_id}' not found"))
+    }
+
     /// Universal search across all major Schema v13 tables.
     pub fn find(&self, filter: &QueryFilter, query: &str) -> Result<Page<FindHitView>> {
         let q = query.trim();
@@ -670,41 +691,7 @@ impl AnalysisReader {
 
         match norm_kind.as_str() {
             "process" | "proc" => {
-                let mut sql = String::from(
-                    "SELECT p.node_id, p.process_key, p.lifecycle, p.target_id,
-                            p.host_pid, p.host_tgid, p.ns_pid, p.ppid, p.parent_process_key, p.parent_comm,
-                            p.tracer_pid, p.comm, p.exe_path, p.exe_inode_addr_be, p.exe_unlinked, p.spoofed_comm,
-                            p.starttime_ticks, p.start_boottime_ns, p.task_addr_be, p.mm_addr_be, p.mm_pgd_phys_be,
-                            p.cred_addr_be, p.real_cred_addr_be, p.cred_differs,
-                            p.uid, p.euid, p.suid, p.gid, p.egid,
-                            p.cap_effective, p.cap_permitted, p.cap_bounding, p.loginuid, p.sessionid,
-                            p.task_state, p.exit_state, p.exit_code, p.exit_status, p.term_signal,
-                            p.task_flags, p.utime_ns, p.stime_ns, p.sum_exec_runtime_ns,
-                            p.cgroup_path, p.pod_uid, p.pod_name, p.pod_namespace, p.container_id, p.container_name,
-                            p.uts_nodename, p.netns_inum, p.mntns_inum, p.userns_inum, p.pidns_inum,
-                            p.ipcns_inum, p.utsns_inum, p.cgroupns_inum,
-                            p.runtime_family, p.runtime_version, p.match_status,
-                            p.attribution_skew_state, p.attribution_skew_ns, p.is_shim_exec_child,
-                            p.delta_ticks_after_sandbox, p.argv_json, p.environ_json, p.host_mounts_json
-                     FROM processes p
-                     WHERE (p.process_key = ? OR CAST(p.host_pid AS TEXT) = ?)",
-                );
-                let mut p: Vec<SqlVal> = vec![
-                    SqlVal::from(clean_id.to_string()),
-                    SqlVal::from(clean_id.to_string()),
-                ];
-                if let Some(n) = node {
-                    let nids = self.resolve_node_ids(n)?;
-                    push_in_clause(&mut sql, &mut p, " AND p.node_id", &nids);
-                }
-                sql.push_str(" LIMIT 1");
-                let proc_row = self
-                    .conn
-                    .query_row(&sql, params_from_iter(p), row_to_process_view)
-                    .optional()?;
-                let Some(proc_view) = proc_row else {
-                    bail!("Process '{clean_id}' not found");
-                };
+                let proc_view = self.process(node, clean_id)?;
                 node_id_out = Some(proc_view.node_id.clone());
                 activities =
                     self.activities_for_entity_id(&proc_view.node_id, &proc_view.process_key)?;

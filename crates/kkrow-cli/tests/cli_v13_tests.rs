@@ -49,6 +49,52 @@ fn show_json(dir: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn executable_layer_filter_and_details_support_both_v13_layouts() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+    let backing = "/var/lib/containerd/snapshots/42/fs/app/bin";
+    db.execute(
+        "UPDATE processes SET exec_layer='overlay_upper', exec_backing_path=? WHERE host_pid=10",
+        [backing],
+    )
+    .unwrap();
+    let args = ["processes", "--exec-layer", "overlay_upper"];
+    let page = show_json(dir.path(), &args);
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["host_pid"], 10);
+    assert_eq!(page["items"][0]["exec_layer"], "overlay_upper");
+    assert_eq!(page["items"][0]["exec_backing_path"], backing);
+    let text = |args: &[&str]| {
+        let out = Command::new(bin())
+            .args(["show", "-o"])
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let list = text(&args);
+    assert!(list.contains("exec_layer=overlay_upper") && !list.contains("pid=11"));
+    let detail = text(&["process", "10:1"]);
+    assert!(
+        detail.contains("exec_layer=overlay_upper")
+            && detail.contains(&format!("exec_backing_path={backing}"))
+    );
+    assert!(text(&["pod", "web-0"]).contains("exec_layer=overlay_upper"));
+    db.execute_batch("ALTER TABLE processes DROP COLUMN exec_layer; ALTER TABLE processes DROP COLUMN exec_backing_path").unwrap();
+    assert_eq!(show_json(dir.path(), &args)["total"], 0);
+    assert_eq!(show_json(dir.path(), &["processes"])["total"], 2);
+    assert!(text(&["process", "10"]).contains("exec_backing_path=-"));
+    assert!(text(&["pod", "web-0"]).contains("exec_layer=-"));
+}
+
+#[test]
 fn goroutines_show_non_top_frames_in_json_and_on_request_in_text() {
     let dir = TempDir::new().unwrap();
     seed_cli_v13_db(dir.path());
