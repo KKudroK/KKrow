@@ -723,9 +723,12 @@ CREATE TABLE goroutines (
     stack_lo_be BLOB CHECK(stack_lo_be IS NULL OR length(stack_lo_be) = 8),
     stack_hi_be BLOB CHECK(stack_hi_be IS NULL OR length(stack_hi_be) = 8),
     frame_count INTEGER NOT NULL DEFAULT 0,
-    frames_json TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY (node_id, target_id, goid)
+    frames_json TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
+
+-- Distinguish runtime.g addresses while still accepting an addressless observation.
+CREATE UNIQUE INDEX idx_goroutines_identity
+ON goroutines(node_id, target_id, goid, COALESCE(g_addr_be, X''));
 
 CREATE TABLE runtime_objects (
     node_id TEXT NOT NULL REFERENCES capture_nodes(node_id) ON DELETE CASCADE,

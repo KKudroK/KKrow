@@ -382,8 +382,11 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             schema: "goroutines/v1",
             tables: vec!["goroutines"],
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
-            command_filters: vec!["--status", "--waitreason", "--func"],
-            examples: vec!["kkrow show goroutines --status IO --json"],
+            command_filters: vec!["--status", "--waitreason", "--func", "--frames"],
+            examples: vec![
+                "kkrow show goroutines --status IO --json",
+                "kkrow show goroutines --func ServeHTTP --frames",
+            ],
         },
         ShowCommandCapability {
             command: "objects",

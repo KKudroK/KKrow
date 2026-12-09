@@ -514,7 +514,7 @@ impl AnalysisReader {
                     g.goid, g.g_addr_be, g.tid, g.atomicstatus, g.status_label, g.waitreason,
                     g.top_func_name, g.top_pc_be, g.stack_lo_be, g.stack_hi_be, g.frame_count, g.frames_json
              {where_sql}
-             ORDER BY g.node_id, g.target_id, g.goid"
+             ORDER BY g.node_id, g.target_id, g.goid, g.g_addr_be"
         );
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);

@@ -395,8 +395,11 @@ fn seed_full_v13_catalog(db_path: &Path, node_id: &str, node_name: &str, pod_ip:
     .unwrap();
     conn.execute(
         "INSERT INTO goroutines(node_id, target_id, goid, status_label, waitreason, top_func_name, frame_count, frames_json)
-         VALUES (?1, 'tgt:100', 7, 'waiting', 'IO wait', 'main.handle', 2, '[{\"func\":\"main.handle\"}]')",
-        params![node_id],
+         VALUES (?1, 'tgt:100', 7, 'waiting', 'IO wait', 'runtime.gopark', 2, ?2)",
+        params![node_id, json!([
+            {"index":0, "function":"runtime.gopark"},
+            {"index":1, "function":"main.handle", "source_file":format!("{node_name}/server.go")}
+        ]).to_string()],
     )
     .unwrap();
     conn.execute(
@@ -968,6 +971,20 @@ fn two_node_cluster_with_identical_pids_and_addrs_merges_without_collision() {
         .unwrap();
     }
 
+    let read_stack = |dir: &Path, node: &str| -> (i64, String) {
+        Connection::open(dir.join("analysis.db"))
+            .unwrap()
+            .query_row(
+                "SELECT frame_count, frames_json FROM goroutines
+                        WHERE node_id=?1 AND target_id='tgt:100' AND goid=7",
+                [node],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    let stack1 = read_stack(&n1_dir, "node:worker-1");
+    let stack2 = read_stack(&n2_dir, "node:worker-2");
+    assert_ne!(stack1, stack2);
     let out_dir = dir.path().join("cluster_out");
     let summary = correlate_existing_node_dirs(
         &out_dir,
@@ -978,6 +995,8 @@ fn two_node_cluster_with_identical_pids_and_addrs_merges_without_collision() {
     )
     .unwrap();
     assert_eq!(summary.node_count, 2);
+    assert_eq!(read_stack(&out_dir, "worker-1"), stack1);
+    assert_eq!(read_stack(&out_dir, "worker-2"), stack2);
     assert_eq!(summary.total_pods, 2);
     assert!(
         summary.cross_node_relation_count >= 1,

@@ -492,6 +492,8 @@ pub enum ShowView {
         waitreason: Option<String>,
         #[arg(long, help = "Filter by top function or stack frame substring")]
         func: Option<String>,
+        #[arg(long, help = "List individual stack frames in text output")]
+        frames: bool,
     },
 
     /// Typed runtime heap/stack objects
@@ -754,7 +756,7 @@ pub enum ShowView {
     Entity {
         /// Entity kind (process, pod, file, socket, pipe, buffer, session, secret, drift, code_unit, goroutine, object, activity, structure, indicator, anomaly, carved, host_access, peer_relation)
         kind: String,
-        /// Entity identifier
+        /// Entity identifier (goroutine: <target>:<goid>@<g_addr> when ambiguous)
         id: String,
     },
 
@@ -1644,6 +1646,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
             status,
             waitreason,
             func,
+            frames,
         } => {
             validate_global_filters(
                 cmd,
@@ -1666,7 +1669,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                     ),
                 )?;
             } else {
-                render::render_goroutines(&page, col);
+                render::render_goroutines(&page, col, *frames);
             }
         }
         ShowView::Objects {
