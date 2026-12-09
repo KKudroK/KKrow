@@ -159,6 +159,7 @@ fn seed_full_v13_catalog(db_path: &Path, node_id: &str, node_name: &str, pod_ip:
         params![node_id, &pod_uid],
     )
     .unwrap();
+    conn.execute("UPDATE processes SET exec_layer='overlay_upper', exec_backing_path='/var/lib/containerd/snapshots/42/fs/app/server' WHERE process_key='100:1'", []).unwrap();
     conn.execute(
         "INSERT INTO process_candidates(node_id, target_id, candidate_key, host_pid, core_starttime_ticks, kernel_process_key, kernel_starttime_ticks, candidate_status, basis)
          VALUES (?1, 'tgt:100', 'cand:1', 100, 100, '100:1', 100, 'selected', 'exact_pid_and_starttime')",
@@ -558,6 +559,17 @@ fn reader_covers_all_51_tables_standalone_and_enforces_read_only() {
     let db_path = dir.path().join("analysis.db");
     seed_full_v13_catalog(&db_path, "node:n1", "worker-1", "10.244.1.10");
 
+    let conn = Connection::open(&db_path).unwrap();
+    let counts: (i64, i64) = conn.query_row(
+        "SELECT sum(type='table'), sum(type='view') FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(counts, (51, 0));
+    assert!(conn
+        .execute("UPDATE processes SET exec_layer='invalid_layer'", [])
+        .is_err());
+    drop(conn);
+
     // Move standalone analysis.db to a fresh directory to prove zero dump/sidecar dependency.
     let moved_dir = TempDir::new().unwrap();
     let moved_db = moved_dir.path().join("analysis.db");
@@ -629,7 +641,7 @@ fn reader_covers_all_51_tables_standalone_and_enforces_read_only() {
 
     // Processes, candidates, threads, VMAs, anomalies, namespaces
     let procs = reader
-        .processes(&f, None, None, None, None, false, false)
+        .processes(&f, None, None, None, None, None, false, false)
         .unwrap();
     assert_eq!(procs.total, 2);
     // Unmasked env value preserved verbatim!
@@ -638,6 +650,11 @@ fn reader_covers_all_51_tables_standalone_and_enforces_read_only() {
         .iter()
         .find(|p| p.process_key == "100:1")
         .expect("live process 100:1");
+    assert_eq!(live_proc.exec_layer.as_deref(), Some("overlay_upper"));
+    assert_eq!(
+        live_proc.exec_backing_path.as_deref(),
+        Some("/var/lib/containerd/snapshots/42/fs/app/server")
+    );
     assert!(live_proc
         .environ
         .iter()
@@ -979,6 +996,51 @@ fn two_node_cluster_with_identical_pids_and_addrs_merges_without_collision() {
         .unwrap();
     }
 
+    // The second node is a pre-column v13 catalog. It remains readable on its own and in a mixed cluster.
+    Connection::open(n2_dir.join("analysis.db"))
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE processes DROP COLUMN exec_layer;
+         ALTER TABLE processes DROP COLUMN exec_backing_path;",
+        )
+        .unwrap();
+    let legacy = AnalysisReader::open(&n2_dir).unwrap();
+    let f = QueryFilter::default();
+    let rows = legacy
+        .processes(&f, None, None, None, None, None, false, false)
+        .unwrap();
+    assert_eq!(rows.total, 2);
+    assert!(rows
+        .items
+        .iter()
+        .all(|p| p.exec_layer.is_none() && p.exec_backing_path.is_none()));
+    assert_eq!(
+        legacy
+            .processes(
+                &f,
+                None,
+                None,
+                None,
+                None,
+                Some("overlay_upper"),
+                false,
+                false
+            )
+            .unwrap()
+            .total,
+        0
+    );
+    assert!(legacy
+        .process(None, "100:1")
+        .unwrap()
+        .exec_backing_path
+        .is_none());
+    assert_eq!(
+        legacy.pod_dossier(None, "api-0").unwrap().processes.len(),
+        2
+    );
+    drop(legacy);
+
     let read_stack = |dir: &Path, node: &str| -> (i64, String) {
         Connection::open(dir.join("analysis.db"))
             .unwrap()
@@ -1014,10 +1076,33 @@ fn two_node_cluster_with_identical_pids_and_addrs_merges_without_collision() {
     let reader = AnalysisReader::open(&out_dir).unwrap();
     let f = QueryFilter::default();
     assert_eq!(reader.nodes(&f).unwrap().total, 2);
+    let upper = reader
+        .processes(
+            &f,
+            None,
+            None,
+            None,
+            None,
+            Some("OVERLAY_UPPER"),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(upper.total, 1);
+    assert_eq!(upper.items[0].node_id, "worker-1");
+    assert_eq!(
+        upper.items[0].exec_backing_path.as_deref(),
+        Some("/var/lib/containerd/snapshots/42/fs/app/server")
+    );
+    assert!(reader
+        .process(Some("worker-2"), "100:1")
+        .unwrap()
+        .exec_layer
+        .is_none());
     // Identical PIDs & addresses from both nodes preserved without collision!
     assert_eq!(
         reader
-            .processes(&f, None, None, None, None, false, false)
+            .processes(&f, None, None, None, None, None, false, false)
             .unwrap()
             .total,
         4

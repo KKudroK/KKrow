@@ -1243,6 +1243,29 @@ impl AnalysisReader {
     // Group 4: Processes, Candidates, Threads, VMAs, Code Anomalies, Namespaces
     // =========================================================================
 
+    pub(super) fn process_select(&self) -> String {
+        let columns = if self.has_process_exec_layer {
+            "p.exec_layer, p.exec_backing_path"
+        } else {
+            "NULL, NULL"
+        };
+        format!("SELECT p.node_id, p.process_key, p.lifecycle, p.target_id,
+                    p.host_pid, p.host_tgid, p.ns_pid, p.ppid, p.parent_process_key, p.parent_comm,
+                    p.tracer_pid, p.comm, p.exe_path, p.exe_inode_addr_be, p.exe_unlinked, p.spoofed_comm,
+                    p.starttime_ticks, p.start_boottime_ns, p.task_addr_be, p.mm_addr_be, p.mm_pgd_phys_be,
+                    p.cred_addr_be, p.real_cred_addr_be, p.cred_differs,
+                    p.uid, p.euid, p.suid, p.gid, p.egid,
+                    p.cap_effective, p.cap_permitted, p.cap_bounding, p.loginuid, p.sessionid,
+                    p.task_state, p.exit_state, p.exit_code, p.exit_status, p.term_signal,
+                    p.task_flags, p.utime_ns, p.stime_ns, p.sum_exec_runtime_ns,
+                    p.cgroup_path, p.pod_uid, p.pod_name, p.pod_namespace, p.container_id, p.container_name,
+                    p.uts_nodename, p.netns_inum, p.mntns_inum, p.userns_inum, p.pidns_inum,
+                    p.ipcns_inum, p.utsns_inum, p.cgroupns_inum,
+                    p.runtime_family, p.runtime_version, p.match_status,
+                    p.attribution_skew_state, p.attribution_skew_ns, p.is_shim_exec_child,
+                    p.delta_ticks_after_sandbox, p.argv_json, p.environ_json, p.host_mounts_json, {columns}")
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn processes(
         &self,
@@ -1251,6 +1274,7 @@ impl AnalysisReader {
         ppid: Option<i64>,
         comm: Option<&str>,
         runtime: Option<&str>,
+        exec_layer: Option<&str>,
         unlinked_only: bool,
         cred_differs: bool,
     ) -> Result<Page<ProcessView>> {
@@ -1290,6 +1314,14 @@ impl AnalysisReader {
                 .push_str(" AND lower(COALESCE(p.runtime_family, '')) LIKE '%' || lower(?) || '%'");
             params.push(SqlVal::from(rt.to_string()));
         }
+        if let Some(layer) = exec_layer {
+            if self.has_process_exec_layer {
+                where_sql.push_str(" AND lower(p.exec_layer) = lower(?)");
+                params.push(SqlVal::from(layer.to_string()));
+            } else {
+                where_sql.push_str(" AND 1 = 0");
+            }
+        }
         if unlinked_only {
             where_sql.push_str(" AND p.exe_unlinked = 1");
         }
@@ -1306,23 +1338,10 @@ impl AnalysisReader {
         );
         let total = self.count_rows(&where_sql, &params)?;
         let mut sql = format!(
-            "SELECT p.node_id, p.process_key, p.lifecycle, p.target_id,
-                    p.host_pid, p.host_tgid, p.ns_pid, p.ppid, p.parent_process_key, p.parent_comm,
-                    p.tracer_pid, p.comm, p.exe_path, p.exe_inode_addr_be, p.exe_unlinked, p.spoofed_comm,
-                    p.starttime_ticks, p.start_boottime_ns, p.task_addr_be, p.mm_addr_be, p.mm_pgd_phys_be,
-                    p.cred_addr_be, p.real_cred_addr_be, p.cred_differs,
-                    p.uid, p.euid, p.suid, p.gid, p.egid,
-                    p.cap_effective, p.cap_permitted, p.cap_bounding, p.loginuid, p.sessionid,
-                    p.task_state, p.exit_state, p.exit_code, p.exit_status, p.term_signal,
-                    p.task_flags, p.utime_ns, p.stime_ns, p.sum_exec_runtime_ns,
-                    p.cgroup_path, p.pod_uid, p.pod_name, p.pod_namespace, p.container_id, p.container_name,
-                    p.uts_nodename, p.netns_inum, p.mntns_inum, p.userns_inum, p.pidns_inum,
-                    p.ipcns_inum, p.utsns_inum, p.cgroupns_inum,
-                    p.runtime_family, p.runtime_version, p.match_status,
-                    p.attribution_skew_state, p.attribution_skew_ns, p.is_shim_exec_child,
-                    p.delta_ticks_after_sandbox, p.argv_json, p.environ_json, p.host_mounts_json
+            "{}
              {where_sql}
-             ORDER BY {rank}, p.node_id, p.lifecycle, p.host_pid, p.process_key"
+             ORDER BY {rank}, p.node_id, p.lifecycle, p.host_pid, p.process_key",
+            self.process_select()
         );
         let (offset, eff_limit) =
             append_limit_offset(&mut sql, &mut params, filter, DEFAULT_READER_LIMIT);
@@ -1699,6 +1718,8 @@ pub(crate) fn row_to_process_view(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pro
         comm: r.get(11)?,
         exe_path: r.get(12)?,
         exe_inode_addr: opt_addr_hex(r.get(13)?),
+        exec_layer: r.get(67)?,
+        exec_backing_path: r.get(68)?,
         exe_unlinked: r.get::<_, i64>(14)? != 0,
         spoofed_comm: r.get::<_, i64>(15)? != 0,
         starttime_ticks: r.get(16)?,

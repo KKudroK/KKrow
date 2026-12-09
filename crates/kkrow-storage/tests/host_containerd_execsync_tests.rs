@@ -1663,7 +1663,7 @@ fn host_containerd_w1_three_tier_attribution_and_negative_controls() {
 
     // 1. Check host containerd daemon persisted with Go runtime & goroutines in Schema v13
     let procs = reader
-        .processes(&f, None, None, None, None, false, false)
+        .processes(&f, None, None, None, None, None, false, false)
         .unwrap()
         .items;
     let daemon_proc = procs

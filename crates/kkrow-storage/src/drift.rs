@@ -5,8 +5,10 @@ use kkrow_core::elf_core::{
     inspect_elf_bytes, normalize_file_byte_ranges, subtract_file_byte_ranges,
     ElfByteClassification, ElfCore, FileByteRange, PodTarget,
 };
-use kkrow_kernel::dcache::DcacheFileRecord;
-use kkrow_kernel::processes::ProcessRecord;
+use kkrow_kernel::dcache::{
+    extract_overlay_snapshot_path, is_overlay_snapshot_dir, DcacheFileRecord,
+};
+use kkrow_kernel::processes::{is_kvaddr, KernelFdRecord, ProcessRecord};
 use kkrow_kernel::KernelAnalysisReport;
 use kkrow_runtime::{reconstruct_elf_image_with_coverage, TargetAnalysisResult};
 use rusqlite::{params, Connection};
@@ -50,6 +52,7 @@ fn is_projected_k8s_secret_or_log(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("kubernetes.io~projected")
         || lower.contains("kubernetes.io~secret")
+        || lower.contains("kubernetes.io~configmap")
         || lower.contains("/var/log/pods/")
         || lower.contains("/var/log/containers/")
         || lower.contains("/..20")
@@ -135,34 +138,6 @@ fn is_encrypted_artifact_ext(lower: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
-fn is_workload_dropped_path(path: &str) -> bool {
-    let p = path.trim();
-    let lower = p.to_ascii_lowercase();
-    if lower.starts_with("/tmp/")
-        || lower.starts_with("/var/tmp/")
-        || lower.starts_with("/dev/shm/")
-        || lower.starts_with("/data/")
-        || lower.starts_with("/mnt/")
-        || lower.starts_with("/srv/")
-        || lower.starts_with("/opt/")
-        || lower.starts_with("/home/")
-    {
-        return true;
-    }
-    if is_encrypted_artifact_ext(&lower) {
-        return true;
-    }
-    if p.starts_with('/') && !p[1..].contains('/') && p.len() > 2 {
-        return lower.ends_with(".txt")
-            || lower.ends_with(".bin")
-            || lower.ends_with(".sh")
-            || lower.ends_with(".py")
-            || lower.ends_with(".json")
-            || lower.ends_with(".elf");
-    }
-    false
-}
-
 pub(super) fn service_file_name(path: &str) -> Option<&str> {
     let name = [
         "/etc/systemd/system/",
@@ -191,68 +166,6 @@ fn is_host_persistence_config_path(path: &str) -> bool {
         return !rest.is_empty() && !rest.starts_with('.') && !rest.contains('/');
     }
     p.starts_with("/var/spool/cron/crontabs/")
-}
-
-fn is_overlay_snapshot_dir(dir: &str) -> bool {
-    let trimmed = dir.trim().trim_end_matches('/');
-    if let Some(parent) = trimmed.strip_suffix("/fs") {
-        if let Some(pos) = parent.rfind("/snapshots/") {
-            let snap_id = &parent[pos + "/snapshots/".len()..];
-            return !snap_id.is_empty() && !snap_id.contains('/');
-        }
-    }
-    if let Some(parent) = trimmed.strip_suffix("/diff") {
-        for marker in ["/overlay2/", "/overlay/"] {
-            if let Some(pos) = parent.rfind(marker) {
-                let layer_id = &parent[pos + marker.len()..];
-                if !layer_id.is_empty() && !layer_id.contains('/') {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Split an OverlayFS snapshot host path into `(snapshot_root, container_relative_path)`.
-///
-/// Matches containerd (`.../snapshots/<id>/fs/...`), Docker `overlay2`
-/// (`.../overlay2/<id>/diff/...`), and CRI-O/Podman (`.../overlay/<id>/diff/...`)
-/// paths only when `<id>` is a single path segment.
-fn extract_overlay_snapshot_path(path: &str) -> Option<(&str, &str)> {
-    let p = path.trim();
-    if p.starts_with("/var/lib/containerd/")
-        || p.starts_with("/var/lib/rancher/k3s/agent/containerd/")
-    {
-        if let Some(pos) = p.find("/snapshots/") {
-            let after_snap = &p[pos + "/snapshots/".len()..];
-            if let Some(fs_pos) = after_snap.find("/fs/") {
-                let snap_id = &after_snap[..fs_pos];
-                if !snap_id.is_empty() && !snap_id.contains('/') {
-                    let root_end = pos + "/snapshots/".len() + fs_pos + "/fs".len();
-                    return Some((&p[..root_end], &p[root_end..]));
-                }
-            }
-        }
-    }
-    for (prefix, marker) in [
-        ("/var/lib/docker/overlay2/", "/overlay2/"),
-        ("/var/lib/containers/storage/overlay/", "/overlay/"),
-    ] {
-        if p.starts_with(prefix) {
-            if let Some(pos) = p.find(marker) {
-                let after = &p[pos + marker.len()..];
-                if let Some(diff_pos) = after.find("/diff/") {
-                    let layer_id = &after[..diff_pos];
-                    if !layer_id.is_empty() && !layer_id.contains('/') {
-                        let root_end = pos + marker.len() + diff_pos + "/diff".len();
-                        return Some((&p[..root_end], &p[root_end..]));
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 fn image_document_path(path: &str) -> bool {
@@ -287,26 +200,105 @@ fn temporary_artifact_kind(path: &str) -> Option<&'static str> {
     }
 }
 
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+const OVERLAYFS_MAGIC: u64 = 0x794c_7630;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArtifactBacking {
+    Other,
+    UnconfirmedSnapshot,
+    OverlayUpper,
+    Tmpfs,
+    ExecutableVolume,
+}
+
+fn at_or_below(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|rel| rel.is_empty() || rel.starts_with('/'))
+}
+
+fn runtime_mountpoint(path: &str) -> bool {
+    matches!(
+        path,
+        "/etc/hosts" | "/etc/resolv.conf" | "/etc/hostname" | "/etc/mtab" | "/dev/termination-log"
+    )
+}
+
+fn runtime_storage(path: &str) -> bool {
+    [
+        "/var/lib/containerd",
+        "/var/lib/rancher/k3s/agent/containerd",
+        "/var/lib/docker/overlay2",
+        "/var/lib/containers/storage/overlay",
+        "/run/containerd",
+        "/run/k3s/containerd",
+        "/var/lib/kubelet/plugins",
+    ]
+    .iter()
+    .any(|root| at_or_below(path, root))
+}
+
+fn volume_source(path: &str) -> bool {
+    path.starts_with('/')
+        && path != "/"
+        && !runtime_mountpoint(path)
+        && !runtime_storage(path)
+        && !["/proc", "/sys", "/dev"]
+            .iter()
+            .any(|root| at_or_below(path, root))
+}
+
+fn on_pod_volume(path: &str, namespace_roots: &[&str], process: Option<&ProcessRecord>) -> bool {
+    if !volume_source(path) || is_projected_k8s_secret_or_log(path) {
+        return false;
+    }
+    path.starts_with("/var/lib/kubelet/pods/")
+        || namespace_roots.iter().any(|root| at_or_below(path, root))
+        || process.is_some_and(|p| {
+            p.host_mounts.iter().any(|m| {
+                volume_source(&m.source_path)
+                    && volume_source(&m.mountpoint)
+                    && at_or_below(path, m.source_path.trim_end_matches('/'))
+            })
+        })
+}
+
+fn physical_snapshot(file: &DcacheFileRecord) -> Option<(&str, &str)> {
+    (file.fs_type != "overlay")
+        .then(|| extract_overlay_snapshot_path(&file.path))
+        .flatten()
+}
+
+fn is_cache_or_wal(lower: &str) -> bool {
+    lower.ends_with(".log")
+        || lower.contains("/.cache/")
+        || lower.ends_with("-wal")
+        || lower.ends_with("-shm")
+        || lower.contains("sqlite")
+}
+
 fn classify_drift_candidate(
     path: &str,
     unlinked: i64,
     is_exec_anomaly: bool,
-    has_pod_owner: bool,
-    from_overlay_upper: bool,
+    has_pod: bool,
+    backing: ArtifactBacking,
+    size_bytes: Option<i64>,
 ) -> Option<&'static str> {
+    use ArtifactBacking::*;
     let p = path.trim();
-    if p.starts_with("/memfd:dbus-broker-log")
-        || p.starts_with("memfd:dbus-broker-log")
-        || p.starts_with("/memfd:systemd")
-        || p.starts_with("memfd:systemd")
-    {
+    let name = p.strip_prefix('/').unwrap_or(p);
+    if name.starts_with("memfd:dbus-broker-log") || name.starts_with("memfd:systemd") {
         return None;
     }
-    if p.starts_with("memfd:") || p.contains("/memfd:") {
+    if name.starts_with("memfd:") || p.contains("/memfd:") {
         return Some("memfd_fileless");
     }
     if is_exec_anomaly {
         return Some("modified_exec_vma");
+    }
+    if backing == UnconfirmedSnapshot && unlinked == 0 {
+        return None;
     }
     if is_host_persistence_config_path(p) {
         return Some("host_persistence_config");
@@ -314,54 +306,113 @@ fn classify_drift_candidate(
     if let Some(kind) = temporary_artifact_kind(p) {
         return Some(kind);
     }
-    if is_projected_k8s_secret_or_log(p) {
-        return None;
-    }
-    if is_system_readonly_or_infra_path(p) {
-        if unlinked != 0 && has_pod_owner {
-            return Some("unlinked_artifact");
-        }
+    if is_projected_k8s_secret_or_log(p) || is_kubelet_or_cgroup_pseudo_dir(p) {
         return None;
     }
     let lower = p.to_ascii_lowercase();
-    let is_cache_or_wal = lower.ends_with(".log")
-        || lower.contains("/.cache/")
-        || lower.ends_with(".db-wal")
-        || lower.ends_with(".db-shm")
-        || lower.contains("sqlite");
     if unlinked != 0 {
-        if is_cache_or_wal && !is_encrypted_artifact_ext(&lower) {
-            return None;
+        if is_system_readonly_or_infra_path(p) {
+            return has_pod.then_some("unlinked_artifact");
         }
-        if has_pod_owner
-            || from_overlay_upper
-            || is_workload_dropped_path(p)
+        // Keep the legacy scope of host deletions. These path filters apply only
+        // after the kernel has already reported an unlinked inode.
+        let host_candidate = [
+            "/tmp/",
+            "/var/tmp/",
+            "/dev/shm/",
+            "/data/",
+            "/mnt/",
+            "/srv/",
+            "/opt/",
+            "/home/",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+            || is_encrypted_artifact_ext(&lower)
             || lower.ends_with(".bin")
-        {
-            return Some("unlinked_artifact");
-        }
+            || (p.strip_prefix('/').is_some_and(|name| !name.contains('/'))
+                && [".txt", ".sh", ".py", ".json", ".elf"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext)));
+        return ((has_pod || backing == OverlayUpper || host_candidate)
+            && !is_cache_or_wal(&lower))
+        .then_some("unlinked_artifact");
+    }
+    let device = if backing == OverlayUpper {
+        matches!(
+            p,
+            "/dev/null"
+                | "/dev/zero"
+                | "/dev/full"
+                | "/dev/random"
+                | "/dev/urandom"
+                | "/dev/ptmx"
+                | "/dev/tty"
+        ) || at_or_below(p, "/dev/pts")
+    } else {
+        at_or_below(p, "/dev") && !p.starts_with("/dev/shm/")
+    };
+    if !p.starts_with('/')
+        || p == "/"
+        || at_or_below(p, "/proc")
+        || at_or_below(p, "/sys")
+        || device
+        || runtime_storage(p)
+    {
         return None;
     }
-    if is_encrypted_artifact_ext(&lower) {
-        return Some("writable_container_artifact");
+    if has_pod && is_encrypted_artifact_ext(&lower) {
+        return Some("encrypted_artifact");
     }
-    if from_overlay_upper && !is_cache_or_wal && !lower.ends_with(".log") {
-        return Some("writable_container_artifact");
+    if is_cache_or_wal(&lower) {
+        return None;
     }
-    if is_workload_dropped_path(p) && !lower.ends_with(".log") {
-        return Some("writable_container_artifact");
+    match backing {
+        OverlayUpper if !(size_bytes == Some(0) && runtime_mountpoint(p)) => {
+            Some("overlay_upper_artifact")
+        }
+        Tmpfs
+            if has_pod
+                && !matches!(p.rsplit('/').next(), Some("token" | "ca.crt" | "namespace")) =>
+        {
+            Some("tmpfs_artifact")
+        }
+        ExecutableVolume if has_pod => Some("volume_artifact"),
+        _ => None,
     }
-    if has_pod_owner
-        && (p.starts_with("/app/") || p.starts_with("/workspace/"))
-        && (lower.ends_with(".txt")
-            || lower.ends_with(".json")
-            || lower.ends_with(".sh")
-            || lower.ends_with(".py")
-            || lower.ends_with(".bin"))
-    {
-        return Some("writable_container_artifact");
+}
+
+/// Some kernels keep the real open file in the overlay file's private_data.
+/// A matching backing_file.user_path (both mount and dentry) ties it to this
+/// exact FD even when the isolation scan has no host alias for its mount.
+fn overlay_fd_backing_inode(
+    kernel: &kkrow_core::linux::LinuxKernel,
+    fd: &KernelFdRecord,
+) -> Option<String> {
+    let file = crate::blob_store::parse_hex_addr(&fd.file_address).filter(|a| is_kvaddr(*a))?;
+    let field = |addr: u64, ty, name| addr.checked_add(kernel.isf.field_offset(ty, name)?);
+    let ptr = |addr| kernel.layer.read_u64(addr).ok().filter(|a| is_kvaddr(*a));
+    let backing = ptr(field(file, "file", "private_data")?)?;
+    backing.checked_add(kernel.isf.type_size("backing_file")?)?;
+    let (user_path, basis) = kkrow_kernel::file_path::mapped_path_address(kernel, backing).ok()?;
+    if basis != "backing_file.user_path" {
+        return None;
     }
-    None
+    let fd_path = field(file, "file", "f_path")?;
+    for name in ["mnt", "dentry"] {
+        if ptr(field(user_path, "path", name)?)? != ptr(field(fd_path, "path", name)?)? {
+            return None;
+        }
+    }
+    let inode = ptr(field(backing, "file", "f_inode")?)?;
+    Some(format!("{inode:#x}"))
+}
+
+struct UpperMount<'a> {
+    root: &'a str,
+    mountpoint: &'a str,
+    namespace: u64,
+    owner: Option<&'a ProcOwnerInfo>,
 }
 
 fn printable_preview_from_bytes(bytes: &[u8], max_chars: usize) -> Option<String> {
@@ -476,6 +527,7 @@ fn assemble_hybrid_drift_bytes(
         && (expected_bytes == 0 || expected_bytes <= MAX_ELF_BYTES)
         && (drift_kind == "memfd_fileless"
             || drift_kind == "modified_exec_vma"
+            || (drift_kind == "overlay_upper_artifact" && expected_bytes > 0)
             || drift_kind == "unlinked_artifact"
             || path.starts_with("memfd:")
             || path.contains("/memfd:"));
@@ -497,7 +549,7 @@ fn assemble_hybrid_drift_bytes(
                 }
             }
         }
-        if let Some(uid) = pod_uid {
+        if let Some(uid) = pod_uid.filter(|_| drift_kind != "overlay_upper_artifact") {
             for (idx, t) in pod_targets.iter().enumerate() {
                 if normalize_pod_uid(t.pod_uid.as_deref()).as_deref() == Some(uid)
                     && seen_idx.insert(idx)
@@ -618,6 +670,25 @@ fn prefer_dcache(existing: &DcacheFileRecord, cand: &DcacheFileRecord) -> bool {
         existing.cached_bytes,
         existing.extents.len(),
     )
+}
+
+// Preserve the recovery lookup for older kinds. A bare path is never used to
+// establish the filesystem, layer, or pod of a new container artifact.
+fn recovery_dcache<'a>(
+    observed: Option<&'a DcacheFileRecord>,
+    by_path: &HashMap<String, &'a DcacheFileRecord>,
+    path: &str,
+    kind: &str,
+) -> Option<&'a DcacheFileRecord> {
+    observed.or_else(|| match kind {
+        "memfd_fileless"
+        | "modified_exec_vma"
+        | "unlinked_artifact"
+        | "host_persistence_config"
+        | "host_build_artifact"
+        | "temporary_archive" => by_path.get(path).copied(),
+        _ => None,
+    })
 }
 
 fn upgrade_dcache_rec<'a>(
@@ -836,6 +907,8 @@ pub(crate) fn populate_container_drift_v13(
     // Build OverlayFS upperdir snapshot -> container mountpoint + Pod owner map from isolation.mounts,
     // plus unambiguous workload host_mount sources (e.g., `/var/log` mounted into an encryption pod).
     let mut mnt_ns_to_owner: HashMap<u64, ProcOwnerInfo> = HashMap::new();
+    let mut namespace_by_key = HashMap::new();
+    let mut namespace_by_inum = HashMap::new();
     let host_mnt_ns = kernel_report
         .isolation
         .host
@@ -847,16 +920,16 @@ pub(crate) fn populate_container_drift_v13(
         let Some(puid) = normalize_pod_uid(t.pod_uid.as_deref()) else {
             continue;
         };
-        let Some(ns_addr) = t
-            .namespaces
-            .get("mount")
-            .and_then(|o| o.value.as_ref())
-            .map(|n| n.address)
-        else {
+        let Some(ns) = t.namespaces.get("mount").and_then(|o| o.value.as_ref()) else {
             continue;
         };
-        if Some(ns_addr) == host_mnt_ns {
+        let ns_addr = ns.address;
+        if Some(ns_addr) == host_mnt_ns || t.scope != kernel_report.isolation.scope {
             continue;
+        }
+        namespace_by_key.insert(t.process_key.as_str(), ns_addr);
+        if let Some(inum) = ns.inum {
+            namespace_by_inum.insert(inum, ns_addr);
         }
         let info = proc_by_pkey
             .get(&t.process_key)
@@ -871,61 +944,134 @@ pub(crate) fn populate_container_drift_v13(
             });
         mnt_ns_to_owner.entry(ns_addr).or_insert(info);
     }
-    let mut overlay_upper_maps: Vec<(String, String, Option<ProcOwnerInfo>)> = Vec::new();
+    let process_records: HashMap<_, _> = kernel_report
+        .processes
+        .iter()
+        .map(|p| (p.process_key.as_str(), p))
+        .collect();
+    let namespace = |key: &str| {
+        namespace_by_key.get(key).copied().or_else(|| {
+            let inum = u64::try_from(process_records.get(key)?.mntns_inum?).ok()?;
+            namespace_by_inum.get(&inum).copied()
+        })
+    };
+    let mut overlay_upper_maps = Vec::new();
+    let mut mountpoints: HashMap<u64, Vec<&str>> = HashMap::new();
+    let mut volume_roots: HashMap<u64, Vec<&str>> = HashMap::new();
     for mnt in &kernel_report.isolation.mounts {
-        if Some(mnt.namespace_address) == host_mnt_ns {
+        if Some(mnt.namespace_address) == host_mnt_ns || mnt.scope != kernel_report.isolation.scope
+        {
             continue;
         }
-        let owner_opt = mnt_ns_to_owner.get(&mnt.namespace_address).cloned();
-        let cpath = mnt
-            .container_path
-            .value
-            .as_deref()
-            .unwrap_or("/")
-            .to_string();
-        for hp in &mnt.host_paths {
-            let trimmed = hp.trim_end_matches('/');
-            if is_overlay_snapshot_dir(trimmed)
-                && (kernel_report.overlay_upper_dirs.is_empty()
-                    || kernel_report.overlay_upper_dirs.contains(trimmed))
-            {
-                overlay_upper_maps.push((trimmed.to_string(), cpath.clone(), owner_opt.clone()));
-            }
-        }
-    }
-    overlay_upper_maps.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
-
-    let mut host_mount_src_owners: HashMap<String, Vec<ProcOwnerInfo>> = HashMap::new();
-    for kp in &kernel_report.processes {
-        let Some(info) = proc_by_pkey
-            .get(&kp.process_key)
-            .or_else(|| proc_by_pid.get(&kp.host_pid))
-        else {
+        let Some(cpath) = mnt.container_path.value.as_deref() else {
             continue;
         };
-        if info.pod_uid.is_none() {
-            continue;
-        }
-        for hm in &kp.host_mounts {
-            let src = hm.source_path.trim();
-            if src.is_empty()
-                || src == "/"
-                || src.starts_with("/proc")
-                || src.starts_with("/sys")
-                || src.starts_with("/dev")
-                || src.starts_with("/var/lib/kubelet")
-                || src.starts_with("/var/log/pods")
-                || src.starts_with("/run/containerd")
-            {
-                continue;
+        let cpath = cpath.trim_end_matches('/');
+        mountpoints
+            .entry(mnt.namespace_address)
+            .or_default()
+            .push(cpath);
+        for hp in &mnt.host_paths {
+            let root = hp.trim_end_matches('/');
+            if is_overlay_snapshot_dir(root) && kernel_report.overlay_upper_dirs.contains(root) {
+                overlay_upper_maps.push(UpperMount {
+                    root,
+                    mountpoint: cpath,
+                    namespace: mnt.namespace_address,
+                    owner: mnt_ns_to_owner.get(&mnt.namespace_address),
+                });
+            } else if volume_source(root) && volume_source(cpath) {
+                volume_roots
+                    .entry(mnt.namespace_address)
+                    .or_default()
+                    .push(root);
             }
-            let list = host_mount_src_owners.entry(src.to_string()).or_default();
-            if !list.iter().any(|x| x.pod_uid == info.pod_uid) {
-                list.push(info.clone());
+        }
+    }
+    // Resolve only the longest applicable mount in this namespace. A sibling
+    // container in the same pod may have the very same path in a different upperdir.
+    let upper_for_path = |key: &str, path: &str, owner: Option<&ProcOwnerInfo>| {
+        let owner = owner.filter(|o| o.pod_uid.is_some())?;
+        let ns = namespace(key);
+        let mounts = overlay_upper_maps
+            .iter()
+            .filter(|m| {
+                if let Some(ns) = ns {
+                    m.namespace == ns
+                } else {
+                    m.owner.is_some_and(|o| {
+                        o.pod_uid == owner.pod_uid
+                            && owner.container_id.is_some()
+                            && o.container_id == owner.container_id
+                    })
+                }
+            })
+            .filter(|m| at_or_below(path, m.mountpoint));
+        let longest = mounts.clone().map(|m| m.mountpoint.len()).max()?;
+        let mut matches = mounts.filter(|m| m.mountpoint.len() == longest);
+        let m = matches.next()?;
+        if matches.any(|other| other.root != m.root)
+            || mountpoints.get(&m.namespace).is_some_and(|points| {
+                points
+                    .iter()
+                    .any(|sub| sub.len() > longest && at_or_below(path, sub))
+            })
+        {
+            return None;
+        }
+        let rel = path.strip_prefix(m.mountpoint)?;
+        dcache_by_path.get(&format!("{}{rel}", m.root)).copied()
+    };
+
+    let mut host_mount_src_owners: HashMap<String, Vec<ProcOwnerInfo>> = HashMap::new();
+    let mut record_mount_owner = |root: &str, info: &ProcOwnerInfo| {
+        if info.pod_uid.is_none()
+            || !volume_source(root)
+            || at_or_below(root, "/var/log/pods")
+            || is_projected_k8s_secret_or_log(root)
+        {
+            return;
+        }
+        let owners = host_mount_src_owners
+            .entry(root.trim_end_matches('/').to_owned())
+            .or_default();
+        if !owners.iter().any(|o| o.pod_uid == info.pod_uid) {
+            owners.push(info.clone());
+        }
+    };
+    for (ns, roots) in &volume_roots {
+        if let Some(owner) = mnt_ns_to_owner.get(ns) {
+            for root in roots {
+                record_mount_owner(root, owner);
+            }
+        }
+    }
+    for kp in &kernel_report.processes {
+        if let Some(info) = proc_by_pkey.get(&kp.process_key) {
+            for hm in &kp.host_mounts {
+                if volume_source(&hm.mountpoint) {
+                    record_mount_owner(&hm.source_path, info);
+                }
             }
         }
     }
 
+    let mounted_owner = |path: &str| {
+        host_mount_src_owners
+            .iter()
+            .filter(|(src, _)| at_or_below(path, src))
+            .max_by_key(|(src, _)| src.len())
+            .and_then(|(_, owners)| (owners.len() == 1).then(|| &owners[0]))
+    };
+    let dcache_scanned = kernel_report.dcache_scanned();
+    let snapshot_backing = |root: &str| {
+        if kernel_report.overlay_upper_dirs.contains(root) {
+            ArtifactBacking::OverlayUpper
+        } else {
+            ArtifactBacking::UnconfirmedSnapshot
+        }
+    };
+    let mut observed_upper_owners: HashMap<&str, &ProcOwnerInfo> = HashMap::new();
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut drift_idx = 0usize;
     let mut recovered_go_mod_by_pid_path: HashMap<(Option<i64>, String), String> = HashMap::new();
@@ -1005,6 +1151,7 @@ pub(crate) fn populate_container_drift_v13(
         // Suppress unattributed host temp ghosts that yielded no recoverable bytes
         if pod_uid.is_none()
             && drift_kind != "memfd_fileless"
+            && drift_kind != "overlay_upper_artifact"
             && drift_kind != "modified_exec_vma"
             && drift_kind != "host_persistence_config"
             && drift_kind != "host_build_artifact"
@@ -1207,6 +1354,17 @@ pub(crate) fn populate_container_drift_v13(
             "function_coverage": code_cov_summary.as_ref().map(|c| &c.functions),
         });
 
+        // The session reader treats a string ELF classification as a reason to
+        // skip trial decryption. Ciphertext and unavailable bytes carry no ELF verdict.
+        let elf_classification = if drift_kind == "encrypted_artifact"
+            && matches!(
+                elf_classification.as_str(),
+                "non_elf_data" | "unrecovered_backing"
+            ) {
+            None
+        } else {
+            Some(elf_classification)
+        };
         let basis = json!({
             "backing_source": backing_source,
             "comm": comm,
@@ -1293,17 +1451,52 @@ pub(crate) fn populate_container_drift_v13(
         let owner = proc_by_pkey
             .get(&fd.process_key)
             .or_else(|| proc_by_pid.get(&fd.host_pid));
-        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
-            || parse_pod_path(&fd.path).and_then(|p| p.pod_uid).is_some();
+        let opening_pod = owner.filter(|o| o.pod_uid.is_some());
+        let encrypted_owner = is_encrypted_artifact_ext(&fd.path.to_ascii_lowercase())
+            .then(|| mounted_owner(&fd.path))
+            .flatten();
+        let owner = opening_pod.or(encrypted_owner).or(owner);
+        let has_pod = owner.is_some_and(|o| o.pod_uid.is_some());
         let unlinked = fd.unlinked.unwrap_or(0);
-        let Some(kind) = classify_drift_candidate(&fd.path, unlinked, false, has_pod, false) else {
+        let inode_dc = fd
+            .inode_address
+            .as_ref()
+            .and_then(|ino| dcache_by_inode.get(ino).copied());
+        let overlay = fd.filesystem_magic == Some(OVERLAYFS_MAGIC)
+            || (fd.filesystem_magic.is_none() && inode_dc.is_some_and(|d| d.fs_type == "overlay"));
+        let real_dc = if opening_pod.is_some() && overlay {
+            match overlay_fd_backing_inode(&kernel_report.kernel, fd) {
+                Some(ino) => dcache_by_inode.get(&ino).copied(),
+                None => upper_for_path(&fd.process_key, &fd.path, opening_pod),
+            }
+        } else {
+            None
+        };
+        let dc = real_dc.or(inode_dc);
+        let backing = if let Some((root, _)) = dc.and_then(physical_snapshot) {
+            snapshot_backing(root)
+        } else if fd.filesystem_magic == Some(TMPFS_MAGIC)
+            || (fd.filesystem_magic.is_none() && inode_dc.is_some_and(|d| d.fs_type == "tmpfs"))
+        {
+            ArtifactBacking::Tmpfs
+        } else {
+            ArtifactBacking::Other
+        };
+        let Some(kind) = classify_drift_candidate(
+            &fd.path,
+            unlinked,
+            false,
+            has_pod,
+            backing,
+            dc.map(|d| d.size_bytes),
+        ) else {
             continue;
         };
+        if let (ArtifactBacking::OverlayUpper, Some(dc), Some(o)) = (backing, dc, owner) {
+            observed_upper_owners.entry(&dc.path).or_insert(o);
+        }
         let dcache_rec = upgrade_dcache_rec(
-            fd.inode_address
-                .as_deref()
-                .and_then(|ino| dcache_by_inode.get(ino).copied())
-                .or_else(|| dcache_by_path.get(&fd.path).copied()),
+            recovery_dcache(dc, &dcache_by_path, &fd.path, kind),
             &dcache_extents_by_inode_size,
         );
         persist_drift(
@@ -1317,38 +1510,109 @@ pub(crate) fn populate_container_drift_v13(
             dcache_rec,
             None,
             None,
-            json!({ "fd": fd.fd, "fd_kind": fd.kind }),
+            json!({
+                "fd": fd.fd, "fd_kind": fd.kind, "filesystem_magic": fd.filesystem_magic,
+                "from_overlay_upper": backing == ArtifactBacking::OverlayUpper,
+                "backing_path": dc.map(|d| &d.path), "backing_inode": dc.map(|d| &d.inode_address),
+            }),
         )?;
     }
 
     // 3. Executable/mapped VMAs for memfd or unlinked files not already seen via FDs
     for vma in &kernel_report.vmas {
-        if vma.file_path.is_empty() && !vma.is_anonymous_exec {
-            continue;
-        }
+        let inode_dc = vma
+            .inode_address
+            .as_ref()
+            .and_then(|ino| dcache_by_inode.get(ino).copied());
+        let raw = vma.backing_path.as_deref().filter(|p| !p.is_empty());
+        let snapshot = raw
+            .and_then(extract_overlay_snapshot_path)
+            .or_else(|| inode_dc.and_then(physical_snapshot));
+        let path = match (vma.file_path.as_str(), snapshot) {
+            ("", Some((_, rel))) => rel.to_owned(),
+            ("", _) if vma.is_anonymous_exec => {
+                format!("anon_exec:{:#x}-{:#x}", vma.vm_start, vma.vm_end)
+            }
+            ("", _) => match raw {
+                Some(path) => path.to_owned(),
+                None => continue,
+            },
+            (path, _) => extract_overlay_snapshot_path(path)
+                .map_or(path, |(_, rel)| rel)
+                .to_owned(),
+        };
         let owner = proc_by_pkey
             .get(&vma.process_key)
             .or_else(|| proc_by_pid.get(&vma.host_pid));
-        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
-            || parse_pod_path(&vma.file_path)
-                .and_then(|p| p.pod_uid)
-                .is_some();
-        let unlinked = if vma.is_unlinked_exec { 1 } else { 0 };
-        let path = if vma.is_anonymous_exec && vma.file_path.is_empty() {
-            format!("anon_exec:{:#x}-{:#x}", vma.vm_start, vma.vm_end)
+        let has_pod = owner.is_some_and(|o| o.pod_uid.is_some());
+        let fs = vma
+            .backing_fs_type
+            .as_deref()
+            .or_else(|| inode_dc.map(|d| d.fs_type.as_str()));
+        let tmpfs = fs == Some("tmpfs") || vma.s_magic == Some(TMPFS_MAGIC);
+        let overlay = fs == Some("overlay") || vma.s_magic == Some(OVERLAYFS_MAGIC);
+        let ns_upper = if snapshot.is_none() && !tmpfs && (raw.is_none() || overlay) {
+            upper_for_path(&vma.process_key, &path, owner)
         } else {
-            vma.file_path.clone()
+            None
         };
-        let Some(kind) =
-            classify_drift_candidate(&path, unlinked, vma.is_anonymous_exec, has_pod, false)
-        else {
+        let backing = if let Some((root, _)) = snapshot {
+            if overlay && inode_dc.and_then(physical_snapshot).is_none() {
+                ArtifactBacking::UnconfirmedSnapshot
+            } else {
+                snapshot_backing(root)
+            }
+        } else if ns_upper.is_some() {
+            ArtifactBacking::OverlayUpper
+        } else if tmpfs {
+            ArtifactBacking::Tmpfs
+        } else if has_pod
+            && vma.vm_flags & 4 != 0
+            && !overlay
+            && !matches!(
+                fs,
+                None | Some("" | "memfd" | "proc" | "sysfs" | "cgroup" | "cgroup2")
+            )
+            && volume_source(&path)
+            && raw.is_some_and(|bp| {
+                on_pod_volume(
+                    bp,
+                    namespace(&vma.process_key)
+                        .and_then(|ns| volume_roots.get(&ns))
+                        .map_or(&[], Vec::as_slice),
+                    process_records.get(vma.process_key.as_str()).copied(),
+                )
+            })
+        {
+            ArtifactBacking::ExecutableVolume
+        } else {
+            ArtifactBacking::Other
+        };
+        let dc = ns_upper
+            .or_else(|| {
+                raw.filter(|p| {
+                    extract_overlay_snapshot_path(p).is_some()
+                        || backing == ArtifactBacking::ExecutableVolume
+                })
+                .and_then(|bp| dcache_by_path.get(bp).copied())
+            })
+            .or(inode_dc);
+        let unlinked = i64::from(vma.is_unlinked_exec);
+        let Some(kind) = classify_drift_candidate(
+            &path,
+            unlinked,
+            vma.is_anonymous_exec,
+            has_pod,
+            backing,
+            dc.map(|d| d.size_bytes),
+        ) else {
             continue;
         };
+        if let (ArtifactBacking::OverlayUpper, Some(dc), Some(o)) = (backing, dc, owner) {
+            observed_upper_owners.entry(&dc.path).or_insert(o);
+        }
         let dcache_rec = upgrade_dcache_rec(
-            vma.inode_address
-                .as_deref()
-                .and_then(|ino| dcache_by_inode.get(ino).copied())
-                .or_else(|| dcache_by_path.get(&vma.file_path).copied()),
+            recovery_dcache(dc, &dcache_by_path, &vma.file_path, kind),
             &dcache_extents_by_inode_size,
         );
         persist_drift(
@@ -1362,13 +1626,26 @@ pub(crate) fn populate_container_drift_v13(
             dcache_rec,
             None,
             None,
-            json!({ "perms": vma.perms, "vm_start": format!("{:#x}", vma.vm_start) }),
+            json!({
+                "perms": vma.perms, "vm_start": format!("{:#x}", vma.vm_start),
+                "backing_path": ns_upper.map(|d| d.path.as_str()).or(raw).or_else(|| dc.map(|d| d.path.as_str())),
+                "backing_fs_type": fs, "s_magic": vma.s_magic, "from_overlay_upper": backing == ArtifactBacking::OverlayUpper,
+            }),
         )?;
     }
 
     // 4. Dcache page-cache files (e.g. stealth_loader.bin, /exploit_plan.txt, /data/*, memfd:,
     // closed container OverlayFS upperdir files, and workload-mounted `.enc`/artifact files)
     let is_ext_artifact = |p: &str| is_encrypted_artifact_ext(&p.to_ascii_lowercase());
+    let visible_snapshot = |raw_path: &str, root, rel| {
+        let mount = overlay_upper_maps.iter().find(|m| m.root == root);
+        let visible = format!("{}{rel}", mount.map_or("", |m| m.mountpoint));
+        let owner = observed_upper_owners
+            .get(raw_path)
+            .copied()
+            .or_else(|| mount.and_then(|m| m.owner));
+        (visible, owner)
+    };
     let mut dcache_sorted: Vec<&DcacheFileRecord> = kernel_report.dcache_files.iter().collect();
     dcache_sorted.sort_by(|a, b| {
         (!b.extents.is_empty(), b.cached_bytes, b.extents.len()).cmp(&(
@@ -1379,76 +1656,55 @@ pub(crate) fn populate_container_drift_v13(
     });
     for dc_raw in dcache_sorted {
         let dc = upgrade_dcache_rec(Some(dc_raw), &dcache_extents_by_inode_size).unwrap_or(dc_raw);
+        let snapshot = physical_snapshot(dc_raw);
+        let backing = if let Some((root, _)) = snapshot {
+            snapshot_backing(root)
+        } else if dc_raw.fs_type == "tmpfs" {
+            ArtifactBacking::Tmpfs
+        } else {
+            ArtifactBacking::Other
+        };
+        let from_overlay_upper = backing == ArtifactBacking::OverlayUpper;
         let mut effective_path = dc_raw.path.clone();
-        let mut mapped_owner: Option<&ProcOwnerInfo> = None;
-        let mut from_overlay_upper = false;
-        for (upper_pfx, cpath, mnt_owner) in &overlay_upper_maps {
-            if let Some(rel) = dc_raw.path.strip_prefix(upper_pfx.as_str()) {
-                if rel.is_empty() || rel.starts_with('/') {
-                    let base = cpath.trim_end_matches('/');
-                    effective_path = if base.is_empty() {
-                        if rel.is_empty() {
-                            "/".to_string()
-                        } else {
-                            rel.to_string()
-                        }
-                    } else {
-                        format!("{base}{rel}")
-                    };
-                    mapped_owner = mnt_owner.as_ref();
-                    from_overlay_upper = true;
-                    break;
-                }
-            }
+        let mut mapped_owner = None;
+        if let Some((root, rel)) = snapshot.filter(|_| from_overlay_upper) {
+            (effective_path, mapped_owner) = visible_snapshot(dc_raw.path.as_str(), root, rel);
         }
-        // Only promote OverlayFS snapshot paths when kernel VFS confirmed a sibling `work`
-        // directory (active writable upperdir). Committed read-only image layers (`lowerdir`)
-        // have no `work` directory and stay on their read-only host path.
-        if mapped_owner.is_none() {
-            if let Some((snap_root, rel_path)) = extract_overlay_snapshot_path(&dc_raw.path) {
-                if kernel_report.overlay_upper_dirs.contains(snap_root) {
-                    effective_path = rel_path.to_string();
-                    from_overlay_upper = true;
-                }
-            }
+        if mapped_owner.is_none() && !from_overlay_upper && is_ext_artifact(&effective_path) {
+            mapped_owner = mounted_owner(&effective_path);
         }
-        if mapped_owner.is_none() && is_ext_artifact(&effective_path) {
-            let mut best_len = 0usize;
-            for (src, owners) in &host_mount_src_owners {
-                if owners.len() == 1
-                    && effective_path.starts_with(src.as_str())
-                    && (effective_path.len() == src.len()
-                        || effective_path.as_bytes().get(src.len()) == Some(&b'/'))
-                    && src.len() > best_len
-                {
-                    best_len = src.len();
-                    mapped_owner = Some(&owners[0]);
-                }
-            }
-        }
-        let inode_owner = owner_by_inode.get(&dc.inode_address);
-        let owner = match inode_owner {
-            Some(observed) => observed.as_ref(),
-            None => mapped_owner.or_else(|| {
-                // A build-related filename can exist independently on the host and in a Pod.
-                if temporary_artifact_kind(&effective_path).is_some()
+        let inode_owner = owner_by_inode.get(&dc_raw.inode_address);
+        let inode_owner_info = inode_owner.and_then(Option::as_ref);
+        let owner = inode_owner_info
+            .filter(|o| o.pod_uid.is_some())
+            .or(mapped_owner)
+            .or(inode_owner_info)
+            .or_else(|| {
+                // A bare filename cannot attribute a tmpfs inode or distinguish host and pod builds.
+                if inode_owner.is_some()
+                    || (backing == ArtifactBacking::Tmpfs
+                        && dc_raw.unlinked == 0
+                        && !effective_path.contains("memfd:"))
+                    || temporary_artifact_kind(&effective_path).is_some()
                     || image_document_path(&effective_path)
+                    || is_ext_artifact(&effective_path)
                 {
                     return None;
                 }
                 lookup_owner_by_path(&owners_by_path, &dc_raw.path)
-            }),
-        };
-        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
-            || parse_pod_path(&effective_path)
+            });
+        let pod_volume = dc_raw.path.starts_with("/var/lib/kubelet/pods/")
+            && parse_pod_path(&dc_raw.path)
                 .and_then(|p| p.pod_uid)
                 .is_some();
+        let has_pod = owner.is_some_and(|o| o.pod_uid.is_some()) || pod_volume;
         let kind = classify_drift_candidate(
             &effective_path,
-            dc.unlinked,
+            dc_raw.unlinked,
             false,
             has_pod,
-            from_overlay_upper,
+            backing,
+            Some(dc_raw.size_bytes),
         );
         let possible_document = image_document_path(&effective_path)
             && (1..=1024 * 1024).contains(&dc.size_bytes)
@@ -1470,6 +1726,8 @@ pub(crate) fn populate_container_drift_v13(
             json!({
                 "fs_type": dc.fs_type,
                 "status": dc.status,
+                "from_overlay_upper": from_overlay_upper,
+                "dcache_scanned": dcache_scanned,
                 "raw_dcache_path": (effective_path != dc_raw.path).then_some(dc_raw.path.as_str()),
             }),
         )?;
@@ -1483,14 +1741,34 @@ pub(crate) fn populate_container_drift_v13(
         }
         let owner = match owner_by_inode.get(&vf.inode_address) {
             Some(observed) => observed.as_ref(),
-            None if temporary_artifact_kind(p).is_none() => {
+            None if temporary_artifact_kind(p).is_none() && !is_ext_artifact(p) => {
                 lookup_owner_by_path(&owners_by_path, p)
             }
             None => None,
         };
-        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
+        let snapshot = extract_overlay_snapshot_path(p);
+        let backing = snapshot.map_or(ArtifactBacking::Other, |(root, _)| snapshot_backing(root));
+        let mut effective = p.to_owned();
+        let mut mapped_owner = None;
+        if let Some((root, rel)) = snapshot.filter(|_| backing == ArtifactBacking::OverlayUpper) {
+            (effective, mapped_owner) = visible_snapshot(p, root, rel);
+        } else if is_ext_artifact(p) {
+            mapped_owner = mounted_owner(p);
+        }
+        let owner = owner
+            .filter(|o| o.pod_uid.is_some())
+            .or(mapped_owner)
+            .or(owner);
+        let has_pod = owner.is_some_and(|o| o.pod_uid.is_some())
             || parse_pod_path(p).and_then(|p| p.pod_uid).is_some();
-        let Some(kind) = classify_drift_candidate(p, vf.unlinked, false, has_pod, false) else {
+        let Some(kind) = classify_drift_candidate(
+            &effective,
+            vf.unlinked,
+            false,
+            has_pod,
+            backing,
+            vf.size_bytes,
+        ) else {
             continue;
         };
         let dcache_rec = upgrade_dcache_rec(
@@ -1503,7 +1781,7 @@ pub(crate) fn populate_container_drift_v13(
         persist_drift(
             kind,
             "vfs_residual",
-            p,
+            &effective,
             dcache_rec.map(|d| d.file_id.as_str()),
             Some(vf.inode_address.as_str()),
             vf.unlinked,
@@ -1511,7 +1789,7 @@ pub(crate) fn populate_container_drift_v13(
             dcache_rec,
             vf.size_bytes,
             vf.preview_text.clone(),
-            json!({ "fs_kind": vf.fs_kind, "vfs_state": vf.vfs_state }),
+            json!({ "fs_kind": vf.fs_kind, "vfs_state": vf.vfs_state, "from_overlay_upper": backing == ArtifactBacking::OverlayUpper }),
         )?;
     }
 
@@ -2004,6 +2282,59 @@ mod tests {
     }
 
     #[test]
+    fn upperdir_mount_stubs_and_container_noise_are_excluded() {
+        use ArtifactBacking::{OverlayUpper, Tmpfs};
+        for path in [
+            "/etc/hosts",
+            "/etc/resolv.conf",
+            "/etc/hostname",
+            "/etc/mtab",
+            "/dev/termination-log",
+        ] {
+            assert_eq!(
+                classify_drift_candidate(path, 0, false, true, OverlayUpper, Some(0)),
+                None
+            );
+            assert_eq!(
+                classify_drift_candidate(path, 0, false, true, OverlayUpper, Some(1)),
+                Some("overlay_upper_artifact")
+            );
+        }
+        for path in [
+            "/proc/1/status",
+            "/sys/anything",
+            "/dev/null",
+            "/var/log/x.log",
+            "/tmp/.cache/tool",
+            "/var/db/app.db-wal",
+            "/var/db/app.db-shm",
+            "/work/sqlite/cache",
+            "/var/lib/kubelet/pods/uid/volumes/kubernetes.io~configmap/key",
+        ] {
+            for backing in [OverlayUpper, Tmpfs] {
+                assert_eq!(
+                    classify_drift_candidate(path, 0, false, true, backing, Some(42)),
+                    None,
+                    "{path}"
+                );
+            }
+        }
+        for path in [
+            "/dev/pts/0",
+            "/token",
+            "/ca.crt",
+            "/namespace",
+            "/..2026_12_09/token",
+        ] {
+            assert_eq!(
+                classify_drift_candidate(path, 0, false, true, Tmpfs, Some(42)),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn extracts_and_validates_overlay_snapshot_paths() {
         assert_eq!(
             extract_overlay_snapshot_path(
@@ -2049,19 +2380,5 @@ mod tests {
         assert!(!is_overlay_snapshot_dir(
             "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/134/fs/sub/fs"
         ));
-        assert_eq!(
-            classify_drift_candidate(
-                "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/18/fs/usr/local/bin/kube-proxy",
-                0,
-                false,
-                true,
-                false,
-            ),
-            None
-        );
-        assert_eq!(
-            classify_drift_candidate("/usr/local/bin/dropped", 0, false, true, true),
-            Some("writable_container_artifact")
-        );
     }
 }

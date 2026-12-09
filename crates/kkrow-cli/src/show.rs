@@ -70,7 +70,7 @@ impl StructuredCliError {
 #[derive(Args)]
 #[command(
     about = "Query saved Schema v13 memory evidence and KAIROS 9-verb provenance (strictly read-only)",
-    after_help = "Discovery : capabilities, find <QUERY>, entity <KIND> <ID>\nMetadata  : summary, nodes, inputs, coverage, diagnostics\nKubernetes: pods, pod <SEL>, host-accesses, secrets, between, drift, diff\nProcess   : processes, threads, vmas, anomalies, namespaces\nI/O & Net : open-files, files, pipes, sockets, conntrack, neighbors, buffers, log, carved\nRuntime   : code, flow, goroutines, objects, roots, links, bindings\nMemory/ISF: memory, structure, bytes\nProvenance: sessions, indicators, activities, timeline"
+    after_help = "Discovery : capabilities, find <QUERY>, entity <KIND> <ID>\nMetadata  : summary, nodes, inputs, coverage, diagnostics\nKubernetes: pods, pod <SEL>, host-accesses, secrets, between, drift, diff\nProcess   : processes, process <ID>, threads, vmas, anomalies, namespaces\nI/O & Net : open-files, files, pipes, sockets, conntrack, neighbors, buffers, log, carved\nRuntime   : code, flow, goroutines, objects, roots, links, bindings\nMemory/ISF: memory, structure, bytes\nProvenance: sessions, indicators, activities, timeline"
 )]
 pub struct ShowCmd {
     #[arg(
@@ -200,6 +200,9 @@ pub enum ShowView {
         selector: String,
     },
 
+    /// Inspect one process by process key or host PID
+    Process { id: String },
+
     /// Live, exited-SLAB, core-only, and census-only processes (or --candidates for attribution candidates)
     Processes {
         #[command(flatten)]
@@ -218,6 +221,13 @@ pub enum ShowView {
             help = "Filter by runtime_family substring (e.g. go, rust, native)"
         )]
         runtime: Option<String>,
+        #[arg(
+            long,
+            value_name = "LAYER",
+            conflicts_with = "candidates",
+            help = "Filter by container executable layer (overlay_lower, overlay_upper, tmpfs, memfd, volume, unlinked, unknown)"
+        )]
+        exec_layer: Option<String>,
         #[arg(
             long = "unlinked-only",
             help = "Only show processes with unlinked executables"
@@ -1053,7 +1063,17 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                 render::render_pod_dossier(&item, col);
             }
         }
+        ShowView::Process { id } => {
+            validate_global_filters(cmd, "process", &["--node"])?;
+            let process = reader.process(cmd.node.as_deref(), id)?;
+            if json_out {
+                render::emit_item_json("process/v1", &process)?;
+            } else {
+                render::render_process(&process, col);
+            }
+        }
         ShowView::Processes {
+            exec_layer,
             lifecycle,
             ppid,
             comm,
@@ -1086,6 +1106,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                     *ppid,
                     comm.as_deref(),
                     runtime.as_deref(),
+                    exec_layer.as_deref(),
                     *unlinked_only,
                     *cred_differs,
                 )?;
@@ -1100,6 +1121,7 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                                 "ppid": ppid,
                                 "comm": comm,
                                 "runtime": runtime,
+                                "exec_layer": exec_layer,
                                 "unlinked_only": unlinked_only,
                                 "cred_differs": cred_differs,
                             }),

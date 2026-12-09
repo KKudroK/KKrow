@@ -3512,7 +3512,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
     //      FMODE_RDWR (`(f_mode & 3) == 3`) with `f_pos > 0` + cached page blob -> `open`
     //      (file blobs matched by exact kernel `(node_id, inode_addr_be)` first, then path!)
     //    - Closed Go `os.File` (`Sysfd == -1`) -> residual `open`
-    //    - Physical container image drift (`drift_files` `writable_container_artifact` / `memfd_fileless`
+    //    - Physical container drift and memfd creation (`drift_files`
     //      backed by `file_id` + `process_key` + `inode_addr_be`) -> `write`
     //    - Pipe / stdio / TTY `data_buffers` -> `read` / `write`
     // =========================================================================
@@ -3727,7 +3727,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                     path, fs_type, recovered_bytes, unlinked,
                     COALESCE(decrypted_sha256, content_sha256), preview_text, basis_json
              FROM drift_files
-             WHERE drift_kind IN ('writable_container_artifact', 'memfd_fileless')
+             WHERE drift_kind IN ('overlay_upper_artifact', 'tmpfs_artifact', 'volume_artifact', 'encrypted_artifact', 'writable_container_artifact', 'memfd_fileless')
                AND process_key IS NOT NULL
                AND file_id IS NOT NULL",
         )?;
@@ -3757,8 +3757,14 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             // Require physical modification/addition evidence: memfd_fileless, writable tmpfs/overlay
             // layer, open_fd backing, or recovered modified bytes (excludes bare read-only image binaries
             // with 0 recovered bytes on ext4).
-            let has_physical_change = dk == "memfd_fileless"
-                || rec_b > 0
+            let has_physical_change = matches!(
+                dk.as_str(),
+                "overlay_upper_artifact"
+                    | "tmpfs_artifact"
+                    | "volume_artifact"
+                    | "encrypted_artifact"
+                    | "memfd_fileless"
+            ) || rec_b > 0
                 || sha.is_some()
                 || bsrc == "open_fd"
                 || matches!(fs_type.as_deref(), Some("tmpfs") | Some("overlay"));

@@ -150,6 +150,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             command_filters: vec![
                 "--target-only",
                 "--exclude-namespace",
+                "--exec-layer",
                 "--lifecycle",
                 "--ppid",
                 "--comm",
@@ -162,6 +163,17 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
                 "kkrow show processes --lifecycle exited_slab --json",
                 "kkrow show processes --candidates --json",
             ],
+        },
+        ShowCommandCapability {
+            command: "process",
+            category: "process",
+            description: "Single process by process key or host PID",
+            output_mode: "item",
+            schema: "process/v1",
+            tables: vec!["processes"],
+            global_filters: vec!["--node"],
+            command_filters: vec![],
+            examples: vec!["kkrow show process 100 --json"],
         },
         ShowCommandCapability {
             command: "threads",

@@ -449,6 +449,8 @@ pub struct ProcessView {
     pub tracer_pid: Option<i64>,
     pub comm: String,
     pub exe_path: Option<String>,
+    pub exec_layer: Option<String>,
+    pub exec_backing_path: Option<String>,
     pub exe_inode_addr: Option<String>,
     pub exe_unlinked: bool,
     pub spoofed_comm: bool,

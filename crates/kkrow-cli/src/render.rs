@@ -576,6 +576,14 @@ pub fn render_pod_dossier(d: &PodDossierView, col: Colorizer) {
         d.activities.len(),
         d.replica_differences.len()
     ));
+    for process in &d.processes {
+        terminal::line(format_args!(
+            "  pid={}  comm={}  exec_layer={}",
+            process.host_pid,
+            process.comm,
+            process.exec_layer.as_deref().unwrap_or("-")
+        ));
+    }
     for a in d.activities.iter().take(20) {
         terminal::line(format_args!(
             "  act#{} [{}] {} --[{}]--> {}  {}",
@@ -592,11 +600,28 @@ pub fn render_pod_dossier(d: &PodDossierView, col: Colorizer) {
     }
 }
 
+pub fn render_process(p: &ProcessView, col: Colorizer) {
+    terminal::line(format_args!(
+        "{}  [{}] {}  pid={}  comm={}",
+        col.bold("PROCESS"),
+        p.node_id,
+        p.process_key,
+        p.host_pid,
+        p.comm
+    ));
+    terminal::line(format_args!(
+        "  exe={}  exec_layer={}  exec_backing_path={}",
+        p.exe_path.as_deref().unwrap_or("-"),
+        p.exec_layer.as_deref().unwrap_or("-"),
+        p.exec_backing_path.as_deref().unwrap_or("-")
+    ));
+}
+
 pub fn render_processes(page: &Page<ProcessView>, col: Colorizer) {
     page_header("PROCESSES", page, col);
     for p in &page.items {
         terminal::line(format_args!(
-            "  [{}] {}  pid={} ppid={}  [{}]  comm={}  pod={}  rt={}  exe={}  args={}",
+            "  [{}] {}  pid={} ppid={}  [{}]  comm={}  pod={}  rt={}  exe={}  exec_layer={}  args={}",
             p.node_id,
             col.cyan(&p.process_key),
             p.host_pid,
@@ -606,6 +631,7 @@ pub fn render_processes(page: &Page<ProcessView>, col: Colorizer) {
             p.pod_name.as_deref().unwrap_or("-"),
             p.runtime_family.as_deref().unwrap_or("-"),
             p.exe_path.as_deref().unwrap_or("-"),
+            p.exec_layer.as_deref().unwrap_or("-"),
             trunc(&p.argv.join(" "), 80)
         ));
     }
