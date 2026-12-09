@@ -2251,7 +2251,6 @@ pub(crate) fn ingest_node_into_v13(
         p.pod_manifests,
         &p.kernel_report.slab.pod_hints,
         &p.kernel_report.slab.namespaces,
-        &p.kernel_report.processes,
         &p.kernel_report.network.socket_payloads,
     )?;
     crate::pod_inventory::backfill_snapshot_pod_ips_v13(db, node_id, snapshot_pod_ips)?;
