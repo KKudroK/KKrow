@@ -470,6 +470,114 @@ fn interface_and_address_traversal_caps_reach_kernel_structure_coverage() {
     }
 }
 
+#[test]
+fn a_live_tasks_verified_network_namespace_recovers_an_interface_ip_without_sockets() {
+    const BASE: u64 = 0xffff_8880_0000_0000;
+    const UID: &str = "45a617de-9998-4e2b-ba66-e8f3d151a171";
+    for (scenario, expected) in [
+        ("unique", Some("10.42.1.2")),
+        ("multiple", None),
+        ("shared", None),
+        ("truncated", None),
+        ("broken_owned_list", None),
+        ("host", None),
+    ] {
+        let dir = TempDir::new("pod_interface");
+        let mut ram = vec![0u8; 4096];
+        let net = if scenario == "host" { 0 } else { 0x80 };
+        let ns_inum = if scenario == "host" { 1 } else { 2 };
+        ram[0] = 1;
+        ram[net] = ns_inum as u8;
+        let mut link = |from: usize, to: usize| {
+            ram[from..from + 8].copy_from_slice(&(BASE + to as u64).to_le_bytes());
+        };
+        link(8, 8); // init_net registered device list is otherwise empty
+        link(16, 8);
+        link(net + 8, 0x240);
+        link(
+            net + 16,
+            if scenario == "broken_owned_list" {
+                0x2c0
+            } else {
+                0x240
+            },
+        );
+        link(0x100, 0x180); // task_struct.nsproxy
+        link(0x180, net); // nsproxy.net_ns
+        link(0x240, net + 8);
+        link(0x248, net + 8);
+        link(0x270, net); // net_device.nd_net.net
+        link(0x260, 0x300); // net_device.ip_ptr
+        link(0x300, 0x240); // in_device.dev
+        link(0x308, 0x380); // in_device.ifa_list
+        link(0x388, 0x300); // in_ifaddr.ifa_dev
+        if scenario == "multiple" {
+            link(0x380, 0x400);
+            link(0x408, 0x300);
+        } else if scenario == "truncated" {
+            link(0x380, 0x2000);
+        }
+        ram[0x250..0x254].copy_from_slice(b"eth0");
+        ram[0x390..0x394].copy_from_slice(&[10, 42, 1, 2]);
+        ram[0x410..0x414].copy_from_slice(&[10, 42, 1, 3]);
+        let (_, isf_path, mut kernel) = build_synthetic_kernel(&dir.path, &ram);
+        let layouts = json!({"symbols":{"init_net":{"address":BASE}}, "user_types":{
+            "task_struct":{"fields":{"nsproxy":{}}}, "nsproxy":{"fields":{"net_ns":{}}},
+            "net":{"fields":{"ns":{"type":{"name":"ns_common"}}, "dev_base_head":{"offset":8}}},
+            "ns_common":{"fields":{"inum":{}}},
+            "net_device":{"fields":{"dev_list":{}, "nd_net":{"offset":48,"type":{"name":"possible_net_t"}},
+                "name":{"offset":16}, "ip_ptr":{"offset":32}, "ip6_ptr":{"offset":40}}},
+            "possible_net_t":{"fields":{"net":{}}},
+            "in_device":{"fields":{"dev":{}, "ifa_list":{"offset":8}}},
+            "in_ifaddr":{"fields":{"ifa_next":{}, "ifa_dev":{"offset":8}, "ifa_local":{"offset":16}}}
+        }});
+        fs::write(&isf_path, layouts.to_string()).unwrap();
+        let k = Arc::get_mut(&mut kernel).unwrap();
+        k.isf = Arc::new(Isf::load(&isf_path).unwrap());
+        k.layer = PageTable::from_observations(Arc::clone(&k.case), 0, [(BASE, 0)].into());
+        let mut report = empty_report(kernel);
+        report.processes.push(ProcessRecord {
+            process_key: "100:10".into(),
+            task_address: format!("{:#x}", BASE + 0x100),
+            host_pid: 100,
+            comm: "backend".into(),
+            pod_uid: Some(UID.into()),
+            netns_inum: Some(ns_inum),
+            ..Default::default()
+        });
+        if scenario == "shared" {
+            report.processes.push(ProcessRecord {
+                process_key: "101:11".into(),
+                host_pid: 101,
+                comm: "other".into(),
+                task_address: format!("{:#x}", BASE + 0x100),
+                netns_inum: Some(ns_inum),
+                pod_uid: Some("cae4bc22-3b0d-4e49-a85f-8a6cc166d34e".into()),
+                ..Default::default()
+            });
+        }
+        let output = dir.path.join("output");
+        write_analysis_outputs(&WriteParams {
+            out_dir: &output,
+            run_id: "pod-interface",
+            kernel_report: &report,
+            isf_path: &isf_path,
+            pod_manifests: &[],
+            pod_targets: &[],
+            pod_core_dirs: &[],
+            runtime_results: &[],
+            verify_hashes: false,
+            started_at: "2026-12-08T10:00:00Z",
+            finished_at: "2026-12-08T10:00:01Z",
+        })
+        .unwrap();
+        let reader = AnalysisReader::open(&output).unwrap();
+        let pods = reader.pods(&QueryFilter::default(), None, None).unwrap();
+        let pod = pods.items.iter().find(|pod| pod.pod_uid == UID).unwrap();
+        assert_eq!(pod.pod_ip.as_deref(), expected, "{scenario}");
+    }
+}
+
 /// Write a valid ELF64 ET_CORE containing the provided `(vaddr, flags, data)` PT_LOAD segments.
 fn write_synthetic_elf_core(path: &Path, segs: &[(u64, u32, &[u8])]) {
     let hdr_size = 64usize;

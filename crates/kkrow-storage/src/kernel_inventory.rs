@@ -12,7 +12,10 @@ use kkrow_core::{
     linux::LinuxKernel,
 };
 use kkrow_kernel::KernelAnalysisReport;
-use kkrow_kernel::{network::interfaces::host_interfaces, processes::is_kvaddr};
+use kkrow_kernel::{
+    network::interfaces::{host_interfaces, namespace_interface_ip, task_net_namespace},
+    processes::is_kvaddr,
+};
 use rayon::prelude::*;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -22,6 +25,69 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 const CHUNK: u64 = 256 * 1024;
 const LIME_INPUT_ID: &str = "lime:primary";
 const MAX_KERNEL_STRUCTURES: usize = 8_192;
+
+pub(crate) fn backfill_pod_interface_ips_v13(
+    db: &Connection,
+    node_id: &str,
+    report: &KernelAnalysisReport,
+) -> Result<()> {
+    let mut namespace_pods = BTreeMap::<u32, BTreeSet<String>>::new();
+    let mut pod_namespaces = BTreeMap::<String, BTreeSet<u32>>::new();
+    let mut namespace_addresses = BTreeMap::<u32, BTreeSet<u64>>::new();
+    for process in &report.processes {
+        let Some(uid) = crate::net::normalize_pod_uid(process.pod_uid.as_deref()) else {
+            continue;
+        };
+        let Some(inum) = process
+            .netns_inum
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+        else {
+            continue;
+        };
+        namespace_pods.entry(inum).or_default().insert(uid.clone());
+        pod_namespaces.entry(uid).or_default().insert(inum);
+        if let Some((address, observed_inum)) = parse_hex_addr(&process.task_address)
+            .filter(|&task| is_kvaddr(task))
+            .and_then(|task| task_net_namespace(&report.kernel, task))
+        {
+            if observed_inum == inum {
+                namespace_addresses.entry(inum).or_default().insert(address);
+            }
+        }
+    }
+
+    let mut assignments = BTreeMap::<_, Vec<_>>::new();
+    for (inum, pods) in namespace_pods {
+        let Some(uid) = pods
+            .first()
+            .filter(|uid| pods.len() == 1 && pod_namespaces[*uid].len() == 1)
+        else {
+            continue;
+        };
+        let Some(address) = namespace_addresses
+            .get(&inum)
+            .filter(|set| set.len() == 1)
+            .and_then(BTreeSet::first)
+        else {
+            continue;
+        };
+        if let Some(ip) = namespace_interface_ip(&report.kernel, *address) {
+            assignments.entry(ip).or_default().push((uid.clone(), inum));
+        }
+    }
+    let mut update = db.prepare_cached(
+        "UPDATE pods SET pod_ip = ?1, basis_json = json_set(basis_json, '$.pod_ip_source', 'netns_interface')
+         WHERE node_id = ?2 AND pod_uid = ?3 AND netns_inum = ?4 AND pod_ip IS NULL
+           AND NOT EXISTS (SELECT 1 FROM pods other WHERE other.node_id = ?2 AND other.pod_uid <> ?3 AND other.pod_ip = ?1)",
+    )?;
+    for (ip, pods) in assignments {
+        if let [(uid, inum)] = pods.as_slice() {
+            update.execute(params![ip.to_string(), node_id, uid, inum])?;
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn readable_prefix(case: &DumpCase, address: u64, length: usize) -> Option<&[u8]> {
     if let Some(bytes) = case.slice_physical(address, length) {
