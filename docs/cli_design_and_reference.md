@@ -84,6 +84,8 @@
 | `show drift` | `drift_files` (컨테이너 파일시스템 드리프트, `memfd`/삭제 실행 파일, 복호화 파일) | `--kind`, `--unlinked-only`, `--decrypted-only`, `--path` |
 | `show diff` | `replica_differences` (같은 워크로드 레플리카 간 기준 대비 차이) | `--stem`, `--category`, `--severity` |
 
+`show diff`는 수집된 Pod 메타데이터에서 같은 네임스페이스와 같은 직접 컨트롤러 UID가 확인된 활성 Pod만 비교합니다. 기존 결과 DB에 이 비교 기준을 적용하려면 원본 수집본에 `kkrow analyze`를 다시 실행해야 합니다.
+
 ### 4.4 프로세스·스레드·메모리 맵·네임스페이스 (`Process`, 5개)
 
 | 명령어 | 주요 테이블 | 전용 옵션 |

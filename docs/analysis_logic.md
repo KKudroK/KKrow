@@ -54,10 +54,10 @@ rrudrok은 파드 프로세스의 메모리(Core·manifest)와 노드 커널의 
 
 ## 3. 같은 역할 파드 레플리카 비교 (`show diff`)
 
-같은 Deployment나 StatefulSet에서 만들어진 여러 파드 중 비정상 상태가 발생한 파드를 자동으로 골라 비교합니다.
+직접 컨트롤러가 같은 활성 파드에서 기준 파드를 고르고 나머지 파드와의 차이를 기록합니다.
 
 ### 판독 순서
-1. **워크로드 묶음 분류**: 파드 이름 끝의 ReplicaSet 해시·Pod 해시 또는 StatefulSet 숫자 접미사를 제거해 같은 워크로드 이름(예: `report-api`)끼리 묶습니다. 두 파드를 직접 지정할 수도 있습니다.
+1. **워크로드 묶음 분류**: 수집된 Pod 객체의 UID, 이름, 네임스페이스를 파드 인벤토리와 대조합니다. 같은 네임스페이스에서 유일한 `controller: true` 참조가 같은 StatefulSet, ReplicaSet, DaemonSet 또는 ReplicationController UID를 가리키는 파드를 묶습니다. 같은 Deployment에서 만들어졌어도 직접 소유한 ReplicaSet이 다르면 별개로 분석합니다. 소유 관계가 누락되거나 충돌하는 파드는 비교 대상에서 제외합니다.
 2. **기준 파드(`BASELINE`) 자동 선정**: 각 파드의 드리프트(`memfd_fileless`, `modified_exec_vma`, `identity_mismatch`, `host_socket_mount`, 암호화 파일), 토큰 불일치, `memfd:`/`shim` 실행 자식, 암호 관련 런타임 객체를 합산해 **이상 징후 점수가 가장 낮은 살아 있는 파드**를 기준선으로 고릅니다.
 3. **잡음 제거와 차이 계산**:
    - **프로세스 및 경로 UID 충돌**: 프로세스 구성 차이를 비교할 때 정상적인 자기 자신의 파드 UID 경로(`.../pods/<own-uid>/...`)는 정규화해 같은 것으로 보고, 다른 파드의 UID 경로를 실행 파일로 쓰는 프로세스는 `process_path_uid_conflicts`로 따로 보고합니다.
