@@ -801,7 +801,7 @@ pub(super) fn recover_all_with_live_heap(
     extra_tls_addrs: &[u64],
 ) -> HttpAndCriRecovery {
     let (requests, server_req_addrs, server_conn_fds, mut all_tls_addrs) =
-        recover_server_requests(core, cat, objects, stacks);
+        recover_server_requests(core, cat, objects, stacks, live_index);
     let (clients, client_tls_addrs) = recover_http_clients(
         core,
         cat,
@@ -908,11 +908,213 @@ pub(super) fn recover(
     recover_all(core, cat, objects, stacks, &[]).requests
 }
 
+fn atomic_value(core: &ElfCore, cat: &TypeCatalog, owner: Cursor, name: &str) -> Option<u64> {
+    let mut value = field(core, cat, owner, name)?;
+    if cat.types.get(&value.typ)?.kind == KIND_STRUCT {
+        value = field(core, cat, value, "v")?;
+    }
+    match cat.types.get(&value.typ)?.kind {
+        KIND_BOOL | KIND_UINT8 => read_u8(core, value.addr).map(u64::from),
+        KIND_UINT32 => core.read_u32(value.addr).map(u64::from),
+        KIND_UINT64 => core.read_u64(value.addr),
+        _ => None,
+    }
+}
+
+fn http_method(core: &ElfCore, cat: &TypeCatalog, req: Cursor) -> Option<String> {
+    string(core, cat, req, "Method").filter(|m| {
+        !m.is_empty()
+            && m.len() <= 32
+            && m.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
+            && m.bytes().any(|b| b.is_ascii_uppercase())
+    })
+}
+
+fn response_pointer(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    owner: Cursor,
+    name: &str,
+    target: &str,
+) -> Option<Cursor> {
+    let p = field(core, cat, owner, name)?;
+    let ptr = cat.types.get(&p.typ)?;
+    let dest = cat.types.get(&ptr.elem)?;
+    let addr = core.read_u64(p.addr)?;
+    (ptr.kind == KIND_PTR
+        && dest.kind == KIND_STRUCT
+        && dest.name == target
+        && addr % 8 == 0
+        && core.find_mapping(addr).is_some_and(|m| m.is_readable())
+        && core.slice_virt(addr, 1).is_some())
+    .then_some(Cursor {
+        addr,
+        typ: ptr.elem,
+    })
+}
+
+fn valid_request_target(uri: &str) -> bool {
+    !uri.bytes().any(|b| b <= b' ' || b == 0x7f)
+        && (uri.starts_with('/')
+            || uri == "*"
+            || uri.starts_with("http://")
+            || uri.starts_with("https://")
+            || (uri.contains(':') && is_valid_http_host(uri)))
+}
+
+// readRequest obtains both fields from context.WithCancel. A freed response
+// may still point at a request slot that now belongs to another transaction.
+// In the amd64 Go funcval the first word is the entry PC. The returned
+// closure captures exactly one value, the *context.cancelCtx in the next word.
+fn residual_context_agrees(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    response: Cursor,
+    req: Cursor,
+) -> bool {
+    let (Some(cancel), Some(ctx)) = (
+        field(core, cat, response, "cancelCtx"),
+        field(core, cat, req, "ctx"),
+    ) else {
+        return true;
+    };
+    let Some(ctx) = resolve(core, cat, ctx) else {
+        return false;
+    };
+    if cat.types[&ctx.typ].name != "context.cancelCtx" {
+        return false;
+    }
+    core.read_u64(cancel.addr)
+        .filter(|&addr| addr != 0 && addr % 8 == 0)
+        .is_some_and(|closure| {
+            core.read_u64(closure)
+                .and_then(|pc| core.find_mapping(pc))
+                .is_some_and(|m| m.is_executable())
+                && closure.checked_add(8).and_then(|p| core.read_u64(p)) == Some(ctx.addr)
+        })
+}
+
+fn corroborated_response(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    response: Cursor,
+    allocated: Option<bool>,
+) -> Option<(Cursor, Cursor)> {
+    let req = response_pointer(core, cat, response, "req", "http.Request")?;
+    let conn = response_pointer(core, cat, response, "conn", "http.conn")?;
+    let server = response_pointer(core, cat, conn, "server", "http.Server");
+    let rwc = field(core, cat, conn, "rwc").is_some_and(|iface| {
+        core.read_u64(iface.addr)
+            .and_then(|tab| cat.itabs.get(&tab))
+            .is_some_and(|&(inter, _)| inter == iface.typ && resolve(core, cat, iface).is_some())
+    });
+    ((server.is_some() || rwc)
+        && (allocated == Some(true) || residual_context_agrees(core, cat, response, req))
+        && http_method(core, cat, req).is_some()
+        && (matches!(
+            string(core, cat, req, "Proto").as_deref(),
+            Some("HTTP/1.0" | "HTTP/1.1" | "HTTP/2.0")
+        ) || string(core, cat, req, "RequestURI").is_some_and(|u| valid_request_target(&u))))
+    .then_some((req, conn))
+}
+
+fn response_self_offset(cat: &TypeCatalog, ty: &AbiTypeInfo) -> Option<u64> {
+    let cw = ty.fields.iter().find(|f| f.name == "cw")?;
+    let res = cat
+        .types
+        .get(&cw.typ)?
+        .fields
+        .iter()
+        .find(|f| f.name == "res")?;
+    let ptr = cat.types.get(&res.typ)?;
+    (ptr.kind == KIND_PTR && ptr.elem == ty.addr).then_some(())?;
+    cw.offset
+        .checked_add(res.offset)
+        .filter(|off| off.checked_add(8).is_some_and(|end| end <= ty.size))
+}
+
+/// A headerless slot has no type tag. net/http initializes w.cw.res = w in
+/// readRequest, which identifies the exact response even amongst same-size structs.
+pub(super) fn supplement_server_responses(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    heap: &LiveHeapIndex,
+    objects: &mut Vec<GoDecodedObject>,
+) {
+    let Some(ty) = cat
+        .types
+        .values()
+        .find(|t| t.kind == KIND_STRUCT && t.name == "http.response")
+    else {
+        return;
+    };
+    let header = if ty.size > 512 { 8 } else { 0 };
+    let Some(total) = ty
+        .size
+        .checked_add(header)
+        .filter(|&s| (1..=32768).contains(&s))
+    else {
+        return;
+    };
+    let class = go_size_class(total);
+    let self_offset = response_self_offset(cat, ty);
+    if header == 0 && self_offset.is_none() {
+        return;
+    }
+    let mut seen: HashSet<_> = objects
+        .iter()
+        .filter(|o| o.type_name == ty.name)
+        .map(|o| o.address)
+        .collect();
+    for span in heap
+        .spans()
+        .iter()
+        .filter(|s| s.spanclass != 0 && s.spanclass & 1 == 0 && s.elemsize == class)
+    {
+        for i in 0..u64::from(span.nelems) {
+            let slot = span.start + i * class;
+            let addr = slot + header;
+            if addr.checked_add(ty.size).is_none_or(|end| end > span.limit)
+                || (header != 0 && core.read_u64(slot) != Some(ty.addr))
+                || self_offset.is_some_and(|off| core.read_u64(addr + off) != Some(addr))
+                || seen.contains(&addr)
+            {
+                continue;
+            }
+            let response = Cursor { addr, typ: ty.addr };
+            let Some((req, conn)) =
+                corroborated_response(core, cat, response, span.allocated(i as usize))
+            else {
+                continue;
+            };
+            seen.insert(addr);
+            // Keep the corroborating fields without recursively expanding a possibly freed graph.
+            let value = json!({"req":{"address":format!("{:#x}",req.addr)},"conn":{"address":format!("{:#x}",conn.addr)},
+                "handlerDone":atomic_value(core,cat,response,"handlerDone").map(|v| v != 0)});
+            objects.push(GoDecodedObject {
+                address: addr,
+                holder: format!("mspan:{:#x}", span.span_va),
+                kind: "struct".into(),
+                type_name: ty.name.clone(),
+                fields: Some(value.clone()),
+                value,
+                entries: None,
+                channel_state: None,
+                semantic_summary: Some(
+                    "Server response verified against its heap slot, request and connection".into(),
+                ),
+                elem_count: None,
+            });
+        }
+    }
+}
+
 fn recover_server_requests(
     core: &ElfCore,
     cat: &TypeCatalog,
     objects: &[GoDecodedObject],
     stacks: &[(u64, u64, u64, u64)],
+    heap: &LiveHeapIndex,
 ) -> (Vec<Value>, HashSet<u64>, HashSet<u64>, HashSet<u64>) {
     let mut server_req_addrs = HashSet::new();
     let mut server_conn_fds = HashSet::new();
@@ -931,6 +1133,7 @@ fn recover_server_requests(
     };
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
+    let self_offset = response_self_offset(cat, response_ty);
     for obj in objects.iter().filter(|o| o.type_name == "http.response") {
         if !seen.insert(obj.address) {
             continue;
@@ -939,35 +1142,51 @@ fn recover_server_requests(
             addr: obj.address,
             typ: response_ty.addr,
         };
-        let Some(req) = field(core, cat, response, "req").and_then(|c| resolve(core, cat, c))
-        else {
+        let Some(req) = response_pointer(core, cat, response, "req", "http.Request") else {
             continue;
         };
-        if cat.types.get(&req.typ).map(|t| t.name.as_str()) != Some("http.Request") {
-            continue;
-        }
-        let Some(method) = string(core, cat, req, "Method").filter(|m| {
-            !m.is_empty() && m.len() <= 32 && m.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
-        }) else {
+        let Some(method) = http_method(core, cat, req) else {
             continue;
         };
         let uri = string(core, cat, req, "RequestURI");
-        let Some(conn) = field(core, cat, response, "conn").and_then(|c| resolve(core, cat, c))
-        else {
+        let Some(conn) = response_pointer(core, cat, response, "conn", "http.conn") else {
             continue;
         };
-        if cat.types.get(&conn.typ).map(|t| t.name.as_str()) != Some("http.conn") {
+        let slot = heap.slot_at(response.addr);
+        let allocated = slot.and_then(|(span, i)| span.allocated(i));
+        let inferred = obj.holder.starts_with("mspan:");
+        let allocation_unknown = slot.is_some() && allocated.is_none();
+        // Independently typed roots do not need the structural checks used to
+        // identify inferred heap slots or known residual bytes.
+        if slot.is_some()
+            && (inferred || allocated == Some(false))
+            && (self_offset.is_some_and(|off| {
+                response
+                    .addr
+                    .checked_add(off)
+                    .and_then(|a| core.read_u64(a))
+                    != Some(response.addr)
+            }) || corroborated_response(core, cat, response, allocated).is_none())
+        {
             continue;
         }
         server_req_addrs.insert(req.addr);
         let current = path(core, cat, conn, &["curReq", "v"]).and_then(|c| core.read_u64(c.addr));
         let proto = string(core, cat, req, "Proto");
-        let active = current == Some(response.addr)
+        let handler_done = atomic_value(core, cat, response, "handlerDone").map(|n| n != 0);
+        let conn_state = atomic_value(core, cat, conn, "curState").map(|n| n as u8);
+        // curReq can survive close-after-reply and an HTTP hijack.
+        let active = allocated != Some(false)
+            && (!allocation_unknown
+                || (!inferred && handler_done == Some(false) && conn_state == Some(1)))
+            && handler_done != Some(true)
+            && !matches!(conn_state, Some(2 | 3 | 4))
+            && current == Some(response.addr)
             && matches!(proto.as_deref(), Some("HTTP/1.0" | "HTTP/1.1"));
         let rwc = field(core, cat, conn, "rwc");
         let conn_details = rwc.and_then(|c| extract_conn_details(core, cat, c));
         if let Some(ref cd) = conn_details {
-            if let Some(fd) = cd.fd {
+            if let Some(fd) = cd.fd.filter(|_| active) {
                 server_conn_fds.insert(fd);
             }
             if let Some(addr) = cd
@@ -1018,6 +1237,8 @@ fn recover_server_requests(
             "request_address":format!("{:#x}",req.addr),"response_address":format!("{:#x}",response.addr),
             "connection_address":format!("{:#x}",conn.addr),"current_response":current.map(|a|format!("{a:#x}")),
             "request_state":if active {"current"} else {"not_current"},"method":method,"uri":uri,
+            "handler_done":handler_done,"conn_state":conn_state.and_then(|n| ["new","active","idle","hijacked","closed"].get(n as usize).copied()),
+            "response_slot_allocated":allocated, "response_span":slot.map(|(s,_)|format!("{:#x}",s.span_va)),
             "host":string(core,cat,req,"Host").filter(|h| is_valid_http_host(h)),"protocol":proto,"request_remote":string(core,cat,req,"RemoteAddr").filter(|r| is_valid_ip_port(r)),
             "headers": if hdrs.is_empty() { Value::Null } else { Value::Object(hdrs) },
             "fd":if active {fd} else {None},"observed_fd":fd,"local_endpoint":local,"remote_endpoint":remote,
@@ -1074,6 +1295,7 @@ fn recover_http_clients(
 
     // Pre-collect outbound client `http.Request` candidates (distinct from server `http.response.req`).
     let mut client_reqs: Vec<Cursor> = Vec::new();
+    let mut require_transport = HashSet::new();
     if let Some(rty) = req_ty {
         for obj in objects.iter().filter(|o| o.type_name == "http.Request") {
             if server_req_addrs.contains(&obj.address) || !seen_req.insert(obj.address) {
@@ -1083,39 +1305,99 @@ fn recover_http_clients(
                 addr: obj.address,
                 typ: rty.addr,
             };
-            let method = string(core, cat, cur, "Method").unwrap_or_default();
-            if method.is_empty()
-                || method.len() > 32
-                || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
-            {
+            if http_method(core, cat, cur).is_none() {
                 continue;
             }
-            // Server requests carry RequestURI or RemoteAddr; client requests carry URL.Host / URL.Path.
-            let url_opt = extract_request_url(core, cat, cur);
-            let req_uri = string(core, cat, cur, "RequestURI").unwrap_or_default();
-            let req_remote = string(core, cat, cur, "RemoteAddr").unwrap_or_default();
-            if url_opt.is_some() || (req_uri.is_empty() && req_remote.is_empty()) {
-                client_reqs.push(cur);
+            // A reverse proxy's direct RoundTrip can retain RequestURI and
+            // RemoteAddr. Those fields also occur on incoming requests, so an
+            // absolute URL and a unique observed transport link are required.
+            if ["RequestURI", "RemoteAddr"]
+                .iter()
+                .any(|field| string(core, cat, cur, field).is_some_and(|value| !value.is_empty()))
+            {
+                let url = field(core, cat, cur, "URL").and_then(|c| resolve(core, cat, c));
+                if !url.is_some_and(|u| {
+                    matches!(
+                        string(core, cat, u, "Scheme").as_deref(),
+                        Some("http" | "https")
+                    ) && string(core, cat, u, "Host").is_some_and(|h| is_valid_http_host(&h))
+                }) {
+                    continue;
+                }
+                require_transport.insert(cur.addr);
             }
+            client_reqs.push(cur);
         }
     }
 
     let mut matched_reqs = HashSet::new();
 
     if let Some(pty) = persist_ty {
-        for obj in objects.iter().filter(|o| o.type_name == "http.persistConn") {
-            if !seen_persist.insert(obj.address) {
+        let connections: Vec<_> = objects
+            .iter()
+            .filter(|o| o.type_name == "http.persistConn" && seen_persist.insert(o.address))
+            .filter_map(|obj| {
+                let cursor = Cursor {
+                    addr: obj.address,
+                    typ: pty.addr,
+                };
+                let conn = field(core, cat, cursor, "conn")
+                    .and_then(|conn| extract_conn_details(core, cat, conn))?;
+                Some((cursor, conn))
+            })
+            .collect();
+        let connection_addrs: HashSet<_> = connections.iter().map(|(conn, _)| conn.addr).collect();
+        let requests: HashMap<_, _> = client_reqs.iter().map(|&req| (req.addr, req)).collect();
+        let mut by_connection = HashMap::<u64, Option<(u64, u64)>>::new();
+        let mut matches_by_request = HashMap::<u64, usize>::new();
+        let mut persist_goids = HashMap::<u64, Option<u64>>::new();
+        let mut stack_requests = HashSet::new();
+        let mut stack_connections = HashSet::new();
+        let active_stacks = if connections.is_empty() {
+            &[][..]
+        } else {
+            stacks
+        };
+        for &(goid, lo, hi, sp) in active_stacks {
+            if sp < lo || sp >= hi || hi - sp > 256 << 10 {
                 continue;
             }
-            let pcur = Cursor {
-                addr: obj.address,
-                typ: pty.addr,
-            };
-            let cd =
-                field(core, cat, pcur, "conn").and_then(|c| extract_conn_details(core, cat, c));
-            let Some(details) = cd else {
+            let Some(bytes) = core.read_virt(sp, (hi - sp) as usize) else {
                 continue;
             };
+            stack_requests.clear();
+            stack_connections.clear();
+            for bytes in bytes.chunks_exact(8) {
+                let addr = u64::from_le_bytes(bytes.try_into().unwrap());
+                if connection_addrs.contains(&addr) {
+                    stack_connections.insert(addr);
+                }
+                if requests.contains_key(&addr) {
+                    stack_requests.insert(addr);
+                }
+            }
+            for &conn in &stack_connections {
+                persist_goids
+                    .entry(conn)
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(Some(goid));
+            }
+            if stack_connections.is_empty() || stack_requests.is_empty() {
+                continue;
+            }
+            for &request in &stack_requests {
+                *matches_by_request.entry(request).or_default() += stack_connections.len();
+            }
+            let unique =
+                (stack_requests.len() == 1).then(|| (*stack_requests.iter().next().unwrap(), goid));
+            for &conn in &stack_connections {
+                by_connection
+                    .entry(conn)
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(unique);
+            }
+        }
+        for (pcur, details) in connections {
             if let Some(taddr) = details
                 .tls
                 .as_ref()
@@ -1129,18 +1411,13 @@ fn recover_http_clients(
                 client_fds_emitted.insert(fd);
             }
 
-            let persist_stacks = find_stack_refs(core, stacks, &[obj.address]);
-            let persist_goid = (persist_stacks.len() == 1).then(|| persist_stacks[0].0);
+            let persist_goid = persist_goids.remove(&pcur.addr).flatten();
 
-            // Match an outbound `http.Request` referenced alongside this persistConn on a goroutine stack.
-            let mut linked_req: Option<(Cursor, Option<u64>)> = None;
-            for &rc in &client_reqs {
-                let both = find_stack_refs(core, stacks, &[obj.address, rc.addr]);
-                if both.len() == 1 {
-                    linked_req = Some((rc, Some(both[0].0)));
-                    break;
-                }
-            }
+            let linked_req = by_connection
+                .remove(&pcur.addr)
+                .flatten()
+                .filter(|(request, _)| matches_by_request[request] == 1)
+                .map(|(request, goid)| (requests[&request], goid));
             let (method, url_str, host, headers, body_info, req_addr, goid, state) =
                 if let Some((rc, rg)) = linked_req {
                     matched_reqs.insert(rc.addr);
@@ -1160,7 +1437,7 @@ fn recover_http_clients(
                         },
                         body,
                         Some(format!("{:#x}", rc.addr)),
-                        rg.or(persist_goid),
+                        Some(rg),
                         "current",
                     )
                 } else {
@@ -1178,7 +1455,7 @@ fn recover_http_clients(
             let mut rec = json!({
                 "record_kind": "http_persist_conn",
                 "tls_state_address": tls_state,
-                "connection_address": format!("{:#x}", obj.address),
+                "connection_address": format!("{:#x}", pcur.addr),
                 "request_address": req_addr,
                 "request_state": state,
                 "conn_kind": details.conn_kind,
@@ -1211,7 +1488,7 @@ fn recover_http_clients(
 
     // Standalone unmatched outbound `http.Request` objects
     for rc in client_reqs {
-        if matched_reqs.contains(&rc.addr) {
+        if matched_reqs.contains(&rc.addr) || require_transport.contains(&rc.addr) {
             continue;
         }
         let req_stacks = find_stack_refs(core, stacks, &[rc.addr]);
@@ -2658,6 +2935,352 @@ mod tests {
         assert_eq!(rows[1]["request_state"], "not_current");
         assert!(rows[1]["fd"].is_null());
         assert!(rows[1]["goid"].is_null());
+        assert!(rows[0]["handler_done"].is_null());
+        assert!(rows[0]["conn_state"].is_null());
+    }
+
+    fn put_words(file: &mut tempfile::NamedTempFile, words: &[(u64, u64)]) {
+        use std::io::{Seek, SeekFrom, Write};
+        for &(addr, value) in words {
+            file.seek(SeekFrom::Start(0x1000 + (addr - 0x10000)))
+                .unwrap();
+            file.write_all(&value.to_le_bytes()).unwrap();
+        }
+    }
+
+    fn add_field(cat: &mut TypeCatalog, owner: u64, name: &str, typ: u64, offset: u64) {
+        cat.types
+            .get_mut(&owner)
+            .unwrap()
+            .fields
+            .push(AbiStructField {
+                name: name.into(),
+                typ,
+                offset,
+            });
+    }
+
+    #[test]
+    fn orphaned_server_request_with_parsed_url_is_not_an_outbound_client() {
+        let (mut file, mut cat, mut objects) = fixture();
+        let mut url = cat.types[&6].clone();
+        url.addr = 20;
+        url.name = "url.URL".into();
+        url.fields.clear();
+        cat.types.insert(20, url);
+        add_field(&mut cat, 20, "Path", 5, 0);
+        let mut ptr = cat.types[&3].clone();
+        ptr.addr = 21;
+        ptr.elem = 20;
+        cat.types.insert(21, ptr);
+        add_field(&mut cat, 4, "URL", 21, 80);
+        put_words(
+            &mut file,
+            &[(0x10250, 0x12000), (0x12000, 0x13010), (0x12008, 10)],
+        );
+        objects.truncate(1);
+        objects[0].type_name = "http.Request".into();
+        objects[0].address = 0x10200;
+        let core = ElfCore::open(file.path()).unwrap();
+        assert!(extract_request_url(
+            &core,
+            &cat,
+            Cursor {
+                addr: 0x10200,
+                typ: 4
+            }
+        )
+        .is_some());
+        let result = recover_all(&core, &cat, &objects, &[], &[]);
+        assert!(result.clients.is_empty() && result.requests.is_empty());
+    }
+
+    #[test]
+    fn swept_response_rejects_a_reused_request_with_the_same_method_and_uri() {
+        use std::io::{Seek, SeekFrom, Write};
+        let (mut file, mut cat, _) = fixture();
+        file.seek(SeekFrom::Start(68)).unwrap();
+        file.write_all(&7u32.to_le_bytes()).unwrap();
+        cat.types.get_mut(&17).unwrap().name = "context.cancelCtx".into();
+        add_field(&mut cat, 1, "cancelCtx", 16, 24);
+        add_field(&mut cat, 4, "ctx", 8, 80);
+        put_words(
+            &mut file,
+            &[
+                (0x10118, 0x12000),
+                (0x12000, 0x13000),
+                (0x12008, 0x10600),
+                (0x10250, 0x15020),
+                (0x10258, 0x10600),
+            ],
+        );
+        let response = Cursor {
+            addr: 0x10100,
+            typ: 1,
+        };
+        {
+            let core = ElfCore::open(file.path()).unwrap();
+            assert!(corroborated_response(&core, &cat, response, Some(false)).is_some());
+        }
+        put_words(&mut file, &[(0x10258, 0x10700)]);
+        let core = ElfCore::open(file.path()).unwrap();
+        assert!(corroborated_response(&core, &cat, response, Some(false)).is_none());
+    }
+
+    #[test]
+    fn handler_completion_and_packed_connection_state_gate_live_attribution() {
+        let (mut file, mut cat, objects) = fixture();
+        for (id, kind) in [
+            (20, KIND_UINT32),
+            (21, KIND_UINT64),
+            (22, KIND_BOOL),
+            (23, KIND_UINT8),
+        ] {
+            let mut ty = cat.types[&16].clone();
+            ty.addr = id;
+            ty.kind = kind;
+            cat.types.insert(id, ty);
+        }
+        // Use two distinct struct wrappers, as in sync/atomic.
+        for (id, value_type) in [(24, 20), (25, 21)] {
+            let mut ty = cat.types[&7].clone();
+            ty.addr = id;
+            ty.fields[0].typ = value_type;
+            cat.types.insert(id, ty);
+        }
+        add_field(&mut cat, 1, "handlerDone", 24, 16);
+        add_field(&mut cat, 6, "curState", 25, 72);
+        for (ty, done, state, fd, current) in [
+            (24, 0, 1, 5, true),
+            (24, 0, 3, 5, false),
+            (24, 1, 4, 5, false),
+            (24, 1, 1, 5, false),
+            (24, 0, 4, 5, false),
+            (24, 0, 2, 5, false),
+            (20, 256, 1, 5, false),
+            (22, 1, 1, 5, false),
+            (23, 1, 1, 5, false),
+            (24, 0, 1, u64::MAX, true),
+        ] {
+            cat.types
+                .get_mut(&1)
+                .unwrap()
+                .fields
+                .last_mut()
+                .unwrap()
+                .typ = ty;
+            put_words(
+                &mut file,
+                &[
+                    (0x10110, done),
+                    (0x10348, (1_700_000_000 << 8) | state),
+                    (0x10500, fd),
+                ],
+            );
+            let core = ElfCore::open(file.path()).unwrap();
+            let rows = recover(&core, &cat, &objects, &[(7, 0x11000, 0x11100, 0x11000)]);
+            let row = &rows[0];
+            assert_eq!(row["handler_done"], done != 0);
+            assert_eq!(
+                row["conn_state"],
+                ["new", "active", "idle", "hijacked", "closed"][state as usize]
+            );
+            assert_eq!(
+                row["request_state"],
+                if current { "current" } else { "not_current" }
+            );
+            assert_eq!(row["observed_fd"].as_u64(), (fd == 5).then_some(fd));
+            assert_eq!(row["fd"].as_u64(), (current && fd == 5).then_some(fd));
+            assert_eq!(row["goid"].as_u64(), current.then_some(7));
+            assert_eq!(
+                row["stack_references"].as_array().unwrap().len(),
+                usize::from(current)
+            );
+        }
+    }
+
+    #[test]
+    fn typed_active_response_does_not_require_an_observed_allocation_bit() {
+        let (mut file, mut cat, objects) = fixture();
+        for (id, kind) in [(90, KIND_UINT32), (91, KIND_UINT64)] {
+            let mut scalar = cat.types[&16].clone();
+            scalar.addr = id;
+            scalar.kind = kind;
+            cat.types.insert(id, scalar);
+        }
+        add_field(&mut cat, 1, "handlerDone", 90, 16);
+        add_field(&mut cat, 6, "curState", 91, 72);
+        put_words(
+            &mut file,
+            &[(0x10110, 0), (0x10348, (1_700_000_000 << 8) | 1)],
+        );
+        let core = ElfCore::open(file.path()).unwrap();
+        let stacks = [(7, 0x11000, 0x11100, 0x11000)];
+        let ambiguous_stacks = [stacks[0], (8, 0x11000, 0x11100, 0x11000)];
+        for (holder, bitmap, handler_stack, expected, goid) in [
+            ("test", None, &stacks[..], true, Some(7)),
+            ("test", None, &[][..], true, None),
+            ("test", None, &ambiguous_stacks[..], true, None),
+            ("mspan:0x15080", None, &stacks[..], false, None),
+            ("test", Some(vec![0]), &stacks[..], false, None),
+        ] {
+            let heap = LiveHeapIndex {
+                spans: vec![LiveSpanRecord {
+                    span_va: 0x15080,
+                    start: 0x10100,
+                    end: 0x10200,
+                    freeindex: 0,
+                    nelems: 1,
+                    alloc_bitmap: bitmap,
+                    spanclass: 20,
+                    elemsize: 128,
+                    limit: 0x10180,
+                    large_type: 0,
+                }],
+            };
+            let mut response = objects[0].clone();
+            response.holder = holder.into();
+            let (rows, _, fds, _) =
+                recover_server_requests(&core, &cat, &[response], handler_stack, &heap);
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(
+                row["request_state"],
+                if expected { "current" } else { "not_current" }
+            );
+            assert_eq!(row["fd"].as_u64(), expected.then_some(5));
+            assert_eq!(row["goid"].as_u64(), goid);
+            assert_eq!(fds.contains(&5), expected);
+            assert_eq!(row["observed_fd"], 5);
+        }
+    }
+
+    #[test]
+    fn typed_active_response_survives_missing_transport_memory() {
+        let (mut file, cat, objects) = fixture();
+        put_words(&mut file, &[(0x10300, 0)]);
+        let heap = LiveHeapIndex {
+            spans: vec![LiveSpanRecord {
+                span_va: 0x15080,
+                start: 0x10100,
+                end: 0x10200,
+                freeindex: 1,
+                nelems: 1,
+                alloc_bitmap: None,
+                spanclass: 20,
+                elemsize: 128,
+                limit: 0x10180,
+                large_type: 0,
+            }],
+        };
+        let core = ElfCore::open(file.path()).unwrap();
+        let (rows, ..) = recover_server_requests(
+            &core,
+            &cat,
+            &objects[..1],
+            &[(7, 0x11000, 0x11100, 0x11000)],
+            &heap,
+        );
+        assert_eq!(rows[0]["request_state"], "current");
+        assert_eq!(rows[0]["goid"], 7);
+        assert!(rows[0]["fd"].is_null());
+    }
+
+    #[test]
+    fn full_general_collector_recovers_only_corroborated_response_slots() {
+        for (size, class, header) in [(128, 128, 0), (520, 576, 8)] {
+            let (mut file, mut cat, objects) = fixture();
+            cat.types.get_mut(&1).unwrap().size = size;
+            let mut ptr = cat.types[&2].clone();
+            ptr.addr = 20;
+            ptr.elem = 1;
+            cat.types.insert(20, ptr);
+            let mut cw = cat.types[&7].clone();
+            cw.addr = 21;
+            cw.fields.clear();
+            cat.types.insert(21, cw);
+            add_field(&mut cat, 21, "res", 20, 0);
+            add_field(&mut cat, 1, "cw", 21, 16);
+            let base = 0x12000;
+            let live = base + header;
+            let free = live + class;
+            for i in 0..6 {
+                let slot = base + i * class;
+                let addr = slot + header;
+                if header > 0 {
+                    put_words(&mut file, &[(slot, if i == 5 { 2 } else { 1 })]);
+                }
+                // Slots 2-5 have self-pointer, connection, request or type-header damage.
+                put_words(
+                    &mut file,
+                    &[
+                        (addr, if i == 3 { 0x15080 } else { 0x10300 }),
+                        (
+                            addr + 8,
+                            if i == 4 {
+                                0x10201
+                            } else if i == 1 {
+                                0x10280
+                            } else {
+                                0x10200
+                            },
+                        ),
+                        (
+                            addr + 16,
+                            if i == 2 || (i == 5 && header == 0) {
+                                live
+                            } else {
+                                addr
+                            },
+                        ),
+                    ],
+                );
+            }
+            put_words(
+                &mut file,
+                &[(0x10340, free), (0x11010, 0x10280), (0x11018, free)],
+            );
+            let heap = LiveHeapIndex {
+                spans: vec![LiveSpanRecord {
+                    span_va: 0x15080,
+                    start: base,
+                    end: base + 8192,
+                    freeindex: 0,
+                    nelems: 6,
+                    alloc_bitmap: Some(vec![1]),
+                    spanclass: 2
+                        * (GO_SMALL_SIZE_CLASSES
+                            .iter()
+                            .position(|&c| c == class)
+                            .unwrap()
+                            + 1) as u8,
+                    elemsize: class,
+                    limit: base + 6 * class,
+                    large_type: 0,
+                }],
+            };
+            let mut collector = DecodeCollector::new();
+            let mut noise = objects[0].clone();
+            noise.type_name = "main.Other".into();
+            collector.objects.resize(6500, noise);
+            assert!(collector.is_full());
+            let core = ElfCore::open(file.path()).unwrap();
+            supplement_server_responses(&core, &cat, &heap, &mut collector.objects);
+            supplement_server_responses(&core, &cat, &heap, &mut collector.objects);
+            assert_eq!(collector.objects.len(), 6502);
+            let stacks = [(7, 0x11000, 0x11100, 0x11000)];
+            let (rows, ..) =
+                recover_server_requests(&core, &cat, &collector.objects, &stacks, &heap);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["response_slot_allocated"], true);
+            let row = &rows[1];
+            assert_eq!(row["response_slot_allocated"], false);
+            assert_eq!(row["request_state"], "not_current");
+            assert_eq!(row["current_response"], row["response_address"]);
+            assert_eq!(row["observed_fd"], 5);
+            assert!(row["fd"].is_null() && row["goid"].is_null());
+            assert_eq!(row["stack_references"], json!([]));
+        }
     }
 
     #[test]
@@ -2698,6 +3321,8 @@ mod tests {
         // persistConn @ 0x11000 -> conn iface (*tls.Conn @ 0x11100) -> net.UnixConn @ 0x11200 -> net.netFD @ 0x11300
         put_u64(&mut mem, 0x11000, 0x15100); // iface tab for *tls.Conn
         put_u64(&mut mem, 0x11008, 0x11100);
+        put_u64(&mut mem, 0x11020, 0x15100);
+        put_u64(&mut mem, 0x11028, 0x11100);
         // tls.Conn @ 0x11100: conn iface (+0) = (*net.UnixConn), isClient (+16)=1, serverName (+24), vers (+40)=0x0304, cipherSuite (+42)=0x1301
         put_u64(&mut mem, 0x11100, 0x15110); // iface tab for *net.UnixConn
         put_u64(&mut mem, 0x11108, 0x11200);
@@ -2724,13 +3349,19 @@ mod tests {
         // Outbound http.Request @ 0x11500: Method(+0), URL(+16)
         put_str(&mut mem, 0x11500, 0x16100, "POST");
         put_u64(&mut mem, 0x11510, 0x11600);
+        put_str(&mut mem, 0x11518, 0x16180, "/original/beacon");
+        // A forwarded request may retain the caller's RemoteAddr.
+        put_str(&mut mem, 0x11528, 0x16160, "10.0.0.2:4567");
         put_str(&mut mem, 0x11600, 0x16110, "https");
         put_str(&mut mem, 0x11610, 0x16120, "updates.example.net");
         put_str(&mut mem, 0x11620, 0x16140, "/beacon");
+        mem.copy_within(0x11500 - base..0x11540 - base, 0x11700 - base);
 
         // Stack for goid 11 @ 0x17000 references both persistConn (0x11000) and client Request (0x11500)
         put_u64(&mut mem, 0x17010, 0x11000);
         put_u64(&mut mem, 0x17018, 0x11500);
+        put_u64(&mut mem, 0x17020, 0x11700);
+        put_u64(&mut mem, 0x17028, 0x11020);
 
         let mut elf = vec![0u8; 0x1000];
         elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -2838,7 +3469,12 @@ mod tests {
             "http.Request",
             KIND_STRUCT,
             0,
-            vec![("Method", 1, 0), ("URL", 19, 16)],
+            vec![
+                ("Method", 1, 0),
+                ("URL", 19, 16),
+                ("RequestURI", 1, 24),
+                ("RemoteAddr", 1, 40),
+            ],
         );
 
         let cat = TypeCatalog {
@@ -2920,6 +3556,8 @@ mod tests {
         assert_eq!(res.clients.len(), 1);
         let cl = &res.clients[0];
         assert_eq!(cl["record_kind"], "http_persist_conn");
+        assert_eq!(cl["request_state"], "current");
+        assert_eq!(cl["request_address"], "0x11500");
         assert_eq!(cl["method"], "POST");
         assert_eq!(cl["url"], "https://updates.example.net/beacon");
         assert_eq!(cl["fd"], 9);
@@ -2929,6 +3567,20 @@ mod tests {
         );
         assert_eq!(cl["tls"]["server_name"], "updates.example.net");
         assert_eq!(cl["goid"], 11);
+        let stacks = [(11, 0x17000, 0x17100, 0x17000)];
+        let unmatched = recover_all(&core, &cat, &objects[1..], &stacks, &[]);
+        assert!(unmatched.clients.is_empty());
+        for (object, address, count) in [(1, 0x11700, 1), (0, 0x11020, 2)] {
+            let mut ambiguous = objects.clone();
+            let mut duplicate = ambiguous[object].clone();
+            duplicate.address = address;
+            ambiguous.push(duplicate);
+            let rows = recover_all(&core, &cat, &ambiguous, &stacks, &[]).clients;
+            assert_eq!(rows.len(), count);
+            assert!(rows
+                .iter()
+                .all(|row| row["request_state"] == "retained" && row["request_address"].is_null()));
+        }
 
         assert_eq!(res.cri_objects.len(), 1);
         assert_eq!(res.cri_objects[0]["cri_method_kind"], "ExecSyncRequest");

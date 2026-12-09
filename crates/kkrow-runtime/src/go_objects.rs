@@ -1831,6 +1831,18 @@ pub(crate) struct LiveSpanRecord {
     pub(crate) large_type: u64,
 }
 
+impl LiveSpanRecord {
+    fn allocated(&self, slot: usize) -> Option<bool> {
+        if slot < usize::from(self.freeindex) {
+            return Some(true);
+        }
+        self.alloc_bitmap
+            .as_ref()?
+            .get(slot / 8)
+            .map(|b| b & (1 << (slot % 8)) != 0)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LiveHeapHit {
     pub(crate) span_va: u64,
@@ -1858,6 +1870,13 @@ impl LiveHeapIndex {
         &self.spans
     }
 
+    fn slot_at(&self, addr: u64) -> Option<(&LiveSpanRecord, usize)> {
+        let idx = self.spans.partition_point(|s| s.start <= addr);
+        let span = self.spans.get(idx.checked_sub(1)?)?;
+        let slot = (addr - span.start).checked_div(span.elemsize)?;
+        (addr < span.end && slot < u64::from(span.nelems)).then_some((span, slot as usize))
+    }
+
     pub(crate) fn lookup(
         &self,
         core: &ElfCore,
@@ -1866,30 +1885,8 @@ impl LiveHeapIndex {
         types_base: u64,
         types_hi: u64,
     ) -> Option<LiveHeapHit> {
-        if addr == 0 || self.spans.is_empty() {
-            return None;
-        }
-        let idx = self.spans.partition_point(|s| s.start <= addr);
-        if idx == 0 {
-            return None;
-        }
-        let sp = &self.spans[idx - 1];
-        if addr < sp.start || addr >= sp.end || sp.elemsize == 0 || sp.nelems == 0 {
-            return None;
-        }
-        let slot_idx = ((addr - sp.start) / sp.elemsize) as usize;
-        if slot_idx >= sp.nelems as usize {
-            return None;
-        }
-        let allocated = if slot_idx < sp.freeindex as usize {
-            true
-        } else if let Some(ref bm) = sp.alloc_bitmap {
-            bm.get(slot_idx / 8)
-                .is_some_and(|b| (b & (1u8 << (slot_idx % 8))) != 0)
-        } else {
-            false
-        };
-        if !allocated {
+        let (sp, slot_idx) = self.slot_at(addr)?;
+        if !sp.allocated(slot_idx)? {
             return None;
         }
         let slot_addr = sp.start.saturating_add((slot_idx as u64) * sp.elemsize);
@@ -2356,9 +2353,13 @@ fn push_chan_object(
     });
 }
 
+// internal/runtime/gc.SizeClassToSize (amd64, excluding class zero).
 const GO_SMALL_SIZE_CLASSES: &[u64] = &[
     8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352,
-    384, 416, 448, 480, 512,
+    384, 416, 448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280, 1408, 1536, 1792, 2048,
+    2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376, 6144, 6528, 6784, 6912, 8192, 9472, 9728,
+    10240, 10880, 12288, 13568, 14336, 16384, 18432, 19072, 20480, 21760, 24576, 27264, 28672,
+    32768,
 ];
 
 fn go_size_class(sz: u64) -> u64 {
@@ -4293,6 +4294,13 @@ pub(crate) fn recover_go_objects_with_catalog(
         }
     }
 
+    let mut api_string_roots: Vec<_> = api_string_roots.into_iter().collect();
+    api_string_roots.sort_unstable();
+    let api = api::recover_all(core, cat, &collector.objects, &api_string_roots);
+    let lib_items = libs::recover_all(core, cat, &collector.objects, &mspan_disc.seeds);
+
+    // Retained responses are HTTP evidence, not additional roots for other graph walks.
+    http::supplement_server_responses(core, cat, &mspan_disc.live_index, &mut collector.objects);
     let http_cri = http::recover_all_with_live_heap(
         core,
         cat,
@@ -4302,10 +4310,6 @@ pub(crate) fn recover_go_objects_with_catalog(
         &mspan_disc.live_index,
         &extra_tls_addrs,
     );
-    let mut api_string_roots: Vec<_> = api_string_roots.into_iter().collect();
-    api_string_roots.sort_unstable();
-    let api = api::recover_all(core, cat, &collector.objects, &api_string_roots);
-    let lib_items = libs::recover_all(core, cat, &collector.objects, &mspan_disc.seeds);
     GoObjectRecovery {
         truncated_values: visited_guard.truncated,
         http_requests: http_cri.requests,
@@ -4326,6 +4330,33 @@ pub(crate) fn recover_go_objects_with_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mspan_allocation_distinguishes_free_slots_from_missing_bitmap_bytes() {
+        let mut span = LiveSpanRecord {
+            span_va: 0x10000,
+            start: 0x20000,
+            end: 0x22000,
+            freeindex: 1,
+            nelems: 4,
+            alloc_bitmap: Some(vec![0b0100]),
+            spanclass: 36,
+            elemsize: 256,
+            limit: 0x20400,
+            large_type: 0,
+        };
+        assert_eq!(span.allocated(0), Some(true));
+        assert_eq!(span.allocated(1), Some(false));
+        assert_eq!(span.allocated(2), Some(true));
+        span.alloc_bitmap = None;
+        assert_eq!(span.allocated(0), Some(true));
+        assert_eq!(span.allocated(1), None);
+        let heap = LiveHeapIndex { spans: vec![span] };
+        assert_eq!(heap.slot_at(0x20208).unwrap().1, 2);
+        assert!(heap.slot_at(0x20400).is_none());
+        assert_eq!(go_size_class(512), 512);
+        assert_eq!(go_size_class(520 + 8), 576);
+    }
 
     #[test]
     fn decode_hchan_extracts_send_and_recv_waiter_goids() {
