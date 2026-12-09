@@ -3,6 +3,7 @@ use kkrow_core::elf_core::{
 };
 use kkrow_core::elf_image::safe_text;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,6 +126,75 @@ fn safe_text_escapes_control_chars_without_masking_secrets() {
     assert!(cleaned.contains("TOKEN=sk-live-secret123"));
     assert!(!cleaned.contains('\x1b'));
     assert!(!cleaned.contains('\x07'));
+}
+
+#[test]
+fn schema2_missing_complete_core_does_not_discard_a_core_in_the_search_path() {
+    let dir = TempDir::new("schema2_missing");
+    let core_dir = dir.path.join("cores");
+    fs::create_dir(&core_dir).unwrap();
+    let manifest = dir.path.join("manifest.json");
+    let mut core = [0u8; 64];
+    core[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    core[16] = 4;
+    core[18] = 62;
+    core[20] = 1;
+    core[52] = 64;
+    let present = core_dir.join("present.core");
+    fs::write(&present, core).unwrap();
+    let mut input = json!({"schema": 2, "tool": "PodDump", "processes": [
+        {"identity": {"pid": 100, "starttime": 10}, "status": "complete", "file": "absent.core"},
+        {"identity": {"pid": 200, "starttime": 20}, "status": "complete", "file": "nested/present.core",
+         "details": {"core_sha256": hex::encode(Sha256::digest(core))}}
+    ]});
+    let load = |input: &serde_json::Value| {
+        fs::write(&manifest, input.to_string()).unwrap();
+        load_pod_manifest_detailed(&manifest, std::slice::from_ref(&core_dir), true)
+    };
+    let loaded = load(&input).unwrap();
+    assert_eq!(loaded.targets.len(), 1);
+    assert_eq!(loaded.targets[0].target_id, "200:20");
+    assert_eq!(loaded.targets[0].core_path, present);
+    assert!(
+        load(&json!({"schema": 2, "tool": "PodDump", "processes": [input["processes"][0]]}))
+            .unwrap()
+            .targets
+            .is_empty()
+    );
+
+    input["processes"][1]["details"]["core_sha256"] = json!("00".repeat(32));
+    assert!(format!("{:#}", load(&input).unwrap_err()).contains("SHA256 mismatch"));
+    input["processes"][1]["details"] = json!({});
+    fs::write(&present, b"\x7fELF").unwrap();
+    let loaded = load(&input).unwrap();
+    assert_eq!(loaded.targets[0].core_path, present);
+    assert_eq!(loaded.missing_cores.len(), 1);
+    fs::create_dir(dir.path.join("absent.core")).unwrap();
+    assert!(format!("{:#}", load(&input).unwrap_err()).contains("not a regular file"));
+    input["processes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("file");
+    assert!(format!("{:#}", load(&input).unwrap_err()).contains("Missing core file field"));
+}
+
+#[test]
+fn missing_complete_core_requires_a_valid_declared_process_identity() {
+    let dir = TempDir::new("invalid_core_identity");
+    let manifest = dir.path.join("manifest.json");
+    for identity in [
+        json!({"pid": 7}),
+        json!({"pid": 7, "starttime": "20"}),
+        json!({"pid": -9, "starttime": 20}),
+        json!({"pid": 7, "starttime": 0}),
+    ] {
+        let input = json!({"schema": 2, "tool": "PodDump", "processes": [
+            {"identity": identity, "status": "complete", "file": "absent.core"}
+        ]});
+        fs::write(&manifest, input.to_string()).unwrap();
+        let error = load_pod_manifest_detailed(&manifest, &[], false).unwrap_err();
+        assert!(format!("{error:#}").contains("Invalid process identity for missing PodDump core"));
+    }
 }
 
 #[test]

@@ -14,7 +14,7 @@ use anyhow::Result;
 use clap::error::ContextKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use kkrow_core::capture::DumpCase;
-use kkrow_core::elf_core::load_pod_manifest_detailed;
+use kkrow_core::elf_core::{load_pod_manifest_detailed, MissingPodCore};
 use kkrow_storage::{
     analyze_and_write_cluster_with_progress, analyze_single_node_with_progress, NodeInputSpec,
 };
@@ -178,7 +178,9 @@ fn ancestor_match(a: &Path, b: &Path) -> bool {
     ap.is_some() && ap == bp
 }
 
-fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Result<Vec<NodeInputSpec>> {
+fn distribute_manifests_to_nodes(
+    cmd: &AnalyzeCmd,
+) -> Result<(Vec<NodeInputSpec>, Vec<MissingPodCore>)> {
     let mut specs: Vec<NodeInputSpec> = cmd
         .kernel_dumps
         .iter()
@@ -264,8 +266,8 @@ fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Result<Vec<NodeInputSpec>>
             specs[matches[0]].daemon_core_paths.push(path.clone());
         }
     }
-    workspace::validate_specs(&specs)?;
-    Ok(specs)
+    let missing_cores = workspace::validate_specs(&specs)?;
+    Ok((specs, missing_cores))
 }
 
 fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: Colorizer) -> Result<()> {
@@ -278,11 +280,12 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: Colorizer)
     let stage = progress
         .reporter
         .start("input", "validate inputs / node and boot identity");
-    let (case, mut specs) = if let Some(path) = &cmd.case_file {
-        let (case, specs) = workspace::load_case(path, cmd.verify_hashes)?;
-        (Some(case), specs)
+    let (case, mut specs, missing_cores) = if let Some(path) = &cmd.case_file {
+        let (case, specs, missing_cores) = workspace::load_case(path, cmd.verify_hashes)?;
+        (Some(case), specs, missing_cores)
     } else {
-        (None, distribute_manifests_to_nodes(cmd)?)
+        let (specs, missing_cores) = distribute_manifests_to_nodes(cmd)?;
+        (None, specs, missing_cores)
     };
     for spec in &mut specs {
         spec.skip_aead_core_scan = cmd.skip_aead_core_scan;
@@ -303,18 +306,33 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: Colorizer)
                     "cluster": case.as_ref().map(|c| &c.cluster),
                     "nodes": specs.len(),
                     "payload_hash_verified": false,
+                    "declared_complete_pod_cores_available": missing_cores.is_empty(),
+                    "missing_pod_cores": missing_cores,
                     "pod_manifests": specs.iter().map(|s| s.pod_manifest_paths.len()).sum::<usize>(),
                 }))?
             );
         } else if !quiet {
             println!(
-                "INPUTS  {} nodes  {} PodDump manifests  structure valid",
+                "INPUTS  {} nodes  {} PodDump manifests  structure valid{}",
                 specs.len(),
                 specs
                     .iter()
                     .map(|s| s.pod_manifest_paths.len())
-                    .sum::<usize>()
+                    .sum::<usize>(),
+                if missing_cores.is_empty() {
+                    ""
+                } else {
+                    "  incomplete PodDump payloads"
+                },
             );
+            for core in &missing_cores {
+                println!(
+                    "  Missing Core {} for target {} in {}",
+                    kkrow_core::elf_image::safe_text(&core.file_name),
+                    core.target_id,
+                    kkrow_core::elf_image::safe_text(&core.manifest_path.to_string_lossy())
+                );
+            }
         }
         return Ok(());
     }
@@ -357,6 +375,7 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: Colorizer)
                         "kernel_release": sum.kernel_release,
                         "capture_policy": sum.capture_policy,
                         "post_analysis_hash_verified": sum.post_analysis_hash_verified,
+                        "available_payload_hash_verified": cmd.verify_hashes,
                         "record_count": sum.record_count,
                         "warning_count": sum.warning_count,
                         "error_count": sum.error_count,
