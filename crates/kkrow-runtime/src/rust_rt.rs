@@ -394,14 +394,34 @@ pub fn analyze_rust_with_progress(
     let mut blobs = Vec::new();
     let mut runtime_objects: Vec<RuntimeObjectRecord> = Vec::new();
 
+    const MAX_RUST_INVENTORY_FUNCTIONS: usize = 5_000;
+    const MAX_RUST_DEFERRED_UNITS: usize = 1_000;
+    let total_funcs = ctx.functions.len();
+    let inventory_truncated = total_funcs > MAX_RUST_INVENTORY_FUNCTIONS;
+    let inventory_funcs: Vec<serde_json::Value> = if inventory_truncated {
+        ctx.functions
+            .iter()
+            .filter(|f| decoded.contains(&f.0))
+            .chain(ctx.functions.iter().filter(|f| !decoded.contains(&f.0)))
+            .take(MAX_RUST_INVENTORY_FUNCTIONS)
+            .map(|f| serde_json::json!({"start":f.0,"end":f.1,"name":f.2,"image":f.3}))
+            .collect()
+    } else {
+        ctx.functions
+            .iter()
+            .map(|f| serde_json::json!({"start":f.0,"end":f.1,"name":f.2,"image":f.3}))
+            .collect()
+    };
+
     for (kind, payload) in [
         ("rust_reference_graph", graph),
         (
             "rust_function_inventory",
             serde_json::json!({
                 "mode":if full {"full"} else {"focused"},"detailed_functions":code.functions.len(),
+                "total_functions":total_funcs,"truncated_inventory":inventory_truncated,
                 "deferred_ranges":deferred,"detailed_starts":code.functions.iter().map(|f|f.start).collect::<Vec<_>>(),"selection_limit":if full {crate::code_recon::MAX_DECODED_FUNCTIONS} else if focus_pcs_explicit {512} else {640},"direct_call_hops":1,"execution_history":false,"exhaustive":false,
-                "functions":ctx.functions.iter().map(|f| serde_json::json!({"start":f.0,"end":f.1,"name":f.2,"image":f.3})).collect::<Vec<_>>()
+                "functions":inventory_funcs
             }),
         ),
     ] {
@@ -477,7 +497,12 @@ pub fn analyze_rust_with_progress(
         &mut blobs,
     );
     if !full {
-        for (start, end, name, path) in ctx.functions.iter().filter(|f| !decoded.contains(&f.0)) {
+        for (start, end, name, path) in ctx
+            .functions
+            .iter()
+            .filter(|f| !decoded.contains(&f.0))
+            .take(MAX_RUST_DEFERRED_UNITS)
+        {
             let id = format!("{prefix}:function:{start:x}");
             records.push(EvidenceRecordItem{record_id:id.clone(),target_id:target.target_id.clone(),
                 input_id:core_input_id.clone(),kind:"rust_function_deferred".into(),detail_file:None,json_pointer:None,

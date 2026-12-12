@@ -199,6 +199,9 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
         .nested_offset("dentry", "d_u.d_alias")
         .or_else(|| kernel.isf.field_offset("dentry", "d_alias"));
     let d_name_name_off = kernel.isf.nested_offset("dentry", "d_name.name");
+    let d_lockref_count_off = kernel.isf.nested_offset("dentry", "d_lockref.count");
+    let d_children_off = kernel.isf.field_offset("dentry", "d_children");
+    let d_subdirs_off = kernel.isf.field_offset("dentry", "d_subdirs");
     // Retain recoverable regular files even if this layout cannot identify
     // upper directories. In that case absence of a work directory proves nothing.
     let work_layout = [
@@ -282,7 +285,38 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
                             let dir_path =
                                 crate::processes::underlying_dentry_path(kernel, dentry_va);
                             if let Some(upper_dir) = overlay_upper_dir_from_work_path(&dir_path) {
-                                overlay_upper_dirs.insert(upper_dir);
+                                let nlink = i_nlink_off
+                                    .and_then(|o| kernel.layer.read_u32(inode_va + o).ok());
+                                let unlinked_dir = nlink == Some(0);
+                                // Containerd creates an empty `snapshots/<id>/work` (nlink=2,
+                                // unpinned, no `work/work` child) even for committed read-only
+                                // image layers. The Linux kernel's overlayfs driver only creates
+                                // `<workdir>/work` (raising `<workdir>` nlink to >= 3 and pinning
+                                // the work dentries) when mounting a writable upperdir.
+                                let is_inner_work =
+                                    dir_path.trim_end_matches('/').ends_with("/work/work");
+                                let has_subdir_nlink = nlink.is_some_and(|n| n >= 3);
+                                let is_dentry_pinned = d_lockref_count_off
+                                    .and_then(|o| kernel.layer.read_i32(dentry_va + o).ok())
+                                    .is_some_and(|c| c > 0);
+                                let has_children = d_children_off
+                                    .and_then(|o| kernel.layer.read_u64(dentry_va + o).ok())
+                                    .is_some_and(is_kvaddr)
+                                    || d_subdirs_off.is_some_and(|o| {
+                                        kernel
+                                            .layer
+                                            .read_u64(dentry_va + o)
+                                            .ok()
+                                            .is_some_and(|v| is_kvaddr(v) && v != dentry_va + o)
+                                    });
+                                if !unlinked_dir
+                                    && (is_inner_work
+                                        || has_subdir_nlink
+                                        || is_dentry_pinned
+                                        || has_children)
+                                {
+                                    overlay_upper_dirs.insert(upper_dir);
+                                }
                             }
                         }
                     }

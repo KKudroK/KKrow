@@ -294,7 +294,93 @@ fn kind_name(kind: u8) -> &'static str {
     }
 }
 
-fn read_module_sections(core: &ElfCore, mod_va: u64, is_go127: bool) -> Option<ModuleSections> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GoMinorAbi {
+    Go124,
+    Go125,
+    #[default]
+    Go126,
+    Go127,
+}
+
+impl GoMinorAbi {
+    pub(crate) fn from_version(version: Option<&str>) -> Self {
+        match version {
+            Some(v) if v.starts_with("go1.24") => Self::Go124,
+            Some(v) if v.starts_with("go1.25") => Self::Go125,
+            Some(v) if v.starts_with("go1.27") => Self::Go127,
+            _ => Self::Go126,
+        }
+    }
+
+    pub(crate) fn is_go127(self) -> bool {
+        matches!(self, Self::Go127)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GoPrivateAbiOffsets {
+    pub(crate) g_stack_lo: u64,
+    pub(crate) g_stack_hi: u64,
+    pub(crate) g_m: u64,
+    pub(crate) g_sched: u64,
+    pub(crate) g_sched_sp: u64,
+    pub(crate) g_sched_pc: u64,
+    pub(crate) g_sched_g: u64,
+    pub(crate) g_syscallsp: u64,
+    pub(crate) g_syscallpc: u64,
+    pub(crate) g_stktopsp: u64,
+    pub(crate) g_atomicstatus: u64,
+    pub(crate) g_goid: u64,
+    pub(crate) g_waitreason: u64,
+    pub(crate) m_g0: u64,
+    pub(crate) m_curg: u64,
+}
+
+impl GoPrivateAbiOffsets {
+    pub(crate) const fn for_minor(minor: GoMinorAbi) -> Self {
+        match minor {
+            // Go 1.24 runtime.gobuf still carried the 8-byte `ret uintptr` field (size=56),
+            // shifting fields after runtime.g.sched and runtime.m.curg by +8 bytes vs Go 1.25+.
+            GoMinorAbi::Go124 => Self {
+                g_stack_lo: 0,
+                g_stack_hi: 8,
+                g_m: 48,
+                g_sched: 56,
+                g_sched_sp: 56,
+                g_sched_pc: 64,
+                g_sched_g: 72,
+                g_syscallsp: 112,
+                g_syscallpc: 120,
+                g_stktopsp: 136,
+                g_atomicstatus: 152,
+                g_goid: 160,
+                g_waitreason: 184,
+                m_g0: 0,
+                m_curg: 192,
+            },
+            GoMinorAbi::Go125 | GoMinorAbi::Go126 | GoMinorAbi::Go127 => Self {
+                g_stack_lo: 0,
+                g_stack_hi: 8,
+                g_m: 48,
+                g_sched: 56,
+                g_sched_sp: 56,
+                g_sched_pc: 64,
+                g_sched_g: 72,
+                g_syscallsp: 104,
+                g_syscallpc: 112,
+                g_stktopsp: 128,
+                g_atomicstatus: 144,
+                g_goid: 152,
+                g_waitreason: 176,
+                m_g0: 0,
+                m_curg: 184,
+            },
+        }
+    }
+}
+
+fn read_module_sections(core: &ElfCore, mod_va: u64, minor: GoMinorAbi) -> Option<ModuleSections> {
     let noptrdata_start = core.read_u64(mod_va + 192).unwrap_or(0);
     let noptrdata_end = core.read_u64(mod_va + 200).unwrap_or(0);
     let data_start = core.read_u64(mod_va + 208).unwrap_or(0);
@@ -308,7 +394,7 @@ fn read_module_sections(core: &ElfCore, mod_va: u64, is_go127: bool) -> Option<M
         return None;
     }
 
-    if is_go127 {
+    if minor.is_go127() {
         let typedesclen = core.read_u64(mod_va + 304).unwrap_or(0);
         let etypes = core
             .read_u64(mod_va + 312)
@@ -343,10 +429,15 @@ fn read_module_sections(core: &ElfCore, mod_va: u64, is_go127: bool) -> Option<M
         let etypes = core.read_u64(mod_va + 304)?;
         let rodata = core.read_u64(mod_va + 312).unwrap_or(0);
         let gofunc = core.read_u64(mod_va + 320).unwrap_or(0);
-        let typelinks_ptr = core.read_u64(mod_va + 360).unwrap_or(0);
-        let typelinks_len = core.read_u64(mod_va + 368).unwrap_or(0);
-        let itablinks_ptr = core.read_u64(mod_va + 384).unwrap_or(0);
-        let itablinks_len = core.read_u64(mod_va + 392).unwrap_or(0);
+        // Go 1.26 added `epclntab uintptr` at moduledata+328, shifting typelinks/itablinks by +8.
+        let (tl_off, il_off) = match minor {
+            GoMinorAbi::Go124 | GoMinorAbi::Go125 => (352, 376),
+            GoMinorAbi::Go126 | GoMinorAbi::Go127 => (360, 384),
+        };
+        let typelinks_ptr = core.read_u64(mod_va + tl_off).unwrap_or(0);
+        let typelinks_len = core.read_u64(mod_va + tl_off + 8).unwrap_or(0);
+        let itablinks_ptr = core.read_u64(mod_va + il_off).unwrap_or(0);
+        let itablinks_len = core.read_u64(mod_va + il_off + 8).unwrap_or(0);
         Some(ModuleSections {
             data_start,
             data_end,
@@ -606,6 +697,7 @@ fn descriptor_byte_span(core: &ElfCore, addr: u64, info: &AbiTypeInfo, is_go127:
 
 #[derive(Default)]
 pub(crate) struct TypeCatalog {
+    pub(crate) go_minor: GoMinorAbi,
     pub(crate) secs: ModuleSections,
     pub(crate) types: BTreeMap<u64, AbiTypeInfo>,
     pub(crate) itabs: HashMap<u64, (u64, u64)>, // itab_va -> (inter_type_va, concrete_type_va)
@@ -614,9 +706,9 @@ pub(crate) struct TypeCatalog {
 pub(crate) fn build_type_catalog_pub(
     core: &ElfCore,
     mod_va: u64,
-    is_go127: bool,
+    minor: GoMinorAbi,
 ) -> Option<TypeCatalog> {
-    build_type_catalog(core, mod_va, is_go127)
+    build_type_catalog(core, mod_va, minor)
 }
 
 pub(crate) fn build_go_code_context_with_recovery(
@@ -799,6 +891,7 @@ pub(crate) fn build_go_code_context_with_recovery(
 }
 
 pub(crate) fn verify_runtime_private_abi(cat: &TypeCatalog) -> Option<String> {
+    let abi = GoPrivateAbiOffsets::for_minor(cat.go_minor);
     let check_struct = |name: &str, expected: &[(&str, u64)]| -> Option<String> {
         let ty = cat
             .types
@@ -823,18 +916,18 @@ pub(crate) fn verify_runtime_private_abi(cat: &TypeCatalog) -> Option<String> {
     check_struct(
         "runtime.g",
         &[
-            ("stack", 0),
-            ("m", 48),
-            ("sched", 56),
-            ("syscallsp", 104),
-            ("syscallpc", 112),
-            ("stktopsp", 128),
-            ("atomicstatus", 144),
-            ("goid", 152),
-            ("waitreason", 176),
+            ("stack", abi.g_stack_lo),
+            ("m", abi.g_m),
+            ("sched", abi.g_sched),
+            ("syscallsp", abi.g_syscallsp),
+            ("syscallpc", abi.g_syscallpc),
+            ("stktopsp", abi.g_stktopsp),
+            ("atomicstatus", abi.g_atomicstatus),
+            ("goid", abi.g_goid),
+            ("waitreason", abi.g_waitreason),
         ],
     )
-    .or_else(|| check_struct("runtime.m", &[("g0", 0), ("curg", 184)]))
+    .or_else(|| check_struct("runtime.m", &[("g0", abi.m_g0), ("curg", abi.m_curg)]))
     .or_else(|| {
         check_struct(
             "runtime.mspan",
@@ -866,14 +959,16 @@ fn enqueue_type_va(
     }
 }
 
-fn build_type_catalog(core: &ElfCore, mod_va: u64, is_go127: bool) -> Option<TypeCatalog> {
-    let secs = read_module_sections(core, mod_va, is_go127)?;
+fn build_type_catalog(core: &ElfCore, mod_va: u64, minor: GoMinorAbi) -> Option<TypeCatalog> {
+    let is_go127 = minor.is_go127();
+    let secs = read_module_sections(core, mod_va, minor)?;
     let types_hi = secs.etypes.max(secs.types.saturating_add(secs.typedesclen));
     if types_hi <= secs.types {
         return None;
     }
 
     let mut catalog = TypeCatalog {
+        go_minor: minor,
         secs,
         types: BTreeMap::new(),
         itabs: HashMap::new(),
@@ -1505,7 +1600,8 @@ fn decode_hchan(
     depth: usize,
     visited: &mut DecodeGuard,
 ) -> Option<Value> {
-    let bytes = core.read_virt(ch_va, 112)?;
+    // Go 1.24 hchan is 104 bytes; Go 1.25+ is 112 bytes; all decoded fields lie within 0..96.
+    let bytes = core.read_virt(ch_va, 96)?;
     let qcount = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
     let dataqsiz = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
     let buf = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
@@ -1549,8 +1645,8 @@ fn decode_hchan(
         if stk_lo == 0 || stk_hi <= stk_lo || stk_hi.saturating_sub(stk_lo) > (64 << 20) {
             return None;
         }
-        // runtime.g.goid offset in Go 1.21–1.27 (x86_64) = 152.
-        let goid = core.read_u64(g_ptr + 152)?;
+        let goid_off = GoPrivateAbiOffsets::for_minor(cat.go_minor).g_goid;
+        let goid = core.read_u64(g_ptr + goid_off)?;
         (goid > 0 && goid < 10_000_000).then_some(goid)
     };
 
@@ -3247,7 +3343,12 @@ pub fn recover_go_objects(
     is_go127: bool,
     goroutine_stacks: &[(u64, u64, u64, u64)], // (goid, stack_lo, stack_hi, active_sp)
 ) -> GoObjectRecovery {
-    let Some(cat) = build_type_catalog(core, mod_va, is_go127) else {
+    let minor = if is_go127 {
+        GoMinorAbi::Go127
+    } else {
+        GoMinorAbi::Go126
+    };
+    let Some(cat) = build_type_catalog(core, mod_va, minor) else {
         return GoObjectRecovery::default();
     };
     let stacks: Vec<GoGoroutineStackInfo> = goroutine_stacks
@@ -4450,5 +4551,63 @@ mod tests {
         assert_eq!(val["recv_waiter_goids"], json!([42]));
         assert_eq!(val["recv_waiters"], json!(1));
         assert_eq!(val["pending_send_elems"], json!([0x1234u64]));
+    }
+
+    #[test]
+    fn verify_runtime_private_abi_supports_go124_and_rejects_mismatched_minor() {
+        let make_struct = |addr: u64, name: &str, fields: &[(&str, u64)]| AbiTypeInfo {
+            addr,
+            size: 440,
+            ptr_bytes: 128,
+            tflag: 0,
+            _align: 8,
+            kind_raw: KIND_STRUCT,
+            kind: KIND_STRUCT,
+            name: name.into(),
+            elem: 0,
+            array_len: 0,
+            fields: fields
+                .iter()
+                .map(|&(fname, offset)| AbiStructField {
+                    name: fname.into(),
+                    typ: 0,
+                    offset,
+                })
+                .collect(),
+            map_layout: None,
+        };
+
+        let mut cat124 = TypeCatalog {
+            go_minor: GoMinorAbi::Go124,
+            ..Default::default()
+        };
+        cat124.types.insert(
+            0x1000,
+            make_struct(
+                0x1000,
+                "runtime.g",
+                &[
+                    ("stack", 0),
+                    ("m", 48),
+                    ("sched", 56),
+                    ("syscallsp", 112),
+                    ("syscallpc", 120),
+                    ("stktopsp", 136),
+                    ("atomicstatus", 152),
+                    ("goid", 160),
+                    ("waitreason", 184),
+                ],
+            ),
+        );
+        cat124.types.insert(
+            0x2000,
+            make_struct(0x2000, "runtime.m", &[("g0", 0), ("curg", 192)]),
+        );
+        assert_eq!(verify_runtime_private_abi(&cat124), None);
+
+        // Same layout under Go126 must still be rejected as an ABI mismatch.
+        cat124.go_minor = GoMinorAbi::Go126;
+        let err = verify_runtime_private_abi(&cat124).expect("mismatch under Go126");
+        assert!(err.contains("runtime.g.syscallsp"), "got: {err}");
     }
 }

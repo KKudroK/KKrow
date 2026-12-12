@@ -1043,6 +1043,9 @@ pub(crate) fn store_runtime_target_v13(
                     | "rust_like"
                     | "machine_code"
                     | "runtime_object"
+                    | "rust_function_deferred"
+                    | "rust_function_inventory"
+                    | "go_function_catalog"
             ) {
                 continue;
             }

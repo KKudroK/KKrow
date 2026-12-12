@@ -735,6 +735,7 @@ mod tests {
             is_soa: soa,
         });
         TypeCatalog {
+            go_minor: GoMinorAbi::Go126,
             secs: ModuleSections {
                 data_start: 0,
                 data_end: 0,
