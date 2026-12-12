@@ -96,7 +96,8 @@ fn isf(sb_head: u64) -> Isf {
             },
         );
     };
-    layout("mm_struct", &[("mmap", 0), ("mm_mt", 8)]);
+    layout("mm_struct", &[("mmap", 0), ("mm_mt", 8), ("context", 16)]);
+    layout("mm_context_t", &[("vdso", 0)]);
     layout("maple_tree", &[("ma_root", 0)]);
     layout(
         "vm_area_struct",
@@ -106,8 +107,11 @@ fn isf(sb_head: u64) -> Isf {
             ("vm_flags", 16),
             ("vm_file", 24),
             ("vm_next", 32),
+            ("vm_ops", 40),
+            ("vm_private_data", 48),
         ],
     );
+    layout("vm_special_mapping", &[("name", 0)]);
     layout("file", &[("f_path", 0), ("f_inode", 16), ("f_mode", 24)]);
     layout("backing_file", &[("file", 0), ("user_path", 32)]);
     layout("path", &[("mnt", 0), ("dentry", 8)]);
@@ -134,6 +138,14 @@ fn isf(sb_head: u64) -> Isf {
         ],
     );
     layout("file_system_type", &[("name", 0)]);
+    // Link mm_struct.context to mm_context_t so nested_offset("mm_struct", "context.vdso") resolves.
+    types
+        .get_mut("mm_struct")
+        .unwrap()
+        .fields
+        .get_mut("context")
+        .unwrap()
+        .type_info = json!({"kind": "struct", "name": "mm_context_t"});
     Isf {
         user_types: types,
         sorted_symbols: vec![],
@@ -173,20 +185,38 @@ fn raw_lime_distinguishes_user_and_private_mount_paths_in_both_walkers() {
     let sb_head = ram.words(&[sb + 16, 0]);
     ram.write(sb + 16, sb_head);
     ram.write(sb + 24, sb + 24); // readable but empty inode list
-    let work = ram.path(host, "var/lib/containerd/snapshots/97/work");
+    let empty_lower_work = ram.path(host, "var/lib/containerd/snapshots/96/work");
+    let work_inner = ram.path(host, "var/lib/containerd/snapshots/97/work/work");
     let writable_sb = ram.superblock("ext4", 0xef53);
     let writable_head = ram.words(&[writable_sb + 16]);
-    let work_inode = ram.words(&[writable_sb, 1, writable_sb + 24, work + 16, 0o040000]);
+    let lower_work_inode = ram.words(&[writable_sb, 2, 0, empty_lower_work + 16, 0o040000]);
+    let active_work_inode =
+        ram.words(&[writable_sb, 2, writable_sb + 24, work_inner + 16, 0o040000]);
+    ram.write(lower_work_inode + 16, active_work_inode + 16);
     ram.write(writable_sb + 16, writable_head);
-    ram.write(writable_sb + 24, work_inode + 16);
+    ram.write(writable_sb + 24, lower_work_inode + 16);
     let raw_inode = ram.words(&[sb, 0]); // unlinked copy-up
     let backing = ram.words(&[private_mount, real, raw_inode, 1 << 25, user_mount, visible]);
     let overlay = ram.superblock("overlay", 0x794c_7630);
     let overlay_inode = ram.words(&[overlay, 1]);
     let exe_file = ram.words(&[user_mount, visible, overlay_inode, 0]);
-    let exec_vma = ram.words(&[0x2000, 0x3000, 5, backing, 0]);
-    let nonexec_vma = ram.words(&[0x1000, 0x2000, 3, exe_file, exec_vma]);
-    let mm = ram.words(&[nonexec_vma, exec_vma]); // single-entry maple root
+    let exec_vma = ram.words(&[0x2000, 0x3000, 5, backing, 0, 0, 0]);
+    let nonexec_vma = ram.words(&[0x1000, 0x2000, 3, exe_file, exec_vma, 0, 0]);
+    let mm = ram.words(&[nonexec_vma, exec_vma, 0]); // single-entry maple root
+    let vdso_str = ram.string("[vdso]");
+    let vdso_spec = ram.words(&[vdso_str]);
+    let spec_ops = ram.words(&[0]);
+    let anon_exec_vma = ram.words(&[0x7f12_3456_0000, 0x7f12_3456_1000, 5, 0, 0, 0, 0]);
+    let vdso_vma = ram.words(&[
+        0x7ffd_5c9f_0000,
+        0x7ffd_5c9f_2000,
+        5,
+        0,
+        anon_exec_vma,
+        spec_ops,
+        vdso_spec,
+    ]);
+    let vdso_mm = ram.words(&[vdso_vma, 0, 0x7ffd_5c9f_0000]);
     let torn_root = ram.dentry(Some(BASE + 0x100000), "var");
     let torn_path = ram.path(torn_root, "lib/kubelet/pods/p/bin/tool");
     let torn_file = ram.words(&[private_mount, torn_path, raw_inode, 0]);
@@ -198,8 +228,8 @@ fn raw_lime_distinguishes_user_and_private_mount_paths_in_both_walkers() {
     let tmpfs = ram.superblock("", 0x0102_1994);
     let shm_inode = ram.words(&[tmpfs, 1]);
     let shm_file = ram.words(&[shm_mount, shm_raw, shm_inode, 1 << 25, user_mount, shm]);
-    let shm_vma = ram.words(&[0x9000, 0xa000, 5, shm_file, 0]);
-    let shm_mm = ram.words(&[shm_vma, shm_vma]);
+    let shm_vma = ram.words(&[0x9000, 0xa000, 5, shm_file, 0, 0, 0]);
+    let shm_mm = ram.words(&[shm_vma, shm_vma, 0]);
 
     let len = ram.0.len().next_multiple_of(4096);
     ram.0.resize(len, 0);
@@ -288,9 +318,33 @@ fn raw_lime_distinguishes_user_and_private_mount_paths_in_both_walkers() {
     kernel.relocation = writable_head - sb_head;
     let writable = scan_dcache_files(&kernel).unwrap();
     assert!(writable.dcache_scanned && writable.files.is_empty());
+    assert!(
+        !writable
+            .overlay_upper_dirs
+            .contains("/var/lib/containerd/snapshots/96/fs"),
+        "empty unpinned lower-layer work/ must not be classified as overlay upper"
+    );
     assert!(writable
         .overlay_upper_dirs
         .contains("/var/lib/containerd/snapshots/97/fs"));
+
+    // Verify ASLR [vdso] is classified as "[vdso]" with is_anonymous_exec=false while true
+    // anonymous executable mappings retain is_anonymous_exec=true.
+    Arc::get_mut(&mut kernel.isf).unwrap().symbols.insert(
+        "special_mapping_vmops".into(),
+        IsfSymbol {
+            address: spec_ops,
+            type_info: None,
+        },
+    );
+    kernel.relocation = 0;
+    let vdso_vmas = walk_mm_vmas(&kernel, "vdso", 42, vdso_mm);
+    assert_eq!(vdso_vmas.len(), 2);
+    assert_eq!(vdso_vmas[0].vm_start, 0x7f12_3456_0000);
+    assert!(vdso_vmas[0].is_anonymous_exec);
+    assert_eq!(vdso_vmas[1].vm_start, 0x7ffd_5c9f_0000);
+    assert_eq!(vdso_vmas[1].file_path, "[vdso]");
+    assert!(!vdso_vmas[1].is_anonymous_exec);
     kernel.relocation = 8; // unreadable/invalid first list link
     assert!(!scan_dcache_files(&kernel).unwrap().dcache_scanned);
     kernel.relocation = 0;

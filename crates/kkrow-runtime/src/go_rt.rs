@@ -13,21 +13,8 @@ use kkrow_core::elf_core::{ElfCore, MappingInfo, PodTarget};
 use kkrow_core::elf_image::ElfAnalysisContext;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const G_STACK_LO_OFF: u64 = 0;
-const G_STACK_HI_OFF: u64 = 8;
-const G_M_OFF: u64 = 48;
-const G_SCHED_SP_OFF: u64 = 56;
-const G_SCHED_PC_OFF: u64 = 64;
-const G_SCHED_G_OFF: u64 = 72;
-const G_SYSCALLSP_OFF: u64 = 104;
-const G_SYSCALLPC_OFF: u64 = 112;
-const G_STKTOPSP_OFF: u64 = 128;
-const G_ATOMICSTATUS_OFF: u64 = 144;
-const G_GOID_OFF: u64 = 152;
-const G_WAITREASON_OFF: u64 = 176;
+use crate::go_objects::{GoMinorAbi, GoPrivateAbiOffsets};
 
-const M_CURG_OFF: u64 = 184;
-const M_G0_OFF: u64 = 0;
 const _G_SCAN_BIT: u32 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,11 +82,9 @@ pub fn analyze_go_with_progress(
         return build_unsupported_go(target, identity, &prefix, &core_input_id);
     }
 
-    let is_go127 = identity
-        .version
-        .as_deref()
-        .map(|v| v.starts_with("go1.27"))
-        .unwrap_or(false);
+    let go_minor = GoMinorAbi::from_version(identity.version.as_deref());
+    let is_go127 = go_minor.is_go127();
+    let abi_offsets = GoPrivateAbiOffsets::for_minor(go_minor);
 
     let stage = progress.start("go", "ELF images / symbols / function boundaries");
     let mut ctx = ElfAnalysisContext::build(core);
@@ -129,7 +114,7 @@ pub fn analyze_go_with_progress(
     // before traversing goroutine structs or heap spans.
     let type_catalog = mod_meta
         .as_ref()
-        .and_then(|meta| crate::go_objects::build_type_catalog_pub(core, meta.mod_va, is_go127));
+        .and_then(|meta| crate::go_objects::build_type_catalog_pub(core, meta.mod_va, go_minor));
     let abi_mismatch = type_catalog
         .as_ref()
         .and_then(crate::go_objects::verify_runtime_private_abi);
@@ -152,7 +137,7 @@ pub fn analyze_go_with_progress(
     let stage = progress.start("go", "goroutines / stack frames");
     // 3. Recover runtime.allgs + thread anchors + g stacks (gated on runtime ABI check).
     let goroutines = match (mod_meta.as_ref(), abi_mismatch.as_ref()) {
-        (Some(meta), None) => recover_goroutines(core, meta, m_procid_off),
+        (Some(meta), None) => recover_goroutines(core, meta, m_procid_off, abi_offsets),
         _ => Vec::new(),
     };
 
@@ -1520,6 +1505,7 @@ fn match_prstatus_for_g(
     core: &ElfCore,
     gp: u64,
     m_procid_off: Option<u64>,
+    abi: GoPrivateAbiOffsets,
 ) -> Option<&kkrow_core::elf_core::PrStatus> {
     if let Some(pr) = core.prstatus.iter().find(|pr| {
         pr.r14 == gp || pr.fs_base.checked_sub(8).and_then(|a| core.read_u64(a)) == Some(gp)
@@ -1528,14 +1514,14 @@ fn match_prstatus_for_g(
     }
     let off = m_procid_off?;
     let m_ptr = core
-        .read_u64(gp + G_M_OFF)
+        .read_u64(gp + abi.g_m)
         .filter(|&v| v != 0 && v % 8 == 0)?;
     let procid = core.read_u64(m_ptr + off)?;
     if procid == 0 {
         return None;
     }
-    let curg = core.read_u64(m_ptr + M_CURG_OFF).unwrap_or(0);
-    let g0 = core.read_u64(m_ptr + M_G0_OFF).unwrap_or(0);
+    let curg = core.read_u64(m_ptr + abi.m_curg).unwrap_or(0);
+    let g0 = core.read_u64(m_ptr + abi.m_g0).unwrap_or(0);
     if curg != gp && g0 != gp {
         return None;
     }
@@ -1546,6 +1532,7 @@ fn recover_goroutines(
     core: &ElfCore,
     meta: &GoModuleMeta,
     m_procid_off: Option<u64>,
+    abi: GoPrivateAbiOffsets,
 ) -> Vec<GoGoroutine> {
     let mut g_ptrs: Vec<u64> = Vec::new();
     let mut seen = HashSet::new();
@@ -1563,12 +1550,12 @@ fn recover_goroutines(
                 g_ptrs.push(cand);
             }
             if let Some(m_ptr) = core
-                .read_u64(cand + G_M_OFF)
+                .read_u64(cand + abi.g_m)
                 .filter(|&v| v != 0 && v % 8 == 0)
             {
                 for curg in [
-                    core.read_u64(m_ptr + M_CURG_OFF).unwrap_or(0),
-                    core.read_u64(m_ptr + M_G0_OFF).unwrap_or(0),
+                    core.read_u64(m_ptr + abi.m_curg).unwrap_or(0),
+                    core.read_u64(m_ptr + abi.m_g0).unwrap_or(0),
                 ] {
                     if curg != 0 && curg % 8 == 0 && seen.insert(curg) {
                         g_ptrs.push(curg);
@@ -1615,14 +1602,14 @@ fn recover_goroutines(
                 let Some(g0) = core.read_u64(data) else {
                     continue;
                 };
-                if validate_g_struct(core, g0).is_none() {
+                if validate_g_struct(core, g0, abi).is_none() {
                     continue;
                 }
                 if len > 1 {
                     let Some(glast) = core.read_u64(data + (len - 1) * 8) else {
                         continue;
                     };
-                    if validate_g_struct(core, glast).is_none() {
+                    if validate_g_struct(core, glast, abi).is_none() {
                         continue;
                     }
                 }
@@ -1631,7 +1618,7 @@ fn recover_goroutines(
                     let Some(gmid) = core.read_u64(data + mid * 8) else {
                         continue;
                     };
-                    if validate_g_struct(core, gmid).is_none() {
+                    if validate_g_struct(core, gmid, abi).is_none() {
                         continue;
                     }
                 }
@@ -1693,8 +1680,8 @@ fn recover_goroutines(
 
     let mut out = Vec::new();
     for gp in g_ptrs {
-        if let Some(mut g) = validate_g_struct(core, gp) {
-            let matched_pr = match_prstatus_for_g(core, gp, m_procid_off);
+        if let Some(mut g) = validate_g_struct(core, gp, abi) {
+            let matched_pr = match_prstatus_for_g(core, gp, m_procid_off, abi);
             g.tid = matched_pr.and_then(|p| u32::try_from(p.pid).ok());
             g.thread_gprs = matched_pr.map(collect_thread_gprs).unwrap_or_default();
 
@@ -1703,22 +1690,22 @@ fn recover_goroutines(
             let (mut pc, mut sp) = if state == 2 {
                 matched_pr.map(|pr| (pr.rip, pr.rsp)).unwrap_or((0, 0))
             } else {
-                let sc_sp = core.read_u64(gp + G_SYSCALLSP_OFF).unwrap_or(0);
+                let sc_sp = core.read_u64(gp + abi.g_syscallsp).unwrap_or(0);
                 if sc_sp != 0 {
-                    (core.read_u64(gp + G_SYSCALLPC_OFF).unwrap_or(0), sc_sp)
+                    (core.read_u64(gp + abi.g_syscallpc).unwrap_or(0), sc_sp)
                 } else {
-                    let sg = core.read_u64(gp + G_SCHED_G_OFF).unwrap_or(0);
+                    let sg = core.read_u64(gp + abi.g_sched_g).unwrap_or(0);
                     if sg == 0 || sg == gp {
                         (
-                            core.read_u64(gp + G_SCHED_PC_OFF).unwrap_or(0),
-                            core.read_u64(gp + G_SCHED_SP_OFF).unwrap_or(0),
+                            core.read_u64(gp + abi.g_sched_pc).unwrap_or(0),
+                            core.read_u64(gp + abi.g_sched_sp).unwrap_or(0),
                         )
                     } else {
                         (0, 0)
                     }
                 }
             };
-            let _ = core.read_u64(gp + G_STKTOPSP_OFF);
+            let _ = core.read_u64(gp + abi.g_stktopsp);
 
             for depth in 0..128 {
                 if pc == 0 || sp < g.stack_lo || sp >= g.stack_hi {
@@ -1913,13 +1900,13 @@ fn go_wait_reason_name(raw: u8) -> Option<String> {
     Some(s.to_string())
 }
 
-fn validate_g_struct(core: &ElfCore, gp: u64) -> Option<GoGoroutine> {
-    let stack_lo = core.read_u64(gp + G_STACK_LO_OFF)?;
-    let stack_hi = core.read_u64(gp + G_STACK_HI_OFF)?;
-    let atomicstatus = core.read_u32(gp + G_ATOMICSTATUS_OFF)?;
-    let goid = core.read_u64(gp + G_GOID_OFF)?;
+fn validate_g_struct(core: &ElfCore, gp: u64, abi: GoPrivateAbiOffsets) -> Option<GoGoroutine> {
+    let stack_lo = core.read_u64(gp + abi.g_stack_lo)?;
+    let stack_hi = core.read_u64(gp + abi.g_stack_hi)?;
+    let atomicstatus = core.read_u32(gp + abi.g_atomicstatus)?;
+    let goid = core.read_u64(gp + abi.g_goid)?;
     let waitreason = core
-        .read_virt(gp + G_WAITREASON_OFF, 1)
+        .read_virt(gp + abi.g_waitreason, 1)
         .map(|b| b[0])
         .unwrap_or(0);
     let state = atomicstatus & !_G_SCAN_BIT;

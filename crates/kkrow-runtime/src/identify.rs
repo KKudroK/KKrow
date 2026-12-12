@@ -792,8 +792,10 @@ fn scan_rust_evidence(core: &ElfCore, main_ranges: &[&MappingInfo]) -> RustScan 
     let mut markers = BTreeSet::new();
 
     // A partly captured mapping can contain intact evidence in a later segment.
+    // Large commercial Rust binaries (e.g., Qdrant, Vector) place `.rodata`
+    // `/rustc/<commit>/` strings well past 16 MiB into the main image.
     let captured = main_ranges.iter().flat_map(|m| {
-        let end = m.end.min(m.start.saturating_add(16 << 20));
+        let end = m.end.min(m.start.saturating_add(256 << 20));
         let mut runs: Vec<(u64, Cow<'_, [u8]>)> = Vec::new();
         for (start, piece) in core.pieces(m.start, end) {
             let end = start + piece.len() as u64;

@@ -196,6 +196,17 @@ fn visit_vmas(
     let vm_start_off = vma_field("vm_start").unwrap_or(0);
     let vm_end_off = vma_field("vm_end").unwrap_or(8);
     let vm_mm_off = vma_field("vm_mm");
+    let vm_ops_off = vma_field("vm_ops");
+    let vm_priv_off = vma_field("vm_private_data");
+    let sp_name_off = kernel.isf.field_offset("vm_special_mapping", "name");
+    let special_mapping_vmops = kernel.symbol_va("special_mapping_vmops");
+    let vdso_mapping_va = kernel.symbol_va("vdso_mapping");
+    let vvar_mapping_va = kernel.symbol_va("vvar_mapping");
+    let mm_vdso = kernel
+        .isf
+        .nested_offset("mm_struct", "context.vdso")
+        .and_then(|o| kernel.layer.read_u64(mm_va + o).ok())
+        .filter(|&a| a != 0);
     let path_dentry_off = kernel.isf.field_offset("path", "dentry");
     let path_mnt_off = kernel.isf.field_offset("path", "mnt");
 
@@ -251,6 +262,47 @@ fn visit_vmas(
                     || vma.file_path.contains("memfd:")
                     || vma.file_path.contains("(deleted)")
                     || vma.file_path.starts_with("/[deleted]"));
+        } else {
+            let mut special: Option<(String, &'static str)> = None;
+            let vm_ops = field_pointer(kernel, vma_va, vm_ops_off);
+            let vm_priv = field_pointer(kernel, vma_va, vm_priv_off);
+            let matches_spec_ops = vm_ops.is_some()
+                && special_mapping_vmops.is_some()
+                && vm_ops == special_mapping_vmops;
+            let matches_known_priv = vm_priv.is_some()
+                && ((vdso_mapping_va.is_some() && vm_priv == vdso_mapping_va)
+                    || (vvar_mapping_va.is_some() && vm_priv == vvar_mapping_va));
+            if matches_spec_ops || matches_known_priv {
+                let name = vm_priv
+                    .and_then(|p| field_pointer(kernel, p, sp_name_off))
+                    .and_then(|np| kernel.layer.read_cstring(np, 32).ok())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        if vdso_mapping_va.is_some() && vm_priv == vdso_mapping_va {
+                            Some("[vdso]".to_string())
+                        } else if vvar_mapping_va.is_some() && vm_priv == vvar_mapping_va {
+                            Some("[vvar]".to_string())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(n) = name {
+                    special = Some((n, "vm_special_mapping"));
+                }
+            }
+            if special.is_none() && mm_vdso == Some(vm_start) {
+                special = Some(("[vdso]".to_string(), "mm_context.vdso"));
+            }
+            if let Some((name, basis)) = special {
+                if matches!(
+                    name.as_str(),
+                    "[vdso]" | "[vvar]" | "[vvar_vclock]" | "[vdso_data]" | "[vsyscall]"
+                ) {
+                    vma.file_path = name;
+                    vma.file_path_basis = Some(basis.to_string());
+                    vma.is_anonymous_exec = false;
+                }
+            }
         }
         visit(vma_va, vma)
     };

@@ -1180,7 +1180,7 @@ fn recover_server_requests(
             && (!allocation_unknown
                 || (!inferred && handler_done == Some(false) && conn_state == Some(1)))
             && handler_done != Some(true)
-            && !matches!(conn_state, Some(2 | 3 | 4))
+            && !matches!(conn_state, Some(2..=4))
             && current == Some(response.addr)
             && matches!(proto.as_deref(), Some("HTTP/1.0" | "HTTP/1.1"));
         let rwc = field(core, cat, conn, "rwc");
@@ -2879,6 +2879,7 @@ mod tests {
         add(18, "net.IP", KIND_SLICE, 0, vec![]);
         add(19, "*net.TCPAddr", KIND_PTR, 17, vec![]);
         let cat = TypeCatalog {
+            go_minor: GoMinorAbi::Go126,
             types: types.into_iter().collect(),
             itabs: HashMap::from([(0x15000, (8, 10)), (0x15020, (8, 19))]),
             secs: ModuleSections {
@@ -3478,6 +3479,7 @@ mod tests {
         );
 
         let cat = TypeCatalog {
+            go_minor: GoMinorAbi::Go126,
             types: types.into_iter().collect(),
             itabs: HashMap::from([(0x15100, (5, 16)), (0x15110, (5, 14)), (0x15120, (6, 9))]),
             secs: ModuleSections {
@@ -3790,6 +3792,7 @@ mod tests {
         );
 
         let cat = TypeCatalog {
+            go_minor: GoMinorAbi::Go126,
             types: types.into_iter().collect(),
             itabs: HashMap::from([(0x15110, (5, 13)), (0x15120, (7, 21))]),
             secs: ModuleSections {

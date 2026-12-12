@@ -1417,6 +1417,7 @@ mod tests {
         let core = ElfCore::open(file.path()).unwrap();
 
         let cat = TypeCatalog {
+            go_minor: GoMinorAbi::Go126,
             types: types.into_iter().collect(),
             itabs: HashMap::from([(0x20000, (7, 12))]),
             secs: ModuleSections {
